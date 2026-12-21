@@ -8,6 +8,7 @@ pub(crate) enum Query {
     References,
     Dependencies,
     Callers,
+    Origins,
 }
 
 impl From<Query> for symgraph_graph::Query {
@@ -16,6 +17,7 @@ impl From<Query> for symgraph_graph::Query {
             Query::References => Self::References,
             Query::Dependencies => Self::Dependencies,
             Query::Callers => Self::Callers,
+            Query::Origins => Self::Origins,
         }
     }
 }

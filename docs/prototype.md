@@ -11,6 +11,7 @@ The original cold experiment built an in-memory graph for each invocation and di
 ### Example invocations
 
 ```sh
+symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
 symgraph references 'App\EventListener\OrderListener::onOrderCreated'
 symgraph dependencies 'service:app.order_processor'
 symgraph dependencies 'App\Service\OrderService::process'
@@ -25,6 +26,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 | references | Incoming uses of the target, including typed framework registrations and possible dispatch origins through one PHP wrapper for events. Exclude the declaration itself. |
 | dependencies | Direct outgoing facts for the selected node. Keep service, class and method identities distinct. |
 | callers | Only PHP invocation sites targeting a method or function. Exclude injections, event registrations, callable creation and ordinary type references. |
+| origins | PHP dispatch sites for the events with a matching listener registration. Accept a method or function, including the declaring method for an inherited registration. |
 
 ## Inputs and extraction
 
@@ -76,6 +78,8 @@ Use `resolved` for an unambiguous fact within its source, `possible` for justifi
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.
 
 To trace a listener back to PHP, run `references` on the listener and read the exact event key from the source of its `listened_by` registration. Then run `references event:<key>`. The result includes direct dispatches and possible origins through one wrapper. Each indirect origin is a `dispatches` occurrence at the calling PHP site. Its `details.dispatch_path` lists the wrapper method and Symfony dispatch locator for each matching path. Equivalent paths at the same site count once before pagination.
+
+Run `origins` on a listener to join those two lookups on one graph snapshot by exact, case-sensitive event identity. The result keeps matching event targets together at each indexed dispatch occurrence and counts and paginates the combined selection once. The unresolved count is zero. When the page contains events, `registrations` includes each matching `listened_by` reference for those events once in listener-reference order, with the registered callable, declaration when available and Console locator. The event target's identity matches the registration's source identity. Empty pages omit `registrations`. Coverage considers all matching registrations and their events before pagination, including PHP input gaps that could hide inherited listener declarations.
 
 The PHP adapter can trace an unresolved explicit dispatch name when the wrapper constructs an event locally and uses the same object as the name receiver. It can follow positional strings through constructor assignments, simple getters and the ordered parts of built-in `implode`. The inference requires known values for the positions used in the key. Conflicting property writes and unsupported name expressions can prevent inference. The original unresolved dispatch and its coverage gap remain visible. A possible origin is static evidence of a call path and does not establish runtime delivery.
 

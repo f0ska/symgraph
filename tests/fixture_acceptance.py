@@ -89,6 +89,13 @@ class Acceptance(unittest.TestCase):
                          "$dispatcher->dispatch($event, $event->key())")
         declaring_method = r"Fixture\BaseListener::onEvent"
         self.assertEqual(self.facts("references", declaring_method, "listened_by"), [listener])
+        for callable_name in (HANDLER, declaring_method):
+            with self.subTest(callable_name=callable_name):
+                result = self.query("origins", callable_name)
+                self.assertEqual(result["subject"]["name"], callable_name)
+                self.assertCountEqual(result["occurrences"], [direct, indirect])
+                self.assertEqual(result["registrations"], [listener])
+                self.assertEqual(result["total"], 2)
         self.assertEqual(self.query("callers", declaring_method)["total"], 0)
         self.assertEqual(self.query("callers", HANDLER)["total"], 0)
 
@@ -493,6 +500,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
             ("callers", SAVE, "--arg=999999999999999999999999=SYNTHETIC_FILTER_VALUE"),
             ("references", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
             ("dependencies", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
+            ("origins", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
             ("rebuild", "--arg=0=SYNTHETIC_FILTER_VALUE"),
             ("daemon", "stop", "--arg=0=SYNTHETIC_FILTER_VALUE"),
         ):
@@ -501,6 +509,28 @@ echo json_encode(['definitions' => ['fixture.service' => [
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
                 self.assertNotIn(b"SYNTHETIC_FILTER_VALUE", result.stderr)
+
+    def test_origins_parity(self):
+        for name in ("src", "vendor"):
+            shutil.copytree(FIXTURE / name, self.root / name, dirs_exist_ok=True)
+        shutil.copyfile(FIXTURE / "composer.json", self.root / "composer.json")
+        launcher = self.root / "bin/console"
+        launcher.write_text(launcher.read_text().replace(
+            "echo '{}';",
+            r"""echo json_encode(['fixture.named' => [[
+    'type' => 'closure', 'class' => 'Fixture\Listener', 'name' => 'onEvent', 'priority' => 11
+]]]);""",
+        ))
+        result = self.cli("origins", HANDLER, "--diagnostics")
+        self.assertEqual(self.diagnostics(result)["execution_mode"], "daemon")
+        self.assertEqual(result.stdout, self.success(self.cli("origins", HANDLER, "--standalone")))
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["total"], 2)
+        self.assertEqual(len(answer["registrations"]), 1)
+        for mode in ((), ("--standalone",)):
+            error = self.cli("origins", r"Fixture\Listener", *mode)
+            self.assertNotEqual(error.returncode, 0)
+            self.assertEqual(error.stderr, b"origins requires a PHP method or function\n")
 
     def test_cache_and_output(self):
         cold = self.callers("--diagnostics")

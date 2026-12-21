@@ -15,6 +15,7 @@ Put `target/release/symgraph` on the development container's PATH. Run it from t
 ~~~sh
 symgraph callers 'App\Repository\OrderRepository::save' --limit 10 --offset 10
 symgraph references 'service:app.order_repository'
+symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
 symgraph references 'event:kernel.request'
 symgraph dependencies 'event:kernel.request'
 ~~~
@@ -24,6 +25,8 @@ Run from another directory with `--project DIR`. Choose the local Symfony applic
 The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a PHP script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. Use the same selection options with queries, `rebuild` and `daemon stop`.
 
 Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains.
+
+Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration in `registrations` by exact event identity. A possible origin describes a static call path. Runtime delivery requires separate evidence.
 
 ## Snapshot lifetime
 

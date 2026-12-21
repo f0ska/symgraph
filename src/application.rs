@@ -58,6 +58,9 @@ pub(crate) fn query(
     })
     .map_err(|error| match error {
         LookupError::Unknown => "unknown subject".to_owned(),
+        LookupError::NotCallable if matches!(query, crate::protocol::Query::Origins) => {
+            "origins requires a PHP method or function".to_owned()
+        }
         LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
         LookupError::Ambiguous(candidates) => format!(
             "ambiguous subject: {}",

@@ -26,16 +26,16 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 | What does this callable invoke or dispatch? | `dependencies` on the callable |
 | Which services inject or alias this service? | `references` on the service |
 | Which class, alias target or injected services does this ID depend on? | `dependencies` on the service |
+| Where are the events for this listener dispatched? | `origins` on the callable |
 | Where is this event dispatched? | `references` on the event |
 | Which listeners are registered for this event? | `dependencies` on the event |
 
 ### How do I trace an event from a listener?
 
-1. Run `references` on the listener's PHP method.
-2. Read the exact event key from the source of the `listened_by` registration.
-3. Run `references event:<key>`.
-4. Read the outer call site's `locator` for each possible wrapper origin.
-5. Read `details.dispatch_path` for the wrapper method and inner Symfony dispatch.
+1. Run `origins` on the listener's PHP callable.
+2. Match each dispatch target to a `registrations` entry by the exact event identity in its source.
+3. Read the outer call site's `locator` for each possible wrapper origin.
+4. Read `details.dispatch_path` for the wrapper method and inner Symfony dispatch.
 
 - SymGraph can recover a key formed with built-in `implode` from positional strings passed through one wrapper, a local event object's constructor assignments and its simple getters.
 - Possible origins do not establish runtime delivery.

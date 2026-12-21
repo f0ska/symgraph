@@ -30,6 +30,7 @@ pub enum Query {
     References,
     Dependencies,
     Callers,
+    Origins,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub struct Answer<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incomplete_sources: Vec<Producer>,
     pub occurrences: Vec<Match<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub registrations: Vec<Match<'a>>,
     pub unresolved_count: usize,
     pub total: usize,
     pub truncated: bool,
@@ -257,22 +260,47 @@ impl Graph {
                 ));
             }
         };
-        if query == Query::Callers && !matches!(subject.kind, Kind::Method | Kind::Function) {
+        if matches!(query, Query::Callers | Query::Origins)
+            && !matches!(subject.kind, Kind::Method | Kind::Function)
+        {
             return Err(LookupError::NotCallable);
         }
 
-        let matches_target = |occurrence: &Occurrence, target: &Target| {
+        let matches_subject = |occurrence: &Occurrence, target: &Target| {
             &target.identity == subject
-                || (query == Query::References
+                || (matches!(query, Query::References | Query::Origins)
                     && occurrence.relation == Relation::ListenedBy
                     && &self.target_declaration(occurrence, target).identity == subject)
+        };
+        let mut registrations = Vec::new();
+        let mut events = BTreeSet::new();
+        if query == Query::Origins {
+            for occurrence in &self.occurrences {
+                if occurrence.relation == Relation::ListenedBy
+                    && occurrence
+                        .targets
+                        .iter()
+                        .any(|target| matches_subject(occurrence, target))
+                {
+                    events.insert(&occurrence.source);
+                    registrations.push(occurrence);
+                }
+            }
+        }
+        let matches_target = |occurrence: &Occurrence, target: &Target| {
+            if query == Query::Origins {
+                events.contains(&target.identity)
+            } else {
+                matches_subject(occurrence, target)
+            }
         };
         let mut selected: Vec<_> = self
             .occurrences
             .iter()
             .filter(|occurrence| {
                 if !occurrence.details.dispatch_path.is_empty()
-                    && (query != Query::References || subject.kind != Kind::Event)
+                    && !(query == Query::Origins
+                        || (query == Query::References && subject.kind == Kind::Event))
                 {
                     return false;
                 }
@@ -283,6 +311,11 @@ impl Graph {
                         .any(|target| matches_target(occurrence, target))
                 };
                 match query {
+                    Query::Origins => {
+                        occurrence.producer == Producer::Php
+                            && occurrence.relation == Relation::Dispatches
+                            && includes_subject()
+                    }
                     Query::References => includes_subject(),
                     Query::Dependencies => &occurrence.source == subject,
                     Query::Callers => {
@@ -325,46 +358,44 @@ impl Graph {
             .iter()
             .filter(|item| item.targets.is_empty())
             .count();
-        let matches = selected
+        let matches: Vec<_> = selected
             .into_iter()
             .skip(offset)
             .take(limit.get())
-            .map(|occurrence| Match {
-                relation: occurrence.relation,
-                source: &occurrence.source,
-                targets: occurrence
-                    .targets
-                    .iter()
-                    .filter(|target| {
-                        query == Query::Dependencies || matches_target(occurrence, target)
-                    })
-                    .map(|target| MatchedTarget {
-                        target,
-                        declaration: self.target_declaration(occurrence, target).locator.as_ref(),
-                    })
-                    .collect(),
-                locator: &occurrence.locator,
-                producer: occurrence.producer,
-                details: &occurrence.details,
-                resolution: if occurrence.targets.is_empty() {
-                    "unresolved"
-                } else if occurrence
-                    .targets
-                    .iter()
-                    .any(|target| target.resolution == Resolution::Possible)
-                {
-                    "possible"
-                } else {
-                    "resolved"
-                },
+            .map(|occurrence| {
+                self.render_match(occurrence, |target| {
+                    query == Query::Dependencies || matches_target(occurrence, target)
+                })
             })
             .collect();
+        if !registrations.is_empty() {
+            let page_events: BTreeSet<_> = matches
+                .iter()
+                .flat_map(|item| item.targets.iter().map(|target| &target.target.identity))
+                .collect();
+            registrations.retain(|item| page_events.contains(&item.source));
+            registrations.sort_by_key(|item| {
+                (
+                    item.targets
+                        .iter()
+                        .find(|target| matches_subject(item, target))
+                        .map(|target| &target.identity),
+                    &item.source,
+                    &item.locator,
+                )
+            });
+        }
+        let registrations = registrations
+            .into_iter()
+            .map(|item| self.render_match(item, |target| matches_subject(item, target)))
+            .collect();
         let subject_key = key(subject);
+        let event_keys: BTreeSet<_> = events.into_iter().map(key).collect();
         let incomplete_sources = self
             .gap_scopes
             .iter()
             .filter(|scope| {
-                query == Query::Dependencies
+                matches!(query, Query::Dependencies | Query::Origins)
                     || scope
                         .possible_targets
                         .as_ref()
@@ -399,6 +430,37 @@ impl Graph {
                             .as_ref()
                             .is_none_or(|kind| kind == &subject.kind)
                 }
+                Query::Origins => match scope.producer {
+                    Producer::EventDispatcher => {
+                        scope.relation == Some(Relation::ListenedBy)
+                            && scope
+                                .target_kind
+                                .as_ref()
+                                .is_none_or(|kind| kind == &subject.kind)
+                            && scope
+                                .possible_targets
+                                .as_ref()
+                                .is_none_or(|targets| targets.contains(&subject_key))
+                    }
+                    Producer::Php => match scope.relation {
+                        None if scope.target_kind.is_none() && scope.possible_targets.is_none() => {
+                            subject.kind == Kind::Method || !event_keys.is_empty()
+                        }
+                        None | Some(Relation::Dispatches) => {
+                            !event_keys.is_empty()
+                                && scope
+                                    .target_kind
+                                    .as_ref()
+                                    .is_none_or(|kind| *kind == Kind::Event)
+                                && scope
+                                    .possible_targets
+                                    .as_ref()
+                                    .is_none_or(|targets| !targets.is_disjoint(&event_keys))
+                        }
+                        _ => false,
+                    },
+                    Producer::Container => false,
+                },
                 Query::References => {
                     scope
                         .target_kind
@@ -423,10 +485,46 @@ impl Graph {
             subject,
             incomplete_sources,
             occurrences: matches,
+            registrations,
             unresolved_count,
             total,
             truncated: total.saturating_sub(offset) > limit.get(),
         })
+    }
+
+    fn render_match<'a>(
+        &'a self,
+        occurrence: &'a Occurrence,
+        include_target: impl Fn(&Target) -> bool,
+    ) -> Match<'a> {
+        let targets: Vec<_> = occurrence
+            .targets
+            .iter()
+            .filter(|target| include_target(target))
+            .map(|target| MatchedTarget {
+                target,
+                declaration: self.target_declaration(occurrence, target).locator.as_ref(),
+            })
+            .collect();
+        Match {
+            relation: occurrence.relation,
+            source: &occurrence.source,
+            targets,
+            locator: &occurrence.locator,
+            producer: occurrence.producer,
+            details: &occurrence.details,
+            resolution: if occurrence.targets.is_empty() {
+                "unresolved"
+            } else if occurrence
+                .targets
+                .iter()
+                .any(|target| target.resolution == Resolution::Possible)
+            {
+                "possible"
+            } else {
+                "resolved"
+            },
+        }
     }
 
     pub fn diagnostics(&self) -> Diagnostics<'_> {

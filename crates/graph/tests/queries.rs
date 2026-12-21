@@ -261,6 +261,12 @@ fn scopes_incomplete_sources_before_sampling() {
             },
         );
     }
+    let origins = graph
+        .answer(Query::Origins, "Listener::handle", limit(1), 0, &[])
+        .unwrap();
+    assert_eq!(origins.total, 0);
+    assert_eq!(origins.incomplete_sources, [Producer::EventDispatcher]);
+
     let diagnostics = graph.diagnostics();
     assert_eq!(diagnostics.coverage[0].gap_count, 51);
     assert!(diagnostics.coverage[0].gaps_truncated);
@@ -390,6 +396,143 @@ fn inherited_listener_references_keep_the_registered_method() {
                 .unwrap()
                 .total,
             0
+        );
+    }
+}
+
+#[test]
+fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations() {
+    let listener = id(Kind::Function, "handle");
+    let another = id(Kind::Function, "other");
+    let alpha = id(Kind::Event, "alpha");
+    let beta = id(Kind::Event, "beta");
+    let later = id(Kind::Event, "later");
+    let different_case = id(Kind::Event, "Alpha");
+    let dispatching = id(Kind::Function, "dispatch");
+    let target = |identity: &Identity| Target {
+        identity: identity.clone(),
+        resolution: Resolution::Resolved,
+        role: None,
+    };
+    let registration = |event: &Identity, callable: &Identity, position: usize| Occurrence {
+        source: event.clone(),
+        relation: Relation::ListenedBy,
+        targets: vec![target(callable)],
+        producer: Producer::EventDispatcher,
+        locator: Locator::Console {
+            command: "debug:event-dispatcher".to_owned(),
+            path: format!("/{}/{position}", event.name),
+        },
+        details: Details {
+            position: Some(position),
+            ..Details::default()
+        },
+        call_arguments: vec![],
+    };
+    let dispatch = |start, events: &[&Identity]| {
+        occurrence(
+            dispatching.clone(),
+            Relation::Dispatches,
+            start,
+            events.iter().map(|event| target(event)).collect(),
+        )
+    };
+    let gap = |relation, possible: &[&Identity]| Gap {
+        reason: "test_gap",
+        locator: None,
+        owner: None,
+        relation: Some(relation),
+        target_kind: None,
+        possible_targets: Some(possible.iter().map(|event| (*event).clone()).collect()),
+    };
+    let evidence = |php_gap: Gap, listener_gap: Gap| Evidence {
+        occurrences: vec![
+            registration(&alpha, &listener, 0),
+            registration(&alpha, &listener, 1),
+            registration(&beta, &listener, 0),
+            registration(&later, &listener, 0),
+            registration(&alpha, &another, 2),
+            dispatch(10, &[&later]),
+            dispatch(20, &[&beta, &alpha, &different_case]),
+            dispatch(30, &[&different_case]),
+            dispatch(40, &[]),
+        ],
+        coverage: [
+            (Producer::Php, php_gap),
+            (Producer::EventDispatcher, listener_gap),
+        ]
+        .into_iter()
+        .map(|(producer, gap)| Coverage {
+            producer,
+            roots: vec![],
+            counts: Default::default(),
+            gaps: vec![gap],
+        })
+        .collect(),
+        ..Evidence::default()
+    };
+    let graph = Graph::new([evidence(
+        gap(Relation::Dispatches, &[&later]),
+        gap(Relation::ListenedBy, &[&another]),
+    )]);
+    let page = graph
+        .answer(Query::Origins, r"\HANDLE", limit(1), 0, &[])
+        .unwrap();
+    assert_eq!(page.subject, &listener);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.unresolved_count, 0);
+    assert!(page.truncated);
+    assert_eq!(page.incomplete_sources, [Producer::Php]);
+    let [dispatch] = page.occurrences.as_slice() else {
+        panic!("expected one grouped dispatch")
+    };
+    assert_eq!(dispatch.locator, &site(20));
+    assert_eq!(
+        dispatch
+            .targets
+            .iter()
+            .map(|item| &item.target.identity)
+            .collect::<Vec<_>>(),
+        [&alpha, &beta],
+    );
+    assert_eq!(
+        page.registrations
+            .iter()
+            .map(|item| (item.source, item.details.position))
+            .collect::<Vec<_>>(),
+        [(&alpha, Some(0)), (&alpha, Some(1)), (&beta, Some(0))],
+    );
+    let last = graph
+        .answer(Query::Origins, &listener.name, limit(1), 1, &[])
+        .unwrap();
+    assert_eq!(last.occurrences[0].locator, &site(10));
+    assert_eq!(last.registrations.len(), 1);
+    assert_eq!(last.registrations[0].source, &later);
+    let empty = graph
+        .answer(Query::Origins, &listener.name, limit(1), 2, &[])
+        .unwrap();
+    assert_eq!(empty.total, 2);
+    assert!(!empty.truncated);
+    assert!(empty.occurrences.is_empty());
+    assert!(empty.registrations.is_empty());
+
+    let graph = Graph::new([evidence(
+        gap(Relation::Dispatches, &[&different_case]),
+        gap(Relation::ListenedBy, &[&listener]),
+    )]);
+    let page = graph
+        .answer(Query::Origins, &listener.name, limit(1), 0, &[])
+        .unwrap();
+    assert_eq!(page.incomplete_sources, [Producer::EventDispatcher]);
+    for (subject, expected) in [
+        ("missing", LookupError::Unknown),
+        ("event:alpha", LookupError::NotCallable),
+    ] {
+        assert_eq!(
+            graph
+                .answer(Query::Origins, subject, limit(1), 0, &[])
+                .err(),
+            Some(expected)
         );
     }
 }

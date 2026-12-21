@@ -27,10 +27,11 @@ Use the same selection for queries, rebuild and daemon stop.
   symgraph references <subject>     Find uses, registrations and possible event origins
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
+  symgraph origins <callable>       Find dispatches and registrations linked by exact event key
 
 Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
-To trace origins from a listener, look up its references and use the event
-key from its listened_by registration with 'references event:<key>'.
+To find dispatch sites for a listener in one query, use its PHP name.
+  symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
 
 Query options
@@ -204,13 +205,14 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
+            "usage: symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
         );
     };
     let query = match query.as_str() {
         "references" => Query::References,
         "dependencies" => Query::Dependencies,
         "callers" => Query::Callers,
+        "origins" => Query::Origins,
         _ => return Err("unknown query"),
     };
     if !matches!(query, Query::Callers) && !argument_filters.is_empty() {
