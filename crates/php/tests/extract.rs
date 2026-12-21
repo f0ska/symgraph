@@ -337,7 +337,8 @@ function run(): void {
 #[test]
 fn event_references_trace_cross_file_wrapper_calls() {
     use std::num::NonZeroUsize;
-    use symgraph_graph::{Graph, Query};
+    use symgraph_graph::{ConstructorBinding, ConstructorWiring, Graph, Query};
+    use symgraph_php::extract_with_wiring;
 
     let callers = r#"<?php
 namespace Demo;
@@ -362,8 +363,17 @@ interface EventDispatcherInterface {
 }
 namespace Demo;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+class ConcreteDispatcher implements EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = null): object { return $event; }
+}
 final class Publisher {
-    public function __construct(private EventDispatcherInterface $dispatcher) {}
+    public function __construct(
+        private ConcreteDispatcher $dispatcher,
+        private readonly EventDispatcherInterface $configured,
+    ) {}
+    public function configured(object $event): void {
+        $this->configured->dispatch($event, 'configured');
+    }
     public function publish(string $verb, string $type, string $required, string $unused = ''): void {
         $notice = new Notice($type, $verb, $unused);
         $this->dispatcher->dispatch($notice, $notice->key());
@@ -394,8 +404,28 @@ final class Notice {
     private function extra(string $value): void { $this->type = $value; }
 }
 "#).unwrap();
-    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let wiring = ConstructorWiring(vec![ConstructorBinding {
+        class: "Demo\\Publisher".to_owned(),
+        slots: Some(vec![None, Some("Demo\\ConcreteDispatcher".to_owned())]),
+    }]);
+    let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
     let limit = NonZeroUsize::new(50).unwrap();
+    let configured = graph
+        .answer(
+            Query::Dependencies,
+            "Demo\\Publisher::configured",
+            limit,
+            0,
+            &[],
+        )
+        .unwrap();
+    assert!(
+        configured
+            .occurrences
+            .iter()
+            .flat_map(|fact| &fact.targets)
+            .any(|item| item.target.di_supported)
+    );
     let answer = graph
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
@@ -529,9 +559,258 @@ final class Notice {
         event_source.replace("$this->type = $value", "$this->Type = $value"),
     )
     .unwrap();
-    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let wiring = ConstructorWiring(vec![ConstructorBinding {
+        class: "Demo\\Publisher".to_owned(),
+        slots: Some(vec![None, Some("Demo\\ConcreteDispatcher".to_owned())]),
+    }]);
+    let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
     let answer = graph
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
     assert_eq!(answer.total, 1);
+}
+
+#[test]
+fn constructor_wiring_marks_only_supported_receiver_provenance() {
+    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
+    use symgraph_php::extract_with_wiring;
+
+    let source = r#"<?php
+namespace Demo;
+interface Operation { public function run(): void; public function next(): Operation; }
+class Configured implements Operation {
+    public function run(): void {}
+    public function next(): Operation { return $this; }
+}
+class Inherited extends Configured {}
+class OverrideOperation extends Configured { public function run(): void {} }
+class Competing implements Operation {
+    public function run(): void {}
+    public function next(): Operation { return $this; }
+}
+readonly class Consumer {
+    public function __construct(private Operation $operation, private Configured $concrete) {}
+    public function ordinaryClone(): self {
+        $callable = \clone(...);
+        $copy = \clone($this);
+        return clone($copy);
+    }
+    public function direct(): void { $this->operation->run(); }
+    public function local(): void { $local = $this->operation; $local->run(); }
+    public function chained(): void { $this->operation->next()->run(); }
+    public function concrete(): void { $this->concrete->run(); }
+    public function dynamic(string $selector): void { $this->operation->$selector(); }
+    public function reassigned(): void {
+        $local = $this->operation;
+        $local = new Competing();
+        $local->run();
+    }
+    public function callable(): void { $callable = $this->operation->run(...); }
+}
+readonly class ClonedConsumer {
+    public function __clone(): void {
+        $this->replace();
+        $this->operation->run();
+        $this->local();
+    }
+    public function __construct(private Operation $operation) {}
+    private function replace(): void { $this->operation = new Competing(); }
+    private function local(): void { $local = $this->operation; $local->run(); }
+}
+readonly class InheritedClone extends ClonedConsumer {}
+readonly class OverriddenClone {
+    public function __construct(private Operation $operation) {}
+    public function invoke(): void {
+        $copy = clone($this, ['operation' => new Competing()]);
+        $copy->run();
+    }
+    private function run(): void { $this->operation->run(); }
+}
+readonly class PublicConsumer {
+    public function __construct(public Operation $operation) {}
+    public function run(): void { $this->operation->run(); }
+}
+readonly class ProtectedConsumer {
+    public function __construct(protected Operation $operation) {}
+    public function run(): void { $this->operation->run(); }
+}
+readonly class TraitConsumer {
+    use OuterCloneTrait;
+    public function __construct(private Operation $operation) {}
+    public function run(): void { $this->operation->run(); }
+}
+trait CloneHook {
+    public function __CLONE(): void {}
+}
+readonly class CloneChild extends Consumer {
+    use CloneHook;
+}
+readonly class InheritedCloneChild extends CloneChild {}
+readonly class Child extends Consumer {
+    public function __construct(Operation $operation, Configured $concrete) {
+        parent::__construct(new Competing(), $concrete);
+    }
+}
+"#;
+    let project = Project::new(source);
+    fs::write(
+        project.0.join("composer.json"),
+        r#"{"config":{"platform":{"php":"8.2.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("src/traits.php"),
+        r#"<?php
+namespace Demo;
+trait OuterCloneTrait { use InnerCloneTrait; }
+trait InnerCloneTrait {
+    public static function copy(array $arguments): object {
+        return (static fn () => \clone(...$arguments))();
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut baseline = extract(&project.0).unwrap();
+    baseline.occurrences.sort();
+    for (child, expected) in [
+        (
+            None,
+            vec![
+                ("Demo\\Consumer::direct", "Demo\\Configured::run"),
+                ("Demo\\Consumer::local", "Demo\\Configured::run"),
+                ("Demo\\Consumer::chained", "Demo\\Configured::next"),
+            ],
+        ),
+        (Some("Demo\\Child"), vec![]),
+        (Some("Demo\\CloneChild"), vec![]),
+        (Some("Demo\\InheritedCloneChild"), vec![]),
+    ] {
+        let slots = || {
+            Some(vec![
+                Some("demo\\INHERITED".to_owned()),
+                Some("Demo\\Configured".to_owned()),
+            ])
+        };
+        let bindings = [
+            "\\DEMO\\Consumer",
+            "Demo\\ClonedConsumer",
+            "Demo\\InheritedClone",
+            "Demo\\OverriddenClone",
+            "Demo\\PublicConsumer",
+            "Demo\\ProtectedConsumer",
+            "Demo\\TraitConsumer",
+        ]
+        .into_iter()
+        .chain(child)
+        .map(|class| ConstructorBinding {
+            class: class.to_owned(),
+            slots: slots(),
+        });
+        let mut actual =
+            extract_with_wiring(&project.0, &ConstructorWiring(bindings.collect())).unwrap();
+        let mut marked = Vec::new();
+        for occurrence in &mut actual.occurrences {
+            for target in &mut occurrence.targets {
+                if target.di_supported {
+                    marked.push((
+                        occurrence.source.name.as_str(),
+                        target.identity.name.as_str(),
+                    ));
+                    target.di_supported = false;
+                }
+            }
+        }
+        assert_eq!(marked, expected);
+        actual.occurrences.sort();
+        assert_eq!(actual.occurrences, baseline.occurrences);
+        assert_eq!(actual.coverage.len(), baseline.coverage.len());
+        for (actual, original) in actual.coverage.iter().zip(&baseline.coverage) {
+            assert_eq!(actual.gaps, original.gaps);
+        }
+    }
+}
+
+#[test]
+fn constructor_wiring_preserves_outer_scope_at_anonymous_construction() {
+    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
+    use symgraph_php::extract_with_wiring;
+
+    let source = r#"<?php
+namespace Demo;
+interface Operation { public function run(): int; }
+class Configured implements Operation { public function run(): int { return 1; } }
+class Competing implements Operation { public function run(): int { return 2; } }
+class Consumer {
+    public function __construct(private readonly Operation $operation) {}
+    public function invoke(): int {
+        $other = new class(new Competing(), $this->operation->run()) {
+            public function __construct(private Operation $operation, int $value) {}
+            public int $result { get { return $this->operation->run(); } }
+        };
+        $this->operation->run();
+        return $other->result;
+    }
+}
+"#;
+    let project = Project::new(source);
+    let wiring = ConstructorWiring(vec![ConstructorBinding {
+        class: "Demo\\Consumer".to_owned(),
+        slots: Some(vec![Some("Demo\\Configured".to_owned())]),
+    }]);
+    let actual = extract_with_wiring(&project.0, &wiring).unwrap();
+    let marked: Vec<_> = actual
+        .occurrences
+        .iter()
+        .filter(|occurrence| occurrence.targets.iter().any(|target| target.di_supported))
+        .map(|occurrence| match occurrence.locator {
+            Locator::Php { start, .. } => start as usize,
+            _ => unreachable!(),
+        })
+        .collect();
+    let calls: Vec<_> = source.match_indices("$this->operation->run()").collect();
+    assert_eq!(marked, [calls[0].0, calls[2].0]);
+}
+
+#[test]
+fn constructor_wiring_checks_conflicts_through_class_aliases() {
+    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
+    use symgraph_php::extract_with_wiring;
+
+    let project = Project::new(
+        r#"<?php
+namespace Demo;
+interface Operation { public function run(): void; }
+class Configured implements Operation { public function run(): void {} }
+class Competing implements Operation { public function run(): void {} }
+class Consumer {
+    public function __construct(private readonly Operation $operation) {}
+    public function invoke(): void { $this->operation->run(); }
+}
+class Child extends Consumer {}
+class_alias(Consumer::class, 'Demo\ConsumerAlias');
+class_alias(Child::class, 'Demo\ChildAlias');
+"#,
+    );
+    let binding = |class: &str, implementation: &str| ConstructorBinding {
+        class: class.to_owned(),
+        slots: Some(vec![Some(implementation.to_owned())]),
+    };
+    for (alias, implementation, supported) in [
+        ("Demo\\ConsumerAlias", "Demo\\Configured", true),
+        ("Demo\\ConsumerAlias", "Demo\\Competing", false),
+        ("Demo\\ChildAlias", "Demo\\Competing", false),
+    ] {
+        let wiring = ConstructorWiring(vec![
+            binding("\\DEMO\\Consumer", "Demo\\Configured"),
+            binding(alias, implementation),
+        ]);
+        let actual = extract_with_wiring(&project.0, &wiring).unwrap();
+        let marked = actual
+            .occurrences
+            .iter()
+            .flat_map(|occurrence| &occurrence.targets)
+            .any(|target| target.di_supported);
+        assert_eq!(marked, supported, "{alias} wired to {implementation}");
+    }
 }

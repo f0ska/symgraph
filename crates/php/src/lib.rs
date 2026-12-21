@@ -1,3 +1,4 @@
+mod di;
 mod event_origins;
 mod facts;
 mod inputs;
@@ -21,6 +22,13 @@ use mago_syntax::parser::parse_file;
 use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
 
 pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
+    extract_with_wiring(root, &Default::default())
+}
+
+pub fn extract_with_wiring(
+    root: &Path,
+    wiring: &symgraph_graph::ConstructorWiring,
+) -> Result<Evidence, SourceFailure> {
     let root = root
         .canonicalize()
         .map_err(|_| failure("php_root_unavailable"))?;
@@ -52,6 +60,7 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
 
     let mut application = Vec::new();
     let mut paths = BTreeMap::new();
+    let mut clone_overrides = di::CloneOverrides::default();
     for (paths_to_scan, file_type) in [
         (sources.vendor, FileType::Vendored),
         (sources.application, FileType::Host),
@@ -77,6 +86,9 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
                 });
             } else {
                 let names = NameResolver::new(&arena).resolve(program);
+                if !wiring.0.is_empty() {
+                    clone_overrides.scan(program, &names);
+                }
                 metadata.extend(scan_program(&arena, &file, program, &names, version));
                 if file_type == FileType::Host {
                     application.push(file);
@@ -95,6 +107,7 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
     let scopes = facts::declarations(&metadata, &paths, &mut evidence);
     let mut origins = event_origins::EventOrigins::default();
     let plugins = PluginRegistry::with_library_providers();
+    let bindings = di::Bindings::new(&metadata, wiring, clone_overrides);
     for file in application {
         let arena = LocalArena::new();
         let program = parse_file(&arena, &file);
@@ -115,6 +128,7 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
         let editor = artifacts
             .editor_data(&file.contents, &metadata)
             .unwrap_or_default();
+        let first_occurrence = evidence.occurrences.len();
         facts::extract_file(
             program,
             &names,
@@ -124,6 +138,29 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
             scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
             (&mut evidence, &mut coverage.gaps, &mut origins),
         );
+        let sites = bindings.sites(program, &names);
+        if let Some(refined_plugins) = sites.plugins() {
+            let analyzer = Analyzer::new(
+                &arena,
+                &file,
+                &names,
+                &metadata,
+                &refined_plugins,
+                Settings::new(version),
+            )
+            .with_editor_artifacts();
+            if let Ok(artifacts) = analyzer
+                .analyze_with_artifacts(program, &mut AnalysisResult::new(Default::default()))
+                && let Some(refined) = artifacts.editor_data(&file.contents, &metadata)
+            {
+                sites.annotate(
+                    &metadata,
+                    &editor,
+                    &refined,
+                    &mut evidence.occurrences[first_occurrence..],
+                );
+            }
+        }
     }
 
     origins.extend(&mut evidence);

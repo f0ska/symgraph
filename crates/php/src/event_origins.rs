@@ -287,6 +287,7 @@ impl EventOrigins {
                             identity: Identity::new(Kind::Event, name),
                             resolution: Resolution::Possible,
                             role: None,
+                            di_supported: false,
                         }],
                         source,
                         locator,

@@ -88,6 +88,8 @@ pub struct Target {
     pub resolution: Resolution,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub di_supported: bool,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -158,6 +160,16 @@ pub struct Coverage {
 pub struct InheritedMethod {
     pub receiver: Identity,
     pub declaration: Identity,
+}
+
+/// Visible container bindings, with unknown constructor arguments left unset.
+#[derive(Debug, Default)]
+pub struct ConstructorWiring(pub Vec<ConstructorBinding>);
+
+#[derive(Debug)]
+pub struct ConstructorBinding {
+    pub class: String,
+    pub slots: Option<Vec<Option<String>>>,
 }
 
 #[derive(Default)]

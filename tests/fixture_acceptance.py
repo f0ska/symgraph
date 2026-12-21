@@ -220,6 +220,41 @@ class Acceptance(unittest.TestCase):
         self.assertIn(r"Fixture\Listener::getSubscribedEvents",
                       names(by_expression["Listener::getSubscribedEvents();"][0]))
 
+    def test_constructor_wiring_support(self):
+        declaration = r"Fixture\Operation::run"
+        wired = r"Fixture\Base::run"
+        alternate = r"Fixture\Alternate::run"
+        owner = r"Fixture\WiredOperation::invoke"
+        calls = self.facts("dependencies", owner, "calls")
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(
+                {
+                    (declaration, "declared", "resolved", None),
+                    (wired, "candidate", "possible", True),
+                    (alternate, "candidate", "possible", None),
+                },
+                {(target["identity"]["name"], target["role"], target["resolution"],
+                  target.get("di_supported")) for target in call["targets"]},
+            )
+
+        for operation in ("callers", "references"):
+            for name in (declaration, wired, alternate):
+                results = self.facts(operation, name, "calls")
+                matched = [call for call in results if call["source"]["name"] == owner]
+                self.assertEqual(len(matched), 2)
+                for call in matched:
+                    target, = call["targets"]
+                    self.assertEqual(target.get("di_supported"), True if name == wired else None)
+
+        for owner in (r"Fixture\ConflictingOperation::invoke",
+                      r"Fixture\ConfiguredOperation::invoke",
+                      r"Fixture\InlineOperation::invoke"):
+            with self.subTest(owner=owner):
+                call, = self.facts("dependencies", owner, "calls")
+                self.assertEqual(names(call), {declaration, wired, alternate})
+                self.assertTrue(all("di_supported" not in target for target in call["targets"]))
+
     def test_services(self):
         for service in (".fixture.store", ".fixture.store.second", "fixture.visible_store"):
             binding, = self.facts("dependencies", f"service:{service}", "instance_of")

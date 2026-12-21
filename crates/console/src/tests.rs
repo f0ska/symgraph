@@ -236,6 +236,7 @@ fn overlapping_container_views_keep_one_preferred_record_per_service() {
                     identity: Identity::new(Kind::Service, name),
                     resolution: Resolution::Resolved,
                     role: None,
+                    di_supported: false,
                 })
                 .collect::<Vec<_>>(),
             method,
@@ -382,4 +383,114 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
             "{subject}"
         );
     }
+}
+
+#[test]
+fn constructor_slots_use_unambiguous_positional_references() {
+    let definition = |class: &str, arguments| {
+        json!({
+            "class": class,
+            "public": true,
+            "shared": true,
+            "autowire": false,
+            "autoconfigure": false,
+            "deprecated": false,
+            "synthetic": false,
+            "abstract": false,
+            "lazy": false,
+            "tags": [],
+            "arguments": arguments,
+        })
+    };
+    let reference = |id| json!({"type": "service", "id": id});
+    let mut invalid = definition("InvalidService", json!([]));
+    invalid["tags"] =
+        json!([{"name": "container.error", "parameters": {"message": "synthetic error"}}]);
+    let mut factory = definition("Product", json!([]));
+    factory["factory_service"] = json!("inline factory service (InlineFactory)");
+    factory["factory_method"] = json!("create");
+    let ordinary = json!({
+        "definitions": {
+            "impl": definition("WrongVisibility", json!([])),
+            "Impl": definition("RightCase", json!([])),
+            "consumer": definition("Consumer", json!([
+                reference("alias"), reference("Impl"), reference("impl"), reference("cycle"),
+                reference("ambiguous"), "Impl", [reference("Impl")],
+                {"type": "lazy_proxy", "id": "Impl"}, {"type": "service", "id": false},
+                reference("invalid"), reference("instance"), reference("product")
+            ])),
+            "named": definition("NamedArguments", json!({"0": reference("Impl")})),
+            "instance_holder": definition("InstanceHolder", json!([
+                {
+                    "class": "Consumer", "public": true, "arguments": [],
+                    "nested": [[definition("InlineConsumer", json!([]))]]
+                }
+            ])),
+            "ambiguous": definition("AmbiguousDefinition", json!([])),
+            "invalid": invalid,
+            "product": factory
+        },
+        "aliases": {
+            "alias": {"service": ".alias"},
+            "cycle": {"service": ".cycle"},
+            "ambiguous": {"service": "Impl"},
+        },
+        "services": {"instance": "ExistingObject"}
+    });
+    let hidden = json!({
+        "definitions": {
+            ".impl": definition("Preferred", json!([])),
+            "impl": definition("DiscardedVisibility", json!([])),
+        },
+        "aliases": {
+            ".alias": {"service": ".impl"},
+            ".cycle": {"service": "cycle"},
+        },
+        "services": []
+    });
+
+    let wiring = read_containers(&ordinary, &hidden, &mut Evidence::default()).unwrap();
+    let entries: std::collections::BTreeMap<_, _> = wiring
+        .0
+        .iter()
+        .map(|binding| (binding.class.as_str(), binding.slots.as_deref()))
+        .collect();
+    let slots = entries["Consumer"].unwrap();
+    assert_eq!(
+        slots.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [
+            Some("Preferred"),
+            Some("RightCase"),
+            Some("WrongVisibility"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
+    for class in [
+        "NamedArguments",
+        "InlineConsumer",
+        "InlineFactory",
+        "Product",
+        "ExistingObject",
+        "InvalidService",
+        "AmbiguousDefinition",
+    ] {
+        assert_eq!(entries[class], None, "{class}");
+    }
+    assert!(!entries.contains_key("DiscardedVisibility"));
+    assert_eq!(
+        wiring
+            .0
+            .iter()
+            .filter(|binding| binding.class == "Consumer")
+            .count(),
+        1
+    );
 }

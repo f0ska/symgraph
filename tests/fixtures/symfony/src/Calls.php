@@ -45,3 +45,52 @@ function probe(Operation $contract, Inherited $inherited, Inherited|Alternate $u
 }
 
 function helper(): void {}
+
+class WiredOperation
+{
+    public function __construct(private readonly Operation $operation) {}
+
+    public function invoke(): void
+    {
+        $this->operation->run();
+        $copy = $this->operation;
+        $copy->run();
+    }
+}
+
+class ConflictingOperation
+{
+    public function __construct(private readonly Operation $operation) {}
+
+    public function invoke(): void
+    {
+        $this->operation->run();
+    }
+}
+
+class ConfiguredOperation
+{
+    public function __construct(private readonly Operation $operation) {}
+
+    public function configure(): void {}
+
+    public function invoke(): void
+    {
+        $this->operation->run();
+    }
+}
+
+class InlineOperation
+{
+    public function __construct(private readonly Operation $operation) {}
+
+    public function invoke(): void
+    {
+        $this->operation->run();
+    }
+}
+
+class OperationHolder
+{
+    public function __construct(private readonly array $operations) {}
+}

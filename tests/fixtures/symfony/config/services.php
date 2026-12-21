@@ -1,9 +1,17 @@
 <?php
 
+use Fixture\Alternate;
+use Fixture\ConfiguredOperation;
+use Fixture\ConflictingOperation;
+use Fixture\Inherited;
+use Fixture\InlineOperation;
 use Fixture\Listener;
+use Fixture\OperationHolder;
+use Fixture\WiredOperation;
 use Fixture\Processor;
 use Fixture\Store;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use function Symfony\Component\DependencyInjection\Loader\Configurator\inline_service;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
 return static function (ContainerConfigurator $container): void {
@@ -19,5 +27,19 @@ return static function (ContainerConfigurator $container): void {
     $services->set('fixture.factory_product', Store::class)
         ->factory([service('.fixture.store'), 'create'])
         ->public();
+    $services->set('fixture.inherited', Inherited::class)->public();
+    $services->set('fixture.alternate', Alternate::class)->public();
+    $services->alias('fixture.operation_alias', 'fixture.inherited')->public();
+    $services->set('fixture.wired', WiredOperation::class)->args([service('fixture.operation_alias')])->public();
+    $services->set('.fixture.wired_second', WiredOperation::class)->args([service('fixture.inherited')])->public();
+    $services->set('fixture.conflict', ConflictingOperation::class)->args([service('fixture.inherited')])->public();
+    $services->set('.fixture.conflict_second', ConflictingOperation::class)->args([service('fixture.alternate')])->public();
+    $services->set('fixture.configured', ConfiguredOperation::class)->args([service('fixture.inherited')])->public();
+    $services->set('.fixture.configured_second', ConfiguredOperation::class)
+        ->args([service('fixture.inherited')])->call('configure')->public();
+    $services->set('fixture.inline', InlineOperation::class)->args([service('fixture.inherited')])->public();
+    $services->set('fixture.holder', OperationHolder::class)->args([[
+        'nested' => [inline_service(InlineOperation::class)->args([service('fixture.alternate')])],
+    ]])->public();
     $services->set('fixture.listener', Listener::class)->tag('kernel.event_subscriber')->public();
 };

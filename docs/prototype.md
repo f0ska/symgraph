@@ -75,6 +75,8 @@ Preserve each edge's producer, resolution and locator. Use file and source range
 
 Use `resolved` for an unambiguous fact within its source, `possible` for justified candidates and `unresolved` for an observed dependency with no target. Retain unresolved observations on their source. Keep candidates grouped by occurrence. A configured listener can be resolved as a registration even when actual delivery is unknown.
 
+A possible PHP call target can carry optional `di_supported: true` when visible dev container constructor wiring supports that candidate. Support applies to private promoted readonly properties. A direct global clone call with overrides or unpacking in the declaring scope (including composed traits), or an effective `__clone` on the class or a configured descendant, excludes that property’s class from support. The result retains the interface declaration and other possible implementations. Unmarked implementations can still be used within the dev container because Console omits configured property values, method arguments and configurators that can change the runtime object.
+
 ## Output
 
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.

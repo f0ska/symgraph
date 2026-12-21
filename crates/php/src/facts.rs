@@ -90,7 +90,7 @@ fn class_identity(metadata: &CodebaseMetadata, name: &[u8]) -> Option<Identity> 
         .map(|class| Identity::new(Kind::Class, class.original_name.to_string()))
 }
 
-fn method_identity(metadata: &CodebaseMetadata, method: MethodIdentifier) -> Identity {
+pub(super) fn method_identity(metadata: &CodebaseMetadata, method: MethodIdentifier) -> Identity {
     let owner = method.get_class_name();
     let class = metadata
         .get_class_like(owner.as_ref())
@@ -288,6 +288,7 @@ impl FileFacts<'_, '_> {
                     Resolution::Resolved
                 },
                 role: Some(Role::Declared),
+                di_supported: false,
             });
             is_dispatch |= instance_call.is_some() && dispatcher_contract(self.metadata, reference);
             if let Some((object, _, _)) = instance_call
@@ -315,6 +316,7 @@ impl FileFacts<'_, '_> {
                                 identity: method_identity(self.metadata, method),
                                 resolution: Resolution::Possible,
                                 role: Some(Role::Candidate),
+                                di_supported: false,
                             });
                         }
                     }
@@ -382,6 +384,7 @@ impl FileFacts<'_, '_> {
                     identity: Identity::new(Kind::Event, name),
                     resolution: Resolution::Possible,
                     role: None,
+                    di_supported: false,
                 })
                 .collect(),
             Some(Kind::Event),
@@ -446,6 +449,7 @@ fn resolved(identity: Identity) -> Target {
         identity,
         resolution: Resolution::Resolved,
         role: None,
+        di_supported: false,
     }
 }
 

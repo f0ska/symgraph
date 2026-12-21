@@ -44,11 +44,13 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
             identity: id(Kind::Method, "Child::run"),
             resolution: Resolution::Possible,
             role: Some(Role::Candidate),
+            di_supported: false,
         },
         Target {
             identity: id(Kind::Method, "EXAMPLE::RUN"),
             resolution: Resolution::Resolved,
             role: Some(Role::Declared),
+            di_supported: false,
         },
     ];
     let mut other = targets.clone();
@@ -306,6 +308,7 @@ fn inherited_listener_references_keep_the_registered_method() {
                 identity: base.clone(),
                 resolution: Resolution::Resolved,
                 role: None,
+                di_supported: false,
             }],
         )],
         ..Evidence::default()
@@ -321,6 +324,7 @@ fn inherited_listener_references_keep_the_registered_method() {
                     identity: method.clone(),
                     resolution: Resolution::Resolved,
                     role: None,
+                    di_supported: false,
                 }],
                 producer: Producer::EventDispatcher,
                 locator: Locator::Console {
@@ -413,6 +417,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         identity: identity.clone(),
         resolution: Resolution::Resolved,
         role: None,
+        di_supported: false,
     };
     let registration = |event: &Identity, callable: &Identity, position: usize| Occurrence {
         source: event.clone(),

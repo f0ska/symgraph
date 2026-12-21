@@ -1,3 +1,5 @@
+mod wiring;
+
 use std::{collections::BTreeSet, path::Path, process::Command};
 
 use serde_json::Value;
@@ -78,12 +80,19 @@ impl Export {
 }
 
 pub fn extract(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {
+    extract_with_wiring(root, command).map(|(evidence, _)| evidence)
+}
+
+pub fn extract_with_wiring(
+    root: &Path,
+    command: &[String],
+) -> Result<(Evidence, symgraph_graph::ConstructorWiring), SourceFailure> {
     let mut evidence = Evidence::default();
     let ordinary = CONTAINER.read(root, command)?;
     let hidden = HIDDEN_CONTAINER.read(root, command)?;
-    read_containers(&ordinary, &hidden, &mut evidence)?;
+    let wiring = read_containers(&ordinary, &hidden, &mut evidence)?;
     read_events(&EVENTS.read(root, command)?, &mut evidence)?;
-    Ok(evidence)
+    Ok((evidence, wiring))
 }
 
 struct Collector<'a> {
@@ -161,6 +170,7 @@ impl<'a> Collector<'a> {
                 identity,
                 resolution: Resolution::Resolved,
                 role: None,
+                di_supported: false,
             })
             .collect();
         self.evidence.occurrences.push(Occurrence {
@@ -266,11 +276,12 @@ fn read_containers(
     ordinary: &Value,
     hidden: &Value,
     evidence: &mut Evidence,
-) -> Result<(), SourceFailure> {
+) -> Result<symgraph_graph::ConstructorWiring, SourceFailure> {
     let mut ordinary = ContainerRecords::parse(ordinary, CONTAINER)?;
     let mut hidden = ContainerRecords::parse(hidden, HIDDEN_CONTAINER)?;
     ordinary.exclude_duplicates(&hidden.ids(), false);
     hidden.exclude_duplicates(&ordinary.ids(), true);
+    let wiring = wiring::collect([&ordinary, &hidden]);
     read_container(
         ordinary,
         CONTAINER,
@@ -283,7 +294,7 @@ fn read_containers(
         "hidden dev container services",
         evidence,
     );
-    Ok(())
+    Ok(wiring)
 }
 
 fn read_container(

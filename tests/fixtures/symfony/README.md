@@ -24,6 +24,8 @@ The fixture pins Symfony FrameworkBundle and Console to 8.2.2. Composer resolves
 | `$box->get()->run()` in `probe` | The PHPDoc template carries `Inherited` through `Box::get`. Its `run` method is inherited from `Base`. |
 | `helper()` and `Listener::getSubscribedEvents()` in `probe` | A direct function invocation and a static method invocation. |
 | `callers Fixture\Listener::onEvent` | Known method with zero invocations. |
+| Direct and immediate local calls in `WiredOperation::invoke` | Both sites retain `Operation::run`, `Base::run` and `Alternate::run`. Only the inherited implementation `Base::run` has `di_supported: true`. |
+| Calls in `ConflictingOperation::invoke`, `ConfiguredOperation::invoke` and `InlineOperation::invoke` | A conflicting binding, a configured method call and a nested inline consumer each prevent DI support. |
 
 ## Framework answer key
 

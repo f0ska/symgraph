@@ -28,10 +28,12 @@ fn source_failure(failure: SourceFailure) -> String {
 }
 
 pub(crate) fn build(selection: &Selection, timings: &mut Timings) -> Result<Graph, String> {
-    let php =
-        phase(timings, "php", || symgraph_php::extract(&selection.root)).map_err(source_failure)?;
-    let console = phase(timings, "console", || {
-        symgraph_console::extract(&selection.root, &selection.console)
+    let (console, wiring) = phase(timings, "console", || {
+        symgraph_console::extract_with_wiring(&selection.root, &selection.console)
+    })
+    .map_err(source_failure)?;
+    let php = phase(timings, "php", || {
+        symgraph_php::extract_with_wiring(&selection.root, &wiring)
     })
     .map_err(source_failure)?;
     Ok(phase(timings, "graph", || Graph::new([php, console])))

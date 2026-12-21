@@ -65,12 +65,22 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 - Listener target with a declaration → navigate to that declaration even when the registered class inherits the method.
 - `resolved` → treat the relationship as established within its source.
 - `possible` → check the candidate against the call site before claiming runtime use.
+- `di_supported: true` → visible dev constructor wiring supports this possible target.
+- Keep other possible implementations in consideration even in the dev container.
 - `unresolved` → inspect the site for a target the graph could not identify.
 - `incomplete_sources` → check the affected sources before drawing a negative conclusion.
 - `total: 0` → report no indexed matches within the query scope.
 - Empty page with `total > 0` → the requested offset is at or beyond the end of the matches.
 - Unknown subject error → check the namespace, subject prefix and spelling.
 - Need coverage details → repeat the query with `--diagnostics` and inspect stderr.
+
+### What limits DI evidence?
+
+- Only private promoted readonly properties qualify for a DI marker.
+- An effective `__clone` on the consumer or a configured descendant excludes the consumer class.
+- A direct global `clone` call with overrides or unpacking in the declaring class or its composed traits excludes that class.
+- Dynamic clone calls can replace the injected object without changing the marker.
+- Console exports omit configured property values, method arguments and configurators.
 
 ### How do I read the next page?
 
