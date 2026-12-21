@@ -545,7 +545,7 @@ impl Graph {
 
 fn relation_can_target(relation: Relation, kind: &Kind) -> bool {
     match relation {
-        Relation::Aliases | Relation::Injects => *kind == Kind::Service,
+        Relation::Aliases | Relation::CreatedBy | Relation::Injects => *kind == Kind::Service,
         Relation::Dispatches => *kind == Kind::Event,
         Relation::Extends | Relation::Implements | Relation::InstanceOf => *kind == Kind::Class,
         Relation::Calls | Relation::ListenedBy => matches!(kind, Kind::Method | Kind::Function),

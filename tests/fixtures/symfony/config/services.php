@@ -16,5 +16,8 @@ return static function (ContainerConfigurator $container): void {
     $services->set('.fixture.processor', Processor::class)
         ->args([['nested' => ['store' => service('.fixture.store')], 'scalar' => '.fixture.store.second']])
         ->public();
+    $services->set('fixture.factory_product', Store::class)
+        ->factory([service('.fixture.store'), 'create'])
+        ->public();
     $services->set('fixture.listener', Listener::class)->tag('kernel.event_subscriber')->public();
 };

@@ -239,6 +239,16 @@ class Acceptance(unittest.TestCase):
             "/definitions/.fixture.processor/arguments/0/nested/store",
         )
 
+        creation, = self.facts("dependencies", "service:fixture.factory_product", "created_by")
+        self.assertEqual(names(creation), {".fixture.store"})
+        self.assertEqual(creation["source"]["name"], "fixture.factory_product")
+        self.assertEqual(creation["resolution"], "resolved")
+        self.assertEqual(creation["producer"], "container")
+        self.assertEqual(creation["details"], {"factory_method": "create"})
+        self.assertEqual(creation["locator"]["command"], "debug:container")
+        self.assertEqual(creation["locator"]["path"], "/definitions/fixture.factory_product/factory_service")
+        self.assertEqual(self.facts("references", "service:.fixture.store", "created_by"), [creation])
+
     def expect_failure(self, run, diagnostic):
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(run.stdout, b"")
@@ -667,6 +677,12 @@ echo json_encode(['definitions' => ['fixture.service' => [
 <?php
 file_put_contents('exports', json_encode([getcwd(), array_slice($argv, 1)]) . PHP_EOL, FILE_APPEND);
 $argv = array_merge([$argv[0]], array_slice($argv, 4));
+if ($argv[1] === 'debug:container') {
+    echo json_encode(['definitions' => ['fixture.service' => [
+        'factory_service' => 'fixture.factory', 'factory_method' => 'create'
+    ]], 'aliases' => [], 'services' => []]);
+    exit;
+}
 require 'bin/console';
 """)
         wrapper.chmod(0o700)
@@ -693,6 +709,10 @@ require 'bin/console';
         self.assertEqual(self.diagnostics(daemon)["reason"], "started")
         self.assertEqual(fallback.stdout, recheck_fallback.stdout)
         self.assertEqual(fallback.stdout, daemon.stdout)
+        products = self.cli("references", "service:fixture.factory", *prefix, root=self.directory)
+        creation, = json.loads(self.success(products))["occurrences"]
+        self.assertEqual(creation["relation"], "created_by")
+        self.assertEqual(creation["source"]["name"], "fixture.service")
         exports = [
             [str(self.root), ["literal path", "$HOME", "$(touch marker)", label,
                               "--env=dev", "--format=json", *options, "--no-interaction", "--no-ansi"]]

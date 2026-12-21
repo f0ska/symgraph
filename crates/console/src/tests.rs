@@ -135,33 +135,202 @@ fn empty_container() -> Value {
 #[test]
 fn overlapping_container_views_keep_one_preferred_record_per_service() {
     let ordinary = json!({
-        "definitions": {".shared": {"class": "Example", "arguments": []}},
+        "definitions": {
+            ".shared": {"class": "Example", "arguments": [], "factory_service": "discarded"},
+            "visible/~": {"factory_service": "visible", "factory_method": "Create"},
+            "missing-method": {"factory_service": "external"},
+            "competing": {"factory_service": "external", "factory_class": null},
+            "legacy": {"factory": ["Example", "create"]},
+            "function": {"factory_function": "create"},
+            "method-only": {"factory_method": "create"}
+        },
         "aliases": {"visible": {"service": ".shared"}},
         "services": []
     });
     let hidden = json!({
-        "definitions": {".shared": {"class": "Example", "arguments": []}},
+        "definitions": {
+            "visible/~": {"factory_service": "discarded"},
+            ".shared": {"class": "Example", "arguments": [], "factory_service": "external", "factory_method": "::create"},
+            ".inline": {"factory_service": "inline factory service (Example)", "factory_method": "create"},
+            ".malformed": {"factory_service": false, "factory_method": 7},
+            ".empty": {"factory_service": ""}
+        },
         "aliases": {"visible": {"service": ".shared"}, ".unique": {"service": ".shared"}},
         "services": []
     });
     let mut evidence = Evidence::default();
     read_containers(&ordinary, &hidden, &mut evidence).unwrap();
-    assert_eq!(evidence.occurrences.len(), 3);
-    for (id, expected_locator) in [
-        ("visible", CONTAINER.locator("/aliases/visible")),
+
+    let aliases = evidence
+        .occurrences
+        .iter()
+        .filter(|edge| edge.relation == Relation::Aliases)
+        .map(|edge| (edge.source.name.as_str(), edge.locator.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        aliases,
+        [
+            ("visible", CONTAINER.locator("/aliases/visible")),
+            (".unique", HIDDEN_CONTAINER.locator("/aliases/.unique")),
+        ]
+    );
+    let [binding] = evidence
+        .occurrences
+        .iter()
+        .filter(|edge| edge.relation == Relation::InstanceOf && edge.source.name == ".shared")
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one shared binding"));
+    assert_eq!(
+        binding.locator,
+        HIDDEN_CONTAINER.locator("/definitions/.shared/class")
+    );
+
+    let mut actual = evidence
+        .occurrences
+        .iter()
+        .filter(|edge| edge.relation == Relation::CreatedBy)
+        .map(|edge| {
+            (
+                edge.source.name.as_str(),
+                edge.locator.clone(),
+                edge.targets.clone(),
+                edge.details.factory_method.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    let expected = [
+        (".empty", HIDDEN_CONTAINER, ".empty", None, None),
+        (".inline", HIDDEN_CONTAINER, ".inline", None, Some("create")),
+        (".malformed", HIDDEN_CONTAINER, ".malformed", None, None),
         (
             ".shared",
-            HIDDEN_CONTAINER.locator("/definitions/.shared/class"),
+            HIDDEN_CONTAINER,
+            ".shared",
+            Some("external"),
+            None,
         ),
-        (".unique", HIDDEN_CONTAINER.locator("/aliases/.unique")),
-    ] {
-        let edge = evidence
-            .occurrences
-            .iter()
-            .find(|edge| edge.source.name == id)
-            .unwrap();
-        assert_eq!(edge.locator, expected_locator);
-    }
+        (
+            "missing-method",
+            CONTAINER,
+            "missing-method",
+            Some("external"),
+            None,
+        ),
+        (
+            "visible/~",
+            CONTAINER,
+            "visible~1~0",
+            Some("visible"),
+            Some("Create"),
+        ),
+    ]
+    .map(|(id, export, escaped, target, method)| {
+        (
+            id,
+            export.locator(&format!("/definitions/{escaped}/factory_service")),
+            target
+                .into_iter()
+                .map(|name| Target {
+                    identity: Identity::new(Kind::Service, name),
+                    resolution: Resolution::Resolved,
+                    role: None,
+                })
+                .collect::<Vec<_>>(),
+            method,
+        )
+    });
+    assert_eq!(actual, expected);
+
+    let mut gaps = evidence
+        .coverage
+        .iter()
+        .flat_map(|coverage| &coverage.gaps)
+        .filter_map(|gap| {
+            let Locator::Console { path, .. } = gap.locator.as_ref()? else {
+                return None;
+            };
+            let field = path.rsplit('/').next()?;
+            field.starts_with("factory").then(|| {
+                (
+                    gap.owner.as_ref().unwrap().name.as_str(),
+                    field,
+                    gap.relation,
+                    gap.possible_targets.as_deref(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    gaps.sort();
+    let external = [Identity::new(Kind::Service, "external")];
+    assert_eq!(
+        gaps,
+        [
+            (
+                ".empty",
+                "factory_method",
+                Some(Relation::CreatedBy),
+                Some(&[][..])
+            ),
+            (
+                ".empty",
+                "factory_service",
+                Some(Relation::CreatedBy),
+                Some(&[][..])
+            ),
+            (
+                ".inline",
+                "factory_service",
+                Some(Relation::CreatedBy),
+                Some(&[][..])
+            ),
+            (
+                ".malformed",
+                "factory_method",
+                Some(Relation::CreatedBy),
+                Some(&[][..])
+            ),
+            (
+                ".malformed",
+                "factory_service",
+                Some(Relation::CreatedBy),
+                Some(&[][..])
+            ),
+            (
+                ".shared",
+                "factory_method",
+                Some(Relation::CreatedBy),
+                Some(&external[..])
+            ),
+            ("competing", "factory_class", Some(Relation::Injects), None),
+            (
+                "competing",
+                "factory_service",
+                Some(Relation::Injects),
+                None
+            ),
+            (
+                "function",
+                "factory_function",
+                Some(Relation::Injects),
+                None
+            ),
+            ("legacy", "factory", Some(Relation::Injects), None),
+            (
+                "method-only",
+                "factory_method",
+                Some(Relation::Injects),
+                None
+            ),
+            (
+                "missing-method",
+                "factory_method",
+                Some(Relation::CreatedBy),
+                Some(&external[..])
+            ),
+        ]
+    );
 }
 
 #[test]

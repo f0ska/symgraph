@@ -34,6 +34,7 @@ The table records fixture wiring and what survives the prescribed commands on Sy
 | `.fixture.store` and `.fixture.store.second` each bind to `Fixture\Store` | Separate bindings under `/definitions`. |
 | `.fixture.store.alias` aliases `.fixture.store` | `/aliases/.fixture.store.alias` names the target. |
 | `.fixture.processor` takes a nested reference to `.fixture.store` | Typed service reference at `/definitions/.fixture.processor/arguments/0/nested/store`. |
+| `fixture.factory_product` is configured with `.fixture.store::create` | The ordinary export names `.fixture.store` at `/definitions/fixture.factory_product/factory_service` and gives `create` as the factory method. The product has one outgoing `created_by` occurrence and the factory has the same incoming occurrence. |
 | The same argument includes a scalar equal to `.fixture.store.second` | The scalar contributes zero injection edges. |
 | `fixture.visible_store` also binds to `Fixture\Store` | The ordinary export includes this binding. The `--show-hidden` export selects only dot-prefixed IDs. |
 | `fixture.listener` subscribes `Fixture\Listener::onEvent` to `fixture.named` | `/fixture.named/0` gives class, method and priority 11. The export supplies no subscriber origin. The ordinary container export also binds the service ID to `Fixture\Listener`. |

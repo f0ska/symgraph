@@ -24,8 +24,8 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 | Where is this PHP function or method invoked? | `callers` on the callable |
 | Which sites use this symbol, including configured registrations? | `references` on the symbol |
 | What does this callable invoke or dispatch? | `dependencies` on the callable |
-| Which services inject or alias this service? | `references` on the service |
-| Which class, alias target or injected services does this ID depend on? | `dependencies` on the service |
+| Which services inject, alias or use this service as a factory? | `references` on the service |
+| Which class, alias target, injected services or factory does this service depend on? | `dependencies` on the service |
 | Where are the events for this listener dispatched? | `origins` on the callable |
 | Where is this event dispatched? | `references` on the event |
 | Which listeners are registered for this event? | `dependencies` on the event |
@@ -60,6 +60,7 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 - Follow relevant direct edges by querying the next subject.
 - PHP locator → inspect the indicated source range.
 - Console locator → use the command and JSON pointer as evidence of dev configuration.
+- `created_by` → read the exact factory service ID and optional `details.factory_method` as evidence of configured service creation.
 - Listener registration → verify dispatch and delivery separately before claiming the listener runs.
 - Listener target with a declaration → navigate to that declaration even when the registered class inherits the method.
 - `resolved` → treat the relationship as established within its source.

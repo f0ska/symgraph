@@ -50,6 +50,7 @@ php bin/console debug:event-dispatcher --env=dev --format=json --no-interaction 
 | Export | Required interpretation |
 |---|---|
 | [Container JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L125) | Identify definitions and aliases. Preserve service ID, class binding and explicit alias target. Recursively read typed service references in arguments with their argument paths. Preserve referenced external IDs. |
+| Factory data | A definition with `factory_service` and no competing factory form contributes a `created_by` occurrence at the `factory_service` field. Preserve the exact named service ID, including an alias or external ID. Inline factory descriptions and unusable IDs leave the occurrence unresolved. Retain a valid `factory_method` as method evidence. Record coverage gaps for missing service or method evidence and for opaque factory forms. |
 | [Argument data](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L429-L449) | A service-shaped reference supports a configuration edge. Arbitrary scalar strings do not. Record missing detail for opaque factories, closures, inlined definitions, locators and method calls. |
 | [Listener JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L331-L426) | Keep default dispatcher, event key, callable, priority and registration position. Link class methods, named functions and invokable objects when identifiable. Keep anonymous closures unresolved. Do not invent subscriber origin. |
 
@@ -66,6 +67,7 @@ Use a directed graph with multiple occurrences between the same endpoints. Keep 
 | Service | instance_of | PHP class |
 | Service alias | aliases | Service ID |
 | Service | injects | Service ID |
+| Service | created_by | Factory service ID |
 | PHP callable | dispatches | Event |
 | Event | listened_by | PHP callable |
 
@@ -76,6 +78,8 @@ Use `resolved` for an unambiguous fact within its source, `possible` for justifi
 ## Output
 
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.
+
+Run `dependencies service:<product-id>` to find its configured factory service and `references service:<factory-id>` to find services configured to use that factory. A `created_by` occurrence includes `details.factory_method` when the export supplies a usable method name. This is configuration evidence. PHP method lookups use PHP symbol identities and their own evidence.
 
 To trace a listener back to PHP, run `references` on the listener and read the exact event key from the source of its `listened_by` registration. Then run `references event:<key>`. The result includes direct dispatches and possible origins through one wrapper. Each indirect origin is a `dispatches` occurrence at the calling PHP site. Its `details.dispatch_path` lists the wrapper method and Symfony dispatch locator for each matching path. Equivalent paths at the same site count once before pagination.
 

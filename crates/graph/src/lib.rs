@@ -58,6 +58,7 @@ pub enum Producer {
 pub enum Relation {
     Aliases,
     Calls,
+    CreatedBy,
     Dispatches,
     Extends,
     Implements,
@@ -103,11 +104,16 @@ pub struct Details {
     pub position: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dispatch_path: Vec<DispatchPath>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_method: Option<String>,
 }
 
 impl Details {
     fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.position.is_none() && self.dispatch_path.is_empty()
+        self.priority.is_none()
+            && self.position.is_none()
+            && self.dispatch_path.is_empty()
+            && self.factory_method.is_none()
     }
 }
 

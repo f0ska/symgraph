@@ -331,22 +331,7 @@ fn read_container(
                 "definition has no usable argument collection",
             );
         }
-        for key in [
-            "factory",
-            "factory_service",
-            "factory_class",
-            "factory_function",
-            "factory_method",
-        ] {
-            if record.get(key).is_some() {
-                facts.gap(
-                    Some(&source),
-                    Relation::Injects,
-                    &pointer(&path, key),
-                    "factory dependency detail is opaque",
-                );
-            }
-        }
+        factory(&mut facts, &source, &path, record);
         if record.get("calls").is_some() {
             facts.gap(
                 Some(&source),
@@ -386,6 +371,63 @@ fn read_container(
         binding(&mut facts, &source, &path, record.as_str());
     }
     facts.finish();
+}
+
+fn factory(facts: &mut Collector<'_>, source: &Identity, path: &str, record: &Value) {
+    let competing = ["factory", "factory_class", "factory_function"];
+    if record.get("factory_service").is_none()
+        || competing.iter().any(|key| record.get(key).is_some())
+    {
+        for key in competing
+            .into_iter()
+            .chain(["factory_service", "factory_method"])
+        {
+            if record.get(key).is_some() {
+                facts.gap(
+                    Some(source),
+                    Relation::Injects,
+                    &pointer(path, key),
+                    "factory dependency detail is opaque",
+                );
+            }
+        }
+        return;
+    }
+
+    let service_path = pointer(path, "factory_service");
+    let target = field(record, "factory_service")
+        .filter(|name| !(name.starts_with("inline factory service (") && name.ends_with(')')))
+        .map(|name| Identity::new(Kind::Service, name));
+    if target.is_none() {
+        facts.gap_with_targets(
+            Some(source),
+            Relation::CreatedBy,
+            &service_path,
+            "factory has no usable service ID",
+            Some(Vec::new()),
+        );
+    }
+
+    let method = field(record, "factory_method").filter(|name| php_identifier(name));
+    if method.is_none() {
+        facts.gap_with_targets(
+            Some(source),
+            Relation::CreatedBy,
+            &pointer(path, "factory_method"),
+            "factory has no usable method",
+            Some(target.iter().cloned().collect()),
+        );
+    }
+    facts.occurrence(
+        source,
+        Relation::CreatedBy,
+        &service_path,
+        target,
+        Details {
+            factory_method: method.map(str::to_owned),
+            ..Details::default()
+        },
+    );
 }
 
 fn binding(facts: &mut Collector<'_>, source: &Identity, path: &str, class: Option<&str>) {
