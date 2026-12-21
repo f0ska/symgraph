@@ -104,10 +104,31 @@ impl<'a> Collector<'a> {
         identity
     }
 
-    fn gap(&mut self, path: &str, reason: &'static str) {
+    fn gap(
+        &mut self,
+        owner: Option<&Identity>,
+        relation: Relation,
+        path: &str,
+        reason: &'static str,
+    ) {
+        self.gap_with_targets(owner, relation, path, reason, None);
+    }
+
+    fn gap_with_targets(
+        &mut self,
+        owner: Option<&Identity>,
+        relation: Relation,
+        path: &str,
+        reason: &'static str,
+        possible_targets: Option<Vec<Identity>>,
+    ) {
         self.coverage.gaps.push(Gap {
             reason,
             locator: Some(self.export.locator(path)),
+            owner: owner.cloned(),
+            relation: Some(relation),
+            target_kind: None,
+            possible_targets,
         });
     }
 
@@ -259,6 +280,8 @@ fn read_container(
 
     // The descriptor can unwrap DI argument wrappers into ordinary nested arrays or references.
     facts.gap(
+        None,
+        Relation::Injects,
         "",
         "Console can omit argument wrapper detail for closures and service locators",
     );
@@ -286,6 +309,8 @@ fn read_container(
             );
         } else {
             facts.gap(
+                Some(&source),
+                Relation::Injects,
                 &pointer(&path, "arguments"),
                 "definition has no usable argument collection",
             );
@@ -298,11 +323,18 @@ fn read_container(
             "factory_method",
         ] {
             if record.get(key).is_some() {
-                facts.gap(&pointer(&path, key), "factory dependency detail is opaque");
+                facts.gap(
+                    Some(&source),
+                    Relation::Injects,
+                    &pointer(&path, key),
+                    "factory dependency detail is opaque",
+                );
             }
         }
         if record.get("calls").is_some() {
             facts.gap(
+                Some(&source),
+                Relation::Injects,
                 &pointer(&path, "calls"),
                 "method call argument detail is opaque",
             );
@@ -315,7 +347,12 @@ fn read_container(
         let source = facts.node(Kind::Service, &id);
         let target = field(record, "service").map(|name| Identity::new(Kind::Service, name));
         if target.is_none() {
-            facts.gap(&path, "alias has no usable target");
+            facts.gap(
+                Some(&source),
+                Relation::Aliases,
+                &path,
+                "alias has no usable target",
+            );
         }
         facts.occurrence(
             &source,
@@ -340,7 +377,12 @@ fn binding(facts: &mut Collector<'_>, source: &Identity, path: &str, class: Opti
         .filter(|name| php_name(name))
         .map(|name| Identity::new(Kind::Class, name));
     if target.is_none() {
-        facts.gap(path, "service has no usable class binding");
+        facts.gap(
+            Some(source),
+            Relation::InstanceOf,
+            path,
+            "service has no usable class binding",
+        );
     }
     facts.occurrence(
         source,
@@ -371,7 +413,12 @@ fn visit_argument(
             .and_then(|_| field(value, "id"))
             .map(|id| Identity::new(Kind::Service, id));
         if target.is_none() {
-            facts.gap(path, "service reference has no usable typed target");
+            facts.gap(
+                Some(source),
+                Relation::Injects,
+                path,
+                "service reference has no usable typed target",
+            );
         }
         facts.count("service_references");
         facts.occurrence(source, Relation::Injects, path, target, Details::default());
@@ -381,7 +428,12 @@ fn visit_argument(
                 && value.get("arguments").is_some()
                 && value.get("public").is_some()))
     {
-        facts.gap(path, "argument dependency detail is opaque");
+        facts.gap(
+            Some(source),
+            Relation::Injects,
+            path,
+            "argument dependency detail is opaque",
+        );
     } else if let Some(children) = entries(value) {
         for (key, item) in children {
             visit_argument(facts, source, &pointer(path, &key), item, true);
@@ -405,21 +457,43 @@ fn read_events(value: &Value, evidence: &mut Evidence) -> Result<(), SourceFailu
         let source = facts.node(Kind::Event, &key);
         let path = pointer("", &key);
         let Some(registrations) = registrations.as_array() else {
-            facts.gap(&path, "event has no usable listener list");
+            facts.gap(
+                Some(&source),
+                Relation::ListenedBy,
+                &path,
+                "event has no usable listener list",
+            );
             continue;
         };
         for (position, registration) in registrations.iter().enumerate() {
             facts.count("listeners");
             let path = pointer(&path, &position.to_string());
             let target = listener_target(registration);
+            let anonymous = field(registration, "type") == Some("closure")
+                && registration.get("name").is_none()
+                && registration.get("class").is_none();
+            let possible_targets = if anonymous {
+                Some(Vec::new())
+            } else {
+                target.clone().map(|identity| vec![identity])
+            };
             if target.is_none() {
-                facts.gap(&path, "listener has no identifiable PHP callable");
+                facts.gap_with_targets(
+                    Some(&source),
+                    Relation::ListenedBy,
+                    &path,
+                    "listener has no identifiable PHP callable",
+                    possible_targets.clone(),
+                );
             }
             let priority = registration.get("priority").and_then(Value::as_i64);
             if priority.is_none() {
-                facts.gap(
+                facts.gap_with_targets(
+                    Some(&source),
+                    Relation::ListenedBy,
                     &pointer(&path, "priority"),
                     "listener has no usable priority",
+                    possible_targets,
                 );
             }
             facts.occurrence(

@@ -85,13 +85,22 @@ pub enum Role {
 pub struct Target {
     pub identity: Identity,
     pub resolution: Resolution,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
+}
+
+impl Details {
+    fn is_empty(&self) -> bool {
+        self.priority.is_none() && self.position.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -107,7 +116,17 @@ pub struct Occurrence {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Gap {
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub locator: Option<Locator>,
+    #[serde(skip)]
+    pub owner: Option<Identity>,
+    #[serde(skip)]
+    pub relation: Option<Relation>,
+    #[serde(skip)]
+    pub target_kind: Option<Kind>,
+    /// None means unknown. An empty list means no named incoming target.
+    #[serde(skip)]
+    pub possible_targets: Option<Vec<Identity>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,9 +137,16 @@ pub struct Coverage {
     pub gaps: Vec<Gap>,
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct InheritedMethod {
+    pub receiver: Identity,
+    pub declaration: Identity,
+}
+
 #[derive(Default)]
 pub struct Evidence {
     pub declarations: Vec<Declaration>,
+    pub inherited_methods: Vec<InheritedMethod>,
     pub occurrences: Vec<Occurrence>,
     pub coverage: Vec<Coverage>,
 }

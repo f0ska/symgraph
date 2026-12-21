@@ -23,7 +23,7 @@ symgraph callers 'Symfony\Component\HttpKernel\EventListener\RouterListener::onK
 python3 /path/to/measure.py /path/to/symgraph dependencies 'event:kernel.request'
 ```
 
-Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script prints phase timings, answer size, occurrence counts and source coverage aggregates.
+Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script invokes SymGraph with `--diagnostics` and prints phase timings, stdout answer size, occurrence counts and source coverage aggregates.
 
 ## Controlled fixture
 

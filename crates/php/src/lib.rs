@@ -69,6 +69,10 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
                         start: 0,
                         end: file.size,
                     }),
+                    owner: None,
+                    relation: None,
+                    target_kind: None,
+                    possible_targets: None,
                 });
             } else {
                 let names = NameResolver::new(&arena).resolve(program);
@@ -113,21 +117,13 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
             program,
             &names,
             &metadata,
-            &editor,
+            (&editor, &artifacts),
             &paths[&file.id],
             scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-            &mut evidence,
+            (&mut evidence, &mut coverage.gaps),
         );
     }
 
-    for occurrence in &evidence.occurrences {
-        if occurrence.targets.is_empty() {
-            coverage.gaps.push(Gap {
-                reason: "php_target_unresolved",
-                locator: Some(occurrence.locator.clone()),
-            });
-        }
-    }
     coverage
         .counts
         .insert("declarations".into(), evidence.declarations.len());

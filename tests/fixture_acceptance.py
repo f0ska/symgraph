@@ -28,11 +28,11 @@ class Acceptance(unittest.TestCase):
         runs = [self.run_cli(operation, subject, *args) for _ in range(3)]
         for run in runs:
             self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
+            self.assertEqual(run.stderr, b"")
         self.assertEqual(runs[0].stdout, runs[1].stdout)
         self.assertEqual(runs[0].stdout, runs[2].stdout)
         data = json.loads(runs[0].stdout)
         self.assertEqual(data["query"], operation)
-        self.assertEqual(data["environment"], "dev")
         return data
 
     def facts(self, operation, subject, relation):
@@ -61,13 +61,18 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(listener["details"]["position"], 0)
         self.assertEqual(listener["locator"]["command"], "debug:event-dispatcher")
         self.assertEqual(listener["locator"]["path"], "/fixture.named/0")
-        self.assertIsNotNone(listener["targets"][0]["declaration"])
+        declaration = listener["targets"][0]["declaration"]
+        self.assertEqual(declaration["path"], "src/Listener.php")
+        self.assertEqual(self.source_text({"locator": declaration}), "onEvent")
         self.assertEqual(closure["details"]["priority"], -3)
         self.assertEqual(closure["details"]["position"], 1)
         self.assertEqual(closure["locator"]["path"], "/fixture.named/1")
         self.assertEqual(closure["resolution"], "unresolved")
         self.assertEqual(names(closure), set())
         self.assertEqual(self.facts("references", HANDLER, "listened_by"), [listener])
+        declaring_method = r"Fixture\BaseListener::onEvent"
+        self.assertEqual(self.facts("references", declaring_method, "listened_by"), [listener])
+        self.assertEqual(self.query("callers", declaring_method)["total"], 0)
         self.assertEqual(self.query("callers", HANDLER)["total"], 0)
 
     def test_dispatch_with_inferred_event_name(self):
@@ -75,6 +80,50 @@ class Acceptance(unittest.TestCase):
             "dependencies", r"Fixture\Processor::processByClass", "dispatches"
         )
         self.assertEqual(names(dispatch), {r"Fixture\Event"})
+
+    def test_output_modes(self):
+        default = self.run_cli("callers", HANDLER)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(default.stderr, b"")
+        answer = json.loads(default.stdout)
+        self.assertEqual(answer["total"], 0)
+        self.assertEqual(answer["unresolved_count"], 0)
+        self.assertLessEqual(
+            set(answer),
+            {"query", "subject", "occurrences", "incomplete_sources",
+             "total", "unresolved_count", "truncated"},
+        )
+
+        opted_in = self.run_cli("--diagnostics", "callers", HANDLER)
+        self.assertEqual(opted_in.returncode, 0, opted_in.stderr)
+        self.assertEqual(opted_in.stdout, default.stdout)
+        lines = opted_in.stderr.decode().splitlines()
+        diagnostics = json.loads(next(line.removeprefix("diagnostics ") for line in lines
+                                      if line.startswith("diagnostics ")))
+        self.assertEqual(diagnostics["environment"], "dev")
+        self.assertIn("src", diagnostics["covered_roots"])
+        coverage = diagnostics["coverage"]
+        self.assertEqual({source["producer"] for source in coverage},
+                         {"php", "container", "event_dispatcher"})
+        for source in coverage:
+            self.assertTrue(source["counts"])
+            self.assertEqual(len(source["gaps"]), min(50, source["gap_count"]))
+        self.assertEqual({line.split()[1] for line in lines if line.startswith("timing ")},
+                         {"php", "console", "graph", "query", "total"})
+
+    def test_unresolved_method_does_not_limit_named_function_callers(self):
+        result = self.run_cli("callers", r"Fixture\helper")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["total"], 1)
+        self.assertNotIn("incomplete_sources", answer)
+
+    def test_invalid_diagnostics_flags(self):
+        for flags, diagnostic in [
+            (("--diagnostics=true",), "unknown option"),
+            (("--diagnostics", "--diagnostics"), "duplicate --diagnostics"),
+        ]:
+            self.expect_failure(self.run_cli("callers", HANDLER, *flags), diagnostic)
 
     def test_calls_and_limit(self):
         callers = self.query("callers", SAVE)
@@ -85,6 +134,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(call["relation"], "calls")
             self.assertEqual(call["source"]["name"], PROCESS)
             self.assertIn("save", self.source_text(call))
+            self.assertNotIn("details", call)
         limited = self.query("callers", SAVE, "--limit", "1")
         self.assertEqual(limited["total"], 2)
         self.assertEqual(limited["occurrences"], [first])
@@ -132,6 +182,7 @@ class Acceptance(unittest.TestCase):
             if service.startswith("."):
                 command += " --show-hidden"
             self.assertEqual(binding["locator"]["command"], command)
+        self.assertNotIn("incomplete_sources", self.query("dependencies", "service:.fixture.store.alias"))
         alias, = self.facts("dependencies", "service:.fixture.store.alias", "aliases")
         self.assertEqual(names(alias), {".fixture.store"})
         self.assertEqual(self.facts("dependencies", "service:.fixture.store", "aliases"), [])
@@ -149,7 +200,8 @@ class Acceptance(unittest.TestCase):
         self.assertIn(diagnostic.encode(), run.stderr.lower())
 
     def test_unknown_subject(self):
-        self.expect_failure(self.run_cli("references", r"Fixture\MissingSubject"), "unknown")
+        for mode in ((), ("--diagnostics",)):
+            self.expect_failure(self.run_cli(*mode, "references", r"Fixture\MissingSubject"), "unknown")
 
     def test_console_source_failures(self):
         sources = (
@@ -178,8 +230,9 @@ class Acceptance(unittest.TestCase):
                         "}\n"
                         "require __DIR__.'/original';\n"
                     )
-                    run = self.run_cli("dependencies", PROCESS, cwd=root)
-                    self.expect_failure(run, command)
+                    for mode in ((), ("--diagnostics",)):
+                        run = self.run_cli(*mode, "dependencies", PROCESS, cwd=root)
+                        self.expect_failure(run, command)
 
 
 if __name__ == "__main__":

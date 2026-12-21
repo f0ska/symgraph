@@ -149,5 +149,9 @@ fn missing(coverage: &mut Coverage, reason: &'static str) {
     coverage.gaps.push(Gap {
         reason,
         locator: None,
+        owner: None,
+        relation: None,
+        target_kind: None,
+        possible_targets: None,
     });
 }

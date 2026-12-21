@@ -67,13 +67,17 @@ Use a directed graph with multiple occurrences between the same endpoints. Keep 
 | PHP callable | dispatches | Event |
 | Event | listened_by | PHP callable |
 
-Preserve each edge's producer, resolution and locator. Use file and source range for PHP, command and JSON record path for Console. A listener's declaration is an additional navigation location. Keep multiple services of one class separate. Never promote an injection or a registration to a direct PHP call.
+Preserve each edge's producer, resolution and locator. Use file and source range for PHP, command and JSON record path for Console. A listener target keeps the registered receiver and method, with the declaring method's locator as an additional navigation location when available. References to either the registered method or its inherited declaration return the same registration. Keep multiple services of one class separate. Never promote an injection or a registration to a direct PHP call.
 
 Use `resolved` for an unambiguous fact within its source, `possible` for justified candidates and `unresolved` for an observed dependency with no target. Retain unresolved observations on their source. Keep candidates grouped by occurrence. A configured listener can be resolved as a registration even when actual delivery is unknown.
 
 ## Output
 
-Write one JSON result to stdout. Include query, canonical subject, environment, covered roots, source coverage, matching occurrences, unresolved counts and truncation. Identify missing evidence separately from a valid empty answer. Send diagnostics and phase timings to stderr. Exclude volatile values from canonical output.
+Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.
+
+When source limits affect a query, include the relevant producers in `incomplete_sources`, even when the result is empty. An incoming match requires a known target. Source limits do not add to the incoming match or unresolved counts. A gap with a known owner contributes only to that owner's outgoing dependencies.
+
+Successful default invocations leave stderr empty. The standalone `--diagnostics` flag keeps stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
 
 Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. Apply a positive `--limit` after sorting, default 50 occurrences. Report the total before truncation. Never return the whole graph to answer one query.
 

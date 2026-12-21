@@ -35,12 +35,16 @@ namespace Demo;
 interface Runner { public function run(): void; }
 class ParentRunner implements Runner {
     public function run(): void {}
+    public function __invoke(): void {}
     public static function staticRun(): void {}
+    private function hidden(): void {}
 }
 class ChildRunner extends ParentRunner {}
+class GrandchildRunner extends ChildRunner {}
+class OverrideRunner extends ParentRunner { public function run(): void {} }
 class OtherRunner implements Runner { public function run(): void {} }
 function helper(): void {}
-function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector): void {
+function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open): void {
     $runner->run();
     $runner->run();
     $runner->run(...);
@@ -49,10 +53,55 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     $runner->$selector();
     helper();
     strlen('stub');
+    (new ParentRunner())->run();
+    (new ParentRunner())?->run();
+    $open->run();
 }
 "#;
     let project = Project::new(source);
     let evidence = extract(&project.0).unwrap();
+    let inherited: Vec<_> = evidence
+        .inherited_methods
+        .iter()
+        .filter(|method| method.receiver.name.starts_with("Demo\\"))
+        .map(|method| {
+            (
+                method.receiver.name.as_str(),
+                method.declaration.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        inherited,
+        [
+            (
+                "Demo\\ChildRunner::__invoke",
+                "Demo\\ParentRunner::__invoke"
+            ),
+            ("Demo\\ChildRunner::run", "Demo\\ParentRunner::run"),
+            (
+                "Demo\\ChildRunner::staticRun",
+                "Demo\\ParentRunner::staticRun"
+            ),
+            (
+                "Demo\\GrandchildRunner::__invoke",
+                "Demo\\ParentRunner::__invoke"
+            ),
+            ("Demo\\GrandchildRunner::run", "Demo\\ParentRunner::run"),
+            (
+                "Demo\\GrandchildRunner::staticRun",
+                "Demo\\ParentRunner::staticRun"
+            ),
+            (
+                "Demo\\OverrideRunner::__invoke",
+                "Demo\\ParentRunner::__invoke"
+            ),
+            (
+                "Demo\\OverrideRunner::staticRun",
+                "Demo\\ParentRunner::staticRun"
+            ),
+        ]
+    );
     let calls: Vec<_> = evidence
         .occurrences
         .iter()
@@ -77,7 +126,10 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
             "ChildRunner::staticRun()",
             "$runner->$selector()",
             "helper()",
-            "strlen('stub')"
+            "strlen('stub')",
+            "(new ParentRunner())->run()",
+            "(new ParentRunner())?->run()",
+            "$open->run()"
         ]
     );
     for occurrence in &calls[..2] {
@@ -104,6 +156,19 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     assert!(calls[4].targets.is_empty());
     assert_eq!(calls[5].targets[0].identity.name, "Demo\\helper");
     assert_eq!(calls[6].targets[0].identity.name, "strlen");
+    for call in &calls[7..9] {
+        assert_eq!(call.targets.len(), 1);
+        assert_eq!(call.targets[0].identity.name, "Demo\\ParentRunner::run");
+        assert_eq!(call.targets[0].role, Some(Role::Declared));
+    }
+    assert!(
+        calls[9]
+            .targets
+            .iter()
+            .any(|target| target.identity.name == "Demo\\OverrideRunner::run"
+                && target.role == Some(Role::Candidate)
+                && target.resolution == Resolution::Possible)
+    );
 }
 
 #[test]
@@ -116,12 +181,16 @@ interface EventDispatcherInterface {
 }
 namespace Demo;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
-final class Changed {}
+final class Changed { public const NAME = 'Demo.Changed'; }
 class Unrelated { public function dispatch(object $event): void {} }
-function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $other): void {
+function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $other, string $unknown): void {
     $dispatcher->dispatch($event);
     $dispatcher->dispatch(eventName: 'demo.changed', event: $event);
+    $dispatcher->dispatch(eventName: Changed::NAME, event: $event);
+    $dispatcher->dispatch($event, null);
     $dispatcher->dispatch($event, $event::class);
+    $dispatcher->dispatch($event, $unknown);
+    $dispatcher->dispatch(...[$event, Changed::NAME]);
     $other->dispatch($event);
 }
 "#,
@@ -132,15 +201,22 @@ function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $o
         .iter()
         .filter(|item| item.relation == Relation::Dispatches)
         .collect();
-    assert_eq!(dispatches.len(), 3);
-    for (occurrence, name) in dispatches.iter().zip(["Demo\\Changed", "demo.changed"]) {
+    assert_eq!(dispatches.len(), 7);
+    for (occurrence, name) in dispatches.iter().zip([
+        "Demo\\Changed",
+        "demo.changed",
+        "Demo.Changed",
+        "Demo\\Changed",
+        "Demo\\Changed",
+    ]) {
         assert_eq!(occurrence.source.name, "Demo\\emit");
-        assert_eq!(occurrence.targets.len(), 1);
+        assert_eq!(occurrence.targets.len(), 1, "dispatch of {name}");
         assert_eq!(occurrence.targets[0].identity.name, name);
         assert_eq!(occurrence.targets[0].identity.kind, Kind::Event);
         assert_eq!(occurrence.targets[0].resolution, Resolution::Possible);
     }
-    assert!(dispatches[2].targets.is_empty());
+    assert!(dispatches[5].targets.is_empty());
+    assert!(dispatches[6].targets.is_empty());
 }
 
 #[test]
@@ -189,4 +265,45 @@ class Worker { public function work(): void {} }
         );
     }
     assert_eq!(evidence.coverage[0].counts["vendor_files"], 1);
+    assert!(
+        evidence
+            .inherited_methods
+            .iter()
+            .any(|method| method.receiver.name == "Pkg\\Boxed::first"
+                && method.declaration.name == "Pkg\\BaseBox::first")
+    );
+}
+
+#[test]
+fn unresolved_named_php_uses_scope_incoming_gaps() {
+    use std::num::NonZeroUsize;
+    use symgraph_graph::{Graph, Producer, Query};
+
+    let project = Project::new(
+        r#"<?php
+namespace Demo;
+class PresentType {}
+function present(): void {}
+function run(): void {
+    \Demo\missing();
+    new \Demo\MissingType();
+}
+"#,
+    );
+    fs::write(project.0.join("composer.json"), "{}").unwrap();
+    let composer = project.0.join("vendor/composer");
+    fs::create_dir_all(&composer).unwrap();
+    fs::write(composer.join("installed.json"), "[]").unwrap();
+    let graph = Graph::new([extract(&project.0).unwrap()]);
+    for (query, subject) in [
+        (Query::Callers, "Demo\\present"),
+        (Query::References, "Demo\\present"),
+        (Query::References, "Demo\\PresentType"),
+    ] {
+        let answer = graph.answer(query, subject, NonZeroUsize::MIN).unwrap();
+        assert!(
+            !answer.incomplete_sources.contains(&Producer::Php),
+            "{query:?} {subject}"
+        );
+    }
 }

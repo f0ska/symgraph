@@ -39,7 +39,7 @@ def measure(binary, operation, subject):
     with TemporaryFile() as stdout, TemporaryFile() as stderr:
         start = time.monotonic()
         with subprocess.Popen(
-            [binary, operation, subject], stdout=stdout, stderr=stderr
+            [binary, "--diagnostics", operation, subject], stdout=stdout, stderr=stderr
         ) as child:
             peak = 0
             samples = 0
@@ -72,9 +72,13 @@ def measure(binary, operation, subject):
             result["relations"] = dict(Counter(
                 fact["relation"] for fact in answer["occurrences"]
             ))
+            report = json.loads(next(
+                line.removeprefix("diagnostics ") for line in diagnostics.splitlines()
+                if line.startswith("diagnostics ")
+            ))
             result["coverage"] = [
                 {key: coverage[key] for key in ("producer", "counts", "gap_count")}
-                for coverage in answer["coverage"]
+                for coverage in report["coverage"]
             ]
         else:
             for source in ("PHP:", "debug:container", "debug:event-dispatcher",

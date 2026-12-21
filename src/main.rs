@@ -8,9 +8,10 @@ use symgraph_graph::{Graph, LookupError, Producer, Query, SourceFailure};
 
 fn arguments(
     args: impl IntoIterator<Item = String>,
-) -> Result<(Query, String, NonZeroUsize), &'static str> {
+) -> Result<(Query, String, NonZeroUsize, bool), &'static str> {
     let mut operands = Vec::new();
     let mut limit = None;
+    let mut diagnostics = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let value = if arg == "--limit" {
@@ -27,12 +28,21 @@ fn arguments(
                     .parse()
                     .map_err(|_| "--limit must be a positive integer")?,
             );
+        } else if arg == "--diagnostics" {
+            if diagnostics {
+                return Err("duplicate --diagnostics");
+            }
+            diagnostics = true;
+        } else if arg.starts_with("--") {
+            return Err("unknown option");
         } else {
             operands.push(arg);
         }
     }
     let [query, subject] = operands.as_slice() else {
-        return Err("usage: symgraph <references|dependencies|callers> <subject> [--limit N]");
+        return Err(
+            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--diagnostics]",
+        );
     };
     let query = match query.as_str() {
         "references" => Query::References,
@@ -47,6 +57,7 @@ fn arguments(
         query,
         subject.clone(),
         limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+        diagnostics,
     ))
 }
 
@@ -54,10 +65,12 @@ fn timing(phase: &str, elapsed: Duration) {
     eprintln!("timing {phase} {:.6}s", elapsed.as_secs_f64());
 }
 
-fn phase<T>(name: &str, operation: impl FnOnce() -> T) -> T {
+fn phase<T>(diagnostics: bool, name: &str, operation: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let value = operation();
-    timing(name, start.elapsed());
+    if diagnostics {
+        timing(name, start.elapsed());
+    }
     value
 }
 
@@ -70,7 +83,7 @@ fn source_failure(failure: SourceFailure) -> String {
     format!("{source}: {}", failure.reason)
 }
 
-fn run() -> Result<(), String> {
+fn run(start: Instant) -> Result<(), String> {
     let args = env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
@@ -79,20 +92,41 @@ fn run() -> Result<(), String> {
         println!("symgraph {} (Mago 1.68.0)", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let (query, subject, limit) = arguments(args)?;
+    let (query, subject, limit, diagnostics) = arguments(args)?;
+    let result = query_application(query, &subject, limit, diagnostics);
+    if diagnostics {
+        timing("total", start.elapsed());
+    }
+    result
+}
+
+fn query_application(
+    query: Query,
+    subject: &str,
+    limit: NonZeroUsize,
+    diagnostics: bool,
+) -> Result<(), String> {
     let root = env::current_dir().map_err(|_| "application root unavailable")?;
-    let php = phase("php", || symgraph_php::extract(&root)).map_err(source_failure)?;
-    let console = phase("console", || symgraph_console::extract(&root)).map_err(source_failure)?;
-    let graph = phase("graph", || Graph::new([php, console]));
+    let php = phase(diagnostics, "php", || symgraph_php::extract(&root)).map_err(source_failure)?;
+    let console = phase(diagnostics, "console", || symgraph_console::extract(&root))
+        .map_err(source_failure)?;
+    let graph = phase(diagnostics, "graph", || Graph::new([php, console]));
     let answer =
-        phase("query", || graph.answer(query, &subject, limit)).map_err(|error| match error {
-            LookupError::Unknown => "unknown subject".to_owned(),
-            LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
-            LookupError::Ambiguous(candidates) => format!(
-                "ambiguous subject: {}",
-                serde_json::to_string(&candidates).expect("identity serializes"),
-            ),
+        phase(diagnostics, "query", || graph.answer(query, subject, limit)).map_err(|error| {
+            match error {
+                LookupError::Unknown => "unknown subject".to_owned(),
+                LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
+                LookupError::Ambiguous(candidates) => format!(
+                    "ambiguous subject: {}",
+                    serde_json::to_string(&candidates).expect("identity serializes"),
+                ),
+            }
         })?;
+    if diagnostics {
+        let data = serde_json::to_string(&graph.diagnostics())
+            .map_err(|_| "cannot serialize diagnostics")?;
+        eprintln!("diagnostics {data}");
+    }
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &answer).map_err(|_| "cannot write query result")?;
     writeln!(stdout).map_err(|_| "cannot write query result")?;
@@ -100,10 +134,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let start = Instant::now();
-    let result = run();
-    timing("total", start.elapsed());
-    match result {
+    match run(Instant::now()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use mago_analyzer::artifacts::AnalysisArtifacts;
 use mago_analyzer::artifacts::editor::{EditorFileData, MethodReference};
 use mago_codex::{identifier::method::MethodIdentifier, metadata::CodebaseMetadata};
 use mago_database::file::FileId;
@@ -37,7 +38,41 @@ pub(crate) fn declarations(
             class.span,
             class.name_span,
         );
+        if !paths.contains_key(&class.span.file_id)
+            || class.name_span.is_none()
+            || !(class.kind.is_class() || class.kind.is_enum())
+        {
+            continue;
+        }
+        for (&selector, &declaring) in &class.declaring_method_ids {
+            let receiver = MethodIdentifier::new(class.name, selector);
+            if declaring.get_class_name() == class.name {
+                continue;
+            }
+            let Some(method) = metadata.get_method_by_id(&declaring) else {
+                continue;
+            };
+            if method.name_span.is_none()
+                || method.flags.is_magic_method()
+                || !paths.contains_key(&method.span.file_id)
+                || !metadata
+                    .get_method_visibility_by_id(&receiver)
+                    .is_some_and(|visibility| !visibility.is_private())
+            {
+                continue;
+            }
+            let name = if selector == declaring.get_method_name() {
+                method.original_name
+            } else {
+                selector
+            };
+            evidence.inherited_methods.push(InheritedMethod {
+                receiver: Identity::new(Kind::Method, format!("{}::{name}", class.original_name)),
+                declaration: method_identity(metadata, declaring),
+            });
+        }
     }
+    evidence.inherited_methods.sort();
     for ((owner, _), function) in &metadata.function_likes {
         let identity = if owner.is_empty() {
             Identity::new(Kind::Function, function.original_name.to_string())
@@ -75,16 +110,17 @@ struct FileFacts<'data, 'arena> {
     path: &'data str,
     excluded_names: BTreeSet<u32>,
     evidence: &'data mut Evidence,
+    gaps: &'data mut Vec<Gap>,
 }
 
 pub(crate) fn extract_file<'arena>(
     program: &Program<'arena>,
     names: &ResolvedNames<'arena>,
     metadata: &CodebaseMetadata,
-    editor: &EditorFileData,
+    (editor, mut artifacts): (&EditorFileData, &AnalysisArtifacts),
     path: &str,
     scopes: &[(Span, Span, Identity)],
-    evidence: &mut Evidence,
+    (evidence, gaps): (&mut Evidence, &mut Vec<Gap>),
 ) {
     let mut methods = BTreeMap::<_, Vec<_>>::new();
     for reference in &editor.methods {
@@ -106,19 +142,33 @@ pub(crate) fn extract_file<'arena>(
         path,
         excluded_names,
         evidence,
+        gaps,
     };
-    facts.walk_program(program, &mut ());
+    facts.walk_program(program, &mut artifacts);
     for (start, end, name, _) in names.iter() {
         if !facts.excluded_names.contains(&start)
             && let Some(identity) = class_identity(metadata, name)
         {
-            facts.record(Relation::References, (start, end), vec![resolved(identity)]);
+            facts.record(
+                Relation::References,
+                (start, end),
+                vec![resolved(identity)],
+                Some(Kind::Class),
+                None,
+            );
         }
     }
 }
 
 impl FileFacts<'_, '_> {
-    fn record(&mut self, relation: Relation, (start, end): (u32, u32), mut targets: Vec<Target>) {
+    fn record(
+        &mut self,
+        relation: Relation,
+        (start, end): (u32, u32),
+        mut targets: Vec<Target>,
+        target_kind: Option<Kind>,
+        possible_targets: Option<Vec<Identity>>,
+    ) {
         let source = self
             .scopes
             .iter()
@@ -130,15 +180,26 @@ impl FileFacts<'_, '_> {
             );
         targets.sort();
         targets.dedup();
+        let locator = Locator::Php {
+            path: self.path.into(),
+            start,
+            end,
+        };
+        if targets.is_empty() {
+            self.gaps.push(Gap {
+                reason: "php_target_unresolved",
+                locator: Some(locator.clone()),
+                owner: Some(source.clone()),
+                relation: Some(relation),
+                target_kind,
+                possible_targets,
+            });
+        }
         self.evidence.occurrences.push(Occurrence {
             relation,
             targets,
             source,
-            locator: Locator::Php {
-                path: self.path.into(),
-                start,
-                end,
-            },
+            locator,
             producer: Producer::Php,
             details: Details::default(),
         });
@@ -146,29 +207,41 @@ impl FileFacts<'_, '_> {
 
     fn named_class(&mut self, name: &Identifier<'_>, relation: Relation) {
         self.excluded_names.insert(name.span().start.offset);
-        let targets = self
-            .names
-            .resolve(name)
+        let name_candidates = self.names.resolve(name);
+        let targets = name_candidates
             .and_then(|name| class_identity(self.metadata, name))
             .map(resolved)
             .into_iter()
             .collect();
-        self.record(relation, name.span().to_offset_tuple(), targets);
+        self.record(
+            relation,
+            name.span().to_offset_tuple(),
+            targets,
+            Some(Kind::Class),
+            name_candidates
+                .map(|name| vec![Identity::new(Kind::Class, String::from_utf8_lossy(name))]),
+        );
     }
 
     fn function(&mut self, callee: &Expression<'_>, span: Span, relation: Relation) {
+        let mut possible_targets = None;
         let targets = if let Expression::Identifier(identifier) = callee {
             self.excluded_names.insert(identifier.span().start.offset);
             let raw = identifier.value();
-            let target = self
-                .names
-                .resolve(identifier)
-                .and_then(|name| self.metadata.get_function(name))
-                .or_else(|| {
-                    (!self.names.is_imported(identifier) && !raw.contains(&b'\\'))
-                        .then(|| self.metadata.get_function(raw))
-                        .flatten()
-                });
+            let name = self.names.resolve(identifier).unwrap_or(raw);
+            let fallback =
+                (!self.names.is_imported(identifier) && !raw.contains(&b'\\')).then_some(raw);
+            let names = std::iter::once(name).chain(fallback);
+            let target = names
+                .clone()
+                .find_map(|name| self.metadata.get_function(name));
+            if target.is_none() {
+                possible_targets = Some(
+                    names
+                        .map(|name| Identity::new(Kind::Function, String::from_utf8_lossy(name)))
+                        .collect(),
+                );
+            }
             target
                 .map(|function| {
                     resolved(Identity::new(
@@ -181,10 +254,21 @@ impl FileFacts<'_, '_> {
         } else {
             Vec::new()
         };
-        self.record(relation, span.to_offset_tuple(), targets);
+        self.record(
+            relation,
+            span.to_offset_tuple(),
+            targets,
+            matches!(callee, Expression::Identifier(_)).then_some(Kind::Function),
+            possible_targets,
+        );
     }
 
-    fn method(&mut self, span: Span, relation: Relation, args: Option<&ArgumentList<'_>>) {
+    fn method(
+        &mut self,
+        span: Span,
+        relation: Relation,
+        instance_call: Option<(&Expression<'_>, &ArgumentList<'_>, &AnalysisArtifacts)>,
+    ) {
         let references = self
             .methods
             .get(&span.to_offset_tuple())
@@ -206,8 +290,15 @@ impl FileFacts<'_, '_> {
                 },
                 role: Some(Role::Declared),
             });
-            is_dispatch |= args.is_some() && dispatcher_contract(self.metadata, reference);
-            if relation == Relation::Calls && !reference.static_access {
+            is_dispatch |= instance_call.is_some() && dispatcher_contract(self.metadata, reference);
+            if let Some((object, _, _)) = instance_call
+                && !reference.static_access
+                && !exact_construction(object)
+                && !self
+                    .metadata
+                    .get_class_like(reference.receiver_class.as_ref())
+                    .is_some_and(|class| class.flags.is_final())
+            {
                 let receiver = reference.receiver_class;
                 let selector = reference.method.get_method_name();
                 for child in self.metadata.get_all_descendants(receiver.as_ref()) {
@@ -231,13 +322,19 @@ impl FileFacts<'_, '_> {
                 }
             }
         }
-        self.record(relation, span.to_offset_tuple(), targets);
-        if is_dispatch && let Some(args) = args {
-            self.dispatch(span, args);
+        self.record(
+            relation,
+            span.to_offset_tuple(),
+            targets,
+            Some(Kind::Method),
+            None,
+        );
+        if is_dispatch && let Some((_, args, artifacts)) = instance_call {
+            self.dispatch(span, args, artifacts);
         }
     }
 
-    fn dispatch(&mut self, span: Span, args: &ArgumentList<'_>) {
+    fn dispatch(&mut self, span: Span, args: &ArgumentList<'_>, artifacts: &AnalysisArtifacts) {
         let mut event = None;
         let mut name = None;
         let mut unpacked = false;
@@ -252,15 +349,17 @@ impl FileFacts<'_, '_> {
             }
         }
         // Receiver type evidence alone does not identify the configured default dispatcher.
-        let names = match (unpacked, name) {
+        let explicit_name = name.filter(|name| {
+            !matches!(
+                name.unparenthesized(),
+                Expression::Literal(Literal::Null(_))
+            ) && !artifacts
+                .get_expression_type(name)
+                .is_some_and(|ty| ty.is_null())
+        });
+        let names = match (unpacked, explicit_name) {
             (true, _) => Vec::new(),
-            (false, Some(Expression::Literal(Literal::String(name)))) => name
-                .value
-                .and_then(|value| str::from_utf8(value).ok())
-                .map(str::to_owned)
-                .into_iter()
-                .collect(),
-            (false, None) | (false, Some(Expression::Literal(Literal::Null(_)))) => event
+            (false, None) => event
                 .into_iter()
                 .flat_map(|event| {
                     self.editor
@@ -270,7 +369,22 @@ impl FileFacts<'_, '_> {
                         .flat_map(|row| row.classes.iter().map(ToString::to_string))
                 })
                 .collect(),
-            _ => Vec::new(),
+            (false, Some(name)) => {
+                let inferred = artifacts.get_expression_type(name);
+                let class_name = inferred.and_then(|ty| ty.get_single_class_string_value());
+                let literal = match name.unparenthesized() {
+                    Expression::Literal(Literal::String(string)) => string.value,
+                    _ => None,
+                };
+                inferred
+                    .and_then(|ty| ty.get_single_literal_string_value())
+                    .or_else(|| class_name.as_ref().map(AsRef::as_ref))
+                    .or(literal)
+                    .and_then(|value| str::from_utf8(value).ok())
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect()
+            }
         };
         self.record(
             Relation::Dispatches,
@@ -283,8 +397,28 @@ impl FileFacts<'_, '_> {
                     role: None,
                 })
                 .collect(),
+            Some(Kind::Event),
+            None,
         );
     }
+}
+
+fn exact_construction(mut receiver: &Expression<'_>) -> bool {
+    while let Expression::Parenthesized(parenthesized) = receiver {
+        receiver = parenthesized.expression;
+    }
+    if let Expression::Instantiation(new) = receiver {
+        let mut class = new.class;
+        while let Expression::Parenthesized(parenthesized) = class {
+            class = parenthesized.expression;
+        }
+        // Late static binding and dynamic class expressions may construct subclasses.
+        return matches!(
+            class,
+            Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
+        );
+    }
+    matches!(receiver, Expression::AnonymousClass(_))
 }
 
 fn resolved(identity: Identity) -> Target {
@@ -305,16 +439,20 @@ fn dispatcher_contract(metadata: &CodebaseMetadata, reference: &MethodReference)
         .any(|interface| metadata.is_instance_of(reference.receiver_class.as_ref(), interface))
 }
 
-impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for FileFacts<'_, 'arena> {
-    fn walk_in_call(&mut self, call: &'ast Call<'arena>, _: &mut ()) {
+impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_, 'arena> {
+    fn walk_in_call(&mut self, call: &'ast Call<'arena>, artifacts: &mut &AnalysisArtifacts) {
         match call {
             Call::Function(call) => self.function(call.function, call.span(), Relation::Calls),
-            Call::Method(inner) => {
-                self.method(call.span(), Relation::Calls, Some(&inner.argument_list))
-            }
-            Call::NullSafeMethod(inner) => {
-                self.method(call.span(), Relation::Calls, Some(&inner.argument_list))
-            }
+            Call::Method(inner) => self.method(
+                call.span(),
+                Relation::Calls,
+                Some((inner.object, &inner.argument_list, artifacts)),
+            ),
+            Call::NullSafeMethod(inner) => self.method(
+                call.span(),
+                Relation::Calls,
+                Some((inner.object, &inner.argument_list, artifacts)),
+            ),
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         }
     }
@@ -322,7 +460,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for FileFacts<'_, 'arena> {
     fn walk_in_partial_application(
         &mut self,
         expression: &'ast PartialApplication<'arena>,
-        _: &mut (),
+        _: &mut &AnalysisArtifacts,
     ) {
         match expression {
             PartialApplication::Function(function) => {
@@ -332,25 +470,33 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for FileFacts<'_, 'arena> {
         }
     }
 
-    fn walk_in_extends(&mut self, extends: &'ast Extends<'arena>, _: &mut ()) {
+    fn walk_in_extends(&mut self, extends: &'ast Extends<'arena>, _: &mut &AnalysisArtifacts) {
         for name in &extends.types {
             self.named_class(name, Relation::Extends);
         }
     }
 
-    fn walk_in_implements(&mut self, implements: &'ast Implements<'arena>, _: &mut ()) {
+    fn walk_in_implements(
+        &mut self,
+        implements: &'ast Implements<'arena>,
+        _: &mut &AnalysisArtifacts,
+    ) {
         for name in &implements.types {
             self.named_class(name, Relation::Implements);
         }
     }
 
-    fn walk_in_hint(&mut self, hint: &'ast Hint<'arena>, _: &mut ()) {
+    fn walk_in_hint(&mut self, hint: &'ast Hint<'arena>, _: &mut &AnalysisArtifacts) {
         if let Hint::Identifier(name) = hint {
             self.named_class(name, Relation::References);
         }
     }
 
-    fn walk_in_instantiation(&mut self, instantiation: &'ast Instantiation<'arena>, _: &mut ()) {
+    fn walk_in_instantiation(
+        &mut self,
+        instantiation: &'ast Instantiation<'arena>,
+        _: &mut &AnalysisArtifacts,
+    ) {
         if let Expression::Identifier(name) = instantiation.class {
             self.named_class(name, Relation::References);
         }

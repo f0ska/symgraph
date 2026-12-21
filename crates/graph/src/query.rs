@@ -5,6 +5,15 @@ use super::*;
 
 type Key = (Kind, String);
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct GapScope {
+    producer: Producer,
+    relation: Option<Relation>,
+    owner: Option<Key>,
+    target_kind: Option<Kind>,
+    possible_targets: Option<BTreeSet<Key>>,
+}
+
 fn key(identity: &Identity) -> Key {
     let name = match identity.kind {
         Kind::Class | Kind::Method | Kind::Function => {
@@ -34,9 +43,8 @@ pub enum LookupError {
 pub struct Answer<'a> {
     pub query: Query,
     pub subject: &'a Identity,
-    pub environment: &'static str,
-    pub covered_roots: Vec<&'a str>,
-    pub coverage: &'a [CoverageSummary],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_sources: Vec<Producer>,
     pub occurrences: Vec<Match<'a>>,
     pub unresolved_count: usize,
     pub total: usize,
@@ -50,6 +58,7 @@ pub struct Match<'a> {
     pub targets: Vec<MatchedTarget<'a>>,
     pub locator: &'a Locator,
     pub producer: Producer,
+    #[serde(skip_serializing_if = "Details::is_empty")]
     pub details: &'a Details,
     pub resolution: &'static str,
 }
@@ -58,6 +67,7 @@ pub struct Match<'a> {
 pub struct MatchedTarget<'a> {
     #[serde(flatten)]
     pub target: &'a Target,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub declaration: Option<&'a Locator>,
 }
 
@@ -69,10 +79,19 @@ pub struct CoverageSummary {
     pub gaps_truncated: bool,
 }
 
+#[derive(Serialize)]
+pub struct Diagnostics<'a> {
+    pub environment: &'static str,
+    pub covered_roots: Vec<&'a str>,
+    pub coverage: &'a [CoverageSummary],
+}
+
 pub struct Graph {
     identities: BTreeMap<Key, Declaration>,
     occurrences: Vec<Occurrence>,
+    inherited_methods: BTreeMap<Key, Key>,
     coverage: Vec<CoverageSummary>,
+    gap_scopes: BTreeSet<GapScope>,
 }
 
 impl Graph {
@@ -80,10 +99,12 @@ impl Graph {
         let mut nodes = Vec::new();
         let mut occurrences = Vec::new();
         let mut coverage = Vec::new();
+        let mut inherited_methods = Vec::new();
 
         for source in sources {
             nodes.extend(source.declarations);
             occurrences.extend(source.occurrences);
+            inherited_methods.extend(source.inherited_methods);
             coverage.extend(source.coverage);
         }
 
@@ -94,6 +115,15 @@ impl Graph {
         let mut identities = BTreeMap::new();
         for node in nodes {
             identities.entry(key(&node.identity)).or_insert(node);
+        }
+        inherited_methods.sort();
+        let mut inherited_by_receiver = BTreeMap::new();
+        for method in inherited_methods {
+            let receiver = key(&method.receiver);
+            let declaration = key(&method.declaration);
+            if !identities.contains_key(&receiver) && identities.contains_key(&declaration) {
+                inherited_by_receiver.entry(receiver).or_insert(declaration);
+            }
         }
         let declared: BTreeSet<_> = identities.keys().cloned().collect();
         for occurrence in &occurrences {
@@ -138,6 +168,30 @@ impl Graph {
             source.gaps.sort();
         }
         coverage.sort_by_key(|source| source.producer);
+        let gap_scopes = coverage
+            .iter()
+            .flat_map(|source| {
+                source.gaps.iter().map(|gap| GapScope {
+                    producer: source.producer,
+                    relation: gap.relation,
+                    owner: gap.owner.as_ref().map(key),
+                    target_kind: gap.target_kind.clone(),
+                    possible_targets: gap.possible_targets.as_ref().map(|targets| {
+                        let mut keys = BTreeSet::new();
+                        for target in targets {
+                            let target = key(target);
+                            if gap.relation == Some(Relation::ListenedBy)
+                                && let Some(declaration) = inherited_by_receiver.get(&target)
+                            {
+                                keys.insert(declaration.clone());
+                            }
+                            keys.insert(target);
+                        }
+                        keys
+                    }),
+                })
+            })
+            .collect();
         let coverage = coverage
             .into_iter()
             .map(|mut source| {
@@ -154,8 +208,20 @@ impl Graph {
         Self {
             identities,
             occurrences,
+            inherited_methods: inherited_by_receiver,
             coverage,
+            gap_scopes,
         }
+    }
+
+    fn target_declaration(&self, occurrence: &Occurrence, target: &Target) -> &Declaration {
+        let identity = key(&target.identity);
+        if occurrence.relation == Relation::ListenedBy
+            && let Some(declaration) = self.inherited_methods.get(&identity)
+        {
+            return &self.identities[declaration];
+        }
+        &self.identities[&identity]
     }
 
     pub fn answer(
@@ -193,58 +259,162 @@ impl Graph {
             return Err(LookupError::NotCallable);
         }
 
-        let mut total = 0;
-        let mut unresolved_count = 0;
-        let mut matches = Vec::new();
-        for occurrence in &self.occurrences {
-            let includes_subject = occurrence
-                .targets
-                .iter()
-                .any(|target| &target.identity == subject);
-            let selected = match query {
-                Query::References => includes_subject,
-                Query::Dependencies => &occurrence.source == subject,
-                Query::Callers => {
-                    occurrence.producer == Producer::Php
-                        && occurrence.relation == Relation::Calls
-                        && includes_subject
-                }
-            };
-            if !selected {
-                continue;
-            }
-            total += 1;
-            let resolution = if occurrence.targets.is_empty() {
-                unresolved_count += 1;
-                "unresolved"
-            } else if occurrence
-                .targets
-                .iter()
-                .any(|target| target.resolution == Resolution::Possible)
-            {
-                "possible"
-            } else {
-                "resolved"
-            };
-            if matches.len() < limit.get() {
-                matches.push(Match {
-                    relation: occurrence.relation,
-                    source: &occurrence.source,
-                    targets: occurrence
+        let matches_target = |occurrence: &Occurrence, target: &Target| {
+            &target.identity == subject
+                || (query == Query::References
+                    && occurrence.relation == Relation::ListenedBy
+                    && &self.target_declaration(occurrence, target).identity == subject)
+        };
+        let mut selected: Vec<_> = self
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                let includes_subject = || {
+                    occurrence
                         .targets
                         .iter()
-                        .map(|target| MatchedTarget {
-                            target,
-                            declaration: self.identities[&key(&target.identity)].locator.as_ref(),
-                        })
-                        .collect(),
-                    locator: &occurrence.locator,
-                    producer: occurrence.producer,
-                    details: &occurrence.details,
-                    resolution,
-                });
-            }
+                        .any(|target| matches_target(occurrence, target))
+                };
+                match query {
+                    Query::References => includes_subject(),
+                    Query::Dependencies => &occurrence.source == subject,
+                    Query::Callers => {
+                        occurrence.producer == Producer::Php
+                            && occurrence.relation == Relation::Calls
+                            && includes_subject()
+                    }
+                }
+            })
+            .collect();
+        if query != Query::Dependencies {
+            selected.sort_by_key(|item| {
+                let target = item
+                    .targets
+                    .iter()
+                    .find(|target| matches_target(item, target));
+                (
+                    item.relation,
+                    target.map(|target| &target.identity),
+                    &item.source,
+                    &item.locator,
+                )
+            });
         }
+        let total = selected.len();
+        // A pure alias has no constructor arguments for Console to obscure.
+        let alias_only = query == Query::Dependencies
+            && !selected.is_empty()
+            && selected
+                .iter()
+                .all(|item| item.relation == Relation::Aliases);
+        let unresolved_count = selected
+            .iter()
+            .filter(|item| item.targets.is_empty())
+            .count();
+        let matches = selected
+            .into_iter()
+            .take(limit.get())
+            .map(|occurrence| Match {
+                relation: occurrence.relation,
+                source: &occurrence.source,
+                targets: occurrence
+                    .targets
+                    .iter()
+                    .filter(|target| {
+                        query == Query::Dependencies || matches_target(occurrence, target)
+                    })
+                    .map(|target| MatchedTarget {
+                        target,
+                        declaration: self.target_declaration(occurrence, target).locator.as_ref(),
+                    })
+                    .collect(),
+                locator: &occurrence.locator,
+                producer: occurrence.producer,
+                details: &occurrence.details,
+                resolution: if occurrence.targets.is_empty() {
+                    "unresolved"
+                } else if occurrence
+                    .targets
+                    .iter()
+                    .any(|target| target.resolution == Resolution::Possible)
+                {
+                    "possible"
+                } else {
+                    "resolved"
+                },
+            })
+            .collect();
+        let subject_key = key(subject);
+        let incomplete_sources = self
+            .gap_scopes
+            .iter()
+            .filter(|scope| {
+                query == Query::Dependencies
+                    || scope
+                        .possible_targets
+                        .as_ref()
+                        .is_none_or(|targets| targets.contains(&subject_key))
+            })
+            .filter(|scope| match query {
+                Query::Dependencies => {
+                    scope
+                        .owner
+                        .as_ref()
+                        .is_none_or(|owner| owner == &subject_key)
+                        && match scope.producer {
+                            Producer::Php => {
+                                matches!(subject.kind, Kind::Class | Kind::Method | Kind::Function)
+                            }
+                            Producer::Container => {
+                                subject.kind == Kind::Service
+                                    && !(alias_only
+                                        && scope.owner.is_none()
+                                        && scope.relation == Some(Relation::Injects))
+                            }
+                            Producer::EventDispatcher => subject.kind == Kind::Event,
+                        }
+                }
+                Query::Callers => {
+                    scope.producer == Producer::Php
+                        && scope
+                            .relation
+                            .is_none_or(|relation| relation == Relation::Calls)
+                        && scope
+                            .target_kind
+                            .as_ref()
+                            .is_none_or(|kind| kind == &subject.kind)
+                }
+                Query::References => {
+                    scope
+                        .target_kind
+                        .as_ref()
+                        .is_none_or(|kind| kind == &subject.kind)
+                        && scope.relation.map_or(
+                            scope.producer == Producer::Php
+                                && matches!(
+                                    subject.kind,
+                                    Kind::Class | Kind::Method | Kind::Function | Kind::Event
+                                ),
+                            |relation| relation_can_target(relation, &subject.kind),
+                        )
+                }
+            })
+            .map(|scope| scope.producer)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(Answer {
+            query,
+            subject,
+            incomplete_sources,
+            occurrences: matches,
+            unresolved_count,
+            total,
+            truncated: total > limit.get(),
+        })
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics<'_> {
         let covered_roots = self
             .coverage
             .iter()
@@ -252,16 +422,20 @@ impl Graph {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        Ok(Answer {
-            query,
-            subject,
+        Diagnostics {
             environment: "dev",
             covered_roots,
             coverage: &self.coverage,
-            occurrences: matches,
-            unresolved_count,
-            total,
-            truncated: total > limit.get(),
-        })
+        }
+    }
+}
+
+fn relation_can_target(relation: Relation, kind: &Kind) -> bool {
+    match relation {
+        Relation::Aliases | Relation::Injects => *kind == Kind::Service,
+        Relation::Dispatches => *kind == Kind::Event,
+        Relation::Extends | Relation::Implements | Relation::InstanceOf => *kind == Kind::Class,
+        Relation::Calls | Relation::ListenedBy => matches!(kind, Kind::Method | Kind::Function),
+        Relation::References => matches!(kind, Kind::Class | Kind::Method | Kind::Function),
     }
 }

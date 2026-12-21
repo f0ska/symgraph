@@ -163,3 +163,54 @@ fn overlapping_container_views_keep_one_preferred_record_per_service() {
         assert_eq!(edge.locator, expected_locator);
     }
 }
+
+#[test]
+fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
+    use std::num::NonZeroUsize;
+    use symgraph_graph::{Graph, InheritedMethod, Query};
+
+    let receiver = Identity::new(Kind::Method, "Example\\Handler::handle");
+    let declaration = Identity::new(Kind::Method, "Example\\Base::handle");
+    let unrelated = Identity::new(Kind::Method, "Example\\Other::handle");
+    let mut evidence = Evidence {
+        declarations: [declaration.clone(), unrelated]
+            .into_iter()
+            .map(|identity| Declaration {
+                identity,
+                locator: None,
+            })
+            .collect(),
+        inherited_methods: vec![InheritedMethod {
+            receiver,
+            declaration,
+        }],
+        ..Evidence::default()
+    };
+    read_events(
+        &json!({
+            "event": [
+                {"type": "function", "name": "handle", "class": "Example\\Handler"},
+                {"type": "closure", "priority": 3}
+            ]
+        }),
+        &mut evidence,
+    )
+    .unwrap();
+    let graph = Graph::new([evidence]);
+    for (subject, incomplete) in [
+        ("Example\\Other::handle", false),
+        ("Example\\Handler::handle", true),
+        ("Example\\Base::handle", true),
+    ] {
+        let answer = graph
+            .answer(Query::References, subject, NonZeroUsize::MIN)
+            .unwrap();
+        assert_eq!(
+            answer
+                .incomplete_sources
+                .contains(&Producer::EventDispatcher),
+            incomplete,
+            "{subject}"
+        );
+    }
+}
