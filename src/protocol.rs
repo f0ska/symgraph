@@ -20,7 +20,7 @@ impl From<Query> for symgraph_graph::Query {
     }
 }
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 pub(crate) const BUILD: &str = env!("SYMGRAPH_BUILD_ID");
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +41,7 @@ pub(crate) enum Operation {
         query: Query,
         subject: String,
         limit: NonZeroUsize,
+        offset: usize,
         diagnostics: bool,
     },
     Rebuild,

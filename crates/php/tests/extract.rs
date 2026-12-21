@@ -300,7 +300,7 @@ function run(): void {
         (Query::References, "Demo\\present"),
         (Query::References, "Demo\\PresentType"),
     ] {
-        let answer = graph.answer(query, subject, NonZeroUsize::MIN).unwrap();
+        let answer = graph.answer(query, subject, NonZeroUsize::MIN, 0).unwrap();
         assert!(
             !answer.incomplete_sources.contains(&Producer::Php),
             "{query:?} {subject}"

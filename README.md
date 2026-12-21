@@ -13,10 +13,12 @@ cargo build --release --locked
 Put `target/release/symgraph` on the development container's PATH. Run it from the root of a trusted Symfony application with Composer dependencies installed, PHP CLI available and a writable dev cache. Indexing runs the application's Console commands.
 
 ~~~sh
-symgraph callers 'App\Repository\OrderRepository::save' --limit 10
+symgraph callers 'App\Repository\OrderRepository::save' --limit 10 --offset 10
 symgraph references 'service:app.order_repository'
 symgraph dependencies 'event:kernel.request'
 ~~~
+
+Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains.
 
 ## Snapshot lifetime
 

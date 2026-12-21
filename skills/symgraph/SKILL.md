@@ -39,8 +39,17 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 - `resolved` → treat the relationship as established within its source.
 - `possible` → check the candidate against the call site before claiming runtime use.
 - `unresolved` → inspect the site for a target the graph could not identify.
-- `truncated: true` → increase `--limit N` if the omitted occurrences matter.
 - `incomplete_sources` → check the affected sources before drawing a negative conclusion.
-- Empty result → report no indexed matches within the query scope.
+- `total: 0` → report no indexed matches within the query scope.
+- Empty page with `total > 0` → the requested offset is at or beyond the end of the matches.
 - Unknown subject error → check the namespace, subject prefix and spelling.
 - Need coverage details → repeat the query with `--diagnostics` and inspect stderr.
+
+### How do I read the next page?
+
+- `total` counts matching occurrences across all pages.
+- `--offset` defaults to 0.
+- `--limit` defaults to 50 occurrences.
+- Keep the graph stable across pages.
+- `truncated: true` and more matches needed → repeat the query with `--offset` set to the current offset plus the length of `occurrences`.
+- Graph changed → restart pagination at offset zero.

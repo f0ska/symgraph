@@ -39,19 +39,21 @@ pub(crate) fn query(
     query: Query,
     subject: &str,
     limit: NonZeroUsize,
+    offset: usize,
     diagnostics: bool,
     timings: &mut Timings,
 ) -> Result<QueryResult, String> {
-    let answer = phase(timings, "query", || graph.answer(query, subject, limit)).map_err(
-        |error| match error {
-            LookupError::Unknown => "unknown subject".to_owned(),
-            LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
-            LookupError::Ambiguous(candidates) => format!(
-                "ambiguous subject: {}",
-                serde_json::to_string(&candidates).expect("identity serializes"),
-            ),
-        },
-    )?;
+    let answer = phase(timings, "query", || {
+        graph.answer(query, subject, limit, offset)
+    })
+    .map_err(|error| match error {
+        LookupError::Unknown => "unknown subject".to_owned(),
+        LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
+        LookupError::Ambiguous(candidates) => format!(
+            "ambiguous subject: {}",
+            serde_json::to_string(&candidates).expect("identity serializes"),
+        ),
+    })?;
     let diagnostics = diagnostics
         .then(|| serde_json::to_string(&graph.diagnostics()))
         .transpose()

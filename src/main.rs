@@ -27,6 +27,7 @@ Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
 
 Query options
   --limit N       Return at most N occurrences (default 50)
+  --offset N      Skip the first N occurrences (default 0)
   --standalone    Read current files once without using the daemon
   --diagnostics   Show coverage and timings on stderr
 
@@ -58,6 +59,7 @@ struct Invocation {
 fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'static str> {
     let mut operands = Vec::new();
     let mut limit = None;
+    let mut offset = None;
     let mut diagnostics = false;
     let mut standalone = false;
     let mut args = args.into_iter();
@@ -75,6 +77,22 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
                 value
                     .parse()
                     .map_err(|_| "--limit must be a positive integer")?,
+            );
+            continue;
+        }
+        let value = if arg == "--offset" {
+            Some(args.next().ok_or("missing --offset value")?)
+        } else {
+            arg.strip_prefix("--offset=").map(str::to_owned)
+        };
+        if let Some(value) = value {
+            if offset.is_some() {
+                return Err("duplicate --offset");
+            }
+            offset = Some(
+                value
+                    .parse()
+                    .map_err(|_| "--offset must be a nonnegative integer")?,
             );
         } else if arg == "--diagnostics" {
             if diagnostics {
@@ -103,7 +121,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         _ => None,
     };
     if let Some(command) = command {
-        if limit.is_some() || standalone {
+        if limit.is_some() || offset.is_some() || standalone {
             return Err("control commands accept only --diagnostics");
         }
         return Ok(Invocation {
@@ -113,7 +131,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--diagnostics] [--standalone]",
+            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -131,6 +149,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
                 query,
                 subject: subject.clone(),
                 limit: limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+                offset: offset.unwrap_or_default(),
                 diagnostics,
             },
             standalone,
@@ -254,6 +273,7 @@ fn run_standalone(root: &Path, operation: Operation, fallback: Option<&str>) -> 
         query,
         subject,
         limit,
+        offset,
         diagnostics,
     } = operation
     else {
@@ -266,6 +286,7 @@ fn run_standalone(root: &Path, operation: Operation, fallback: Option<&str>) -> 
             query.into(),
             &subject,
             limit,
+            offset,
             diagnostics,
             &mut timings,
         )

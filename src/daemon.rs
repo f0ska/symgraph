@@ -99,6 +99,7 @@ pub(crate) fn run(root: &Path, ticket: &str) -> io::Result<()> {
                                 query,
                                 subject,
                                 limit,
+                                offset,
                                 diagnostics,
                             } => {
                                 let read = read.unwrap();
@@ -107,6 +108,7 @@ pub(crate) fn run(root: &Path, ticket: &str) -> io::Result<()> {
                                     query.into(),
                                     &subject,
                                     limit,
+                                    offset,
                                     diagnostics,
                                     &mut timings,
                                 ) {

@@ -79,7 +79,7 @@ When source limits affect a query, include the relevant producers in `incomplete
 
 Successful default invocations leave stderr empty. The standalone `--diagnostics` flag keeps stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
 
-Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. Apply a positive `--limit` after sorting, default 50 occurrences. Report the total before truncation. Never return the whole graph to answer one query.
+Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. After sorting, skip `--offset` occurrences (default 0) and return up to the positive `--limit` (default 50). Report `total` and `unresolved_count` for the full selection. Set `truncated` when occurrences remain after the page. An offset at or beyond `total` yields an empty page with `truncated: false`. Never return the whole graph to answer one query.
 
 For a fixture where a method dispatches an event and Console registers a handler, these independent lookups should agree.
 

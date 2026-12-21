@@ -67,7 +67,7 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
     }]);
 
     let callers = graph
-        .answer(Query::Callers, r"\example::Run", limit(1))
+        .answer(Query::Callers, r"\example::Run", limit(1), 0)
         .unwrap();
     assert_eq!(callers.subject, &method);
     assert_eq!((callers.total, callers.truncated), (2, true));
@@ -79,7 +79,7 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
     assert_eq!(site_match.targets[0].target.role, Some(Role::Declared));
     assert_eq!(callers.unresolved_count, 0);
     let references = graph
-        .answer(Query::References, "example::run", limit(10))
+        .answer(Query::References, "example::run", limit(10), 0)
         .unwrap();
     assert_eq!(references.total, 3);
     assert!(
@@ -90,9 +90,31 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
     );
 
     let outgoing = graph
-        .answer(Query::Dependencies, "drive", limit(10))
+        .answer(Query::Dependencies, "drive", limit(10), 0)
         .unwrap();
     assert_eq!(outgoing.unresolved_count, 1);
+    for offset in 0..outgoing.total {
+        let page = graph
+            .answer(Query::Dependencies, "drive", limit(1), offset)
+            .unwrap();
+        assert_eq!(page.occurrences.len(), 1);
+        assert_eq!(
+            page.occurrences[0].locator,
+            outgoing.occurrences[offset].locator
+        );
+        assert_eq!(page.total, outgoing.total);
+        assert_eq!(page.unresolved_count, outgoing.unresolved_count);
+        assert_eq!(page.truncated, offset + 1 < outgoing.total);
+    }
+    for offset in [outgoing.total, usize::MAX] {
+        let page = graph
+            .answer(Query::Dependencies, "drive", limit(usize::MAX), offset)
+            .unwrap();
+        assert!(page.occurrences.is_empty());
+        assert_eq!(page.total, outgoing.total);
+        assert_eq!(page.unresolved_count, outgoing.unresolved_count);
+        assert!(!page.truncated);
+    }
     assert_eq!(
         outgoing
             .occurrences
@@ -129,12 +151,12 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         declarations,
         ..Evidence::default()
     }]);
-    match graph.answer(Query::References, "shared", limit(1)) {
+    match graph.answer(Query::References, "shared", limit(1), 0) {
         Err(LookupError::Ambiguous(candidates)) => assert_eq!(candidates.len(), 2),
         _ => panic!("expected ambiguous name"),
     }
     assert!(matches!(
-        graph.answer(Query::Dependencies, "service:example", limit(1)),
+        graph.answer(Query::Dependencies, "service:example", limit(1), 0),
         Err(LookupError::Unknown)
     ));
     for (subject, kind) in [
@@ -142,7 +164,7 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         ("event:Example", Kind::Event),
     ] {
         let answer = graph
-            .answer(Query::Dependencies, subject, limit(1))
+            .answer(Query::Dependencies, subject, limit(1), 0)
             .unwrap();
         assert_eq!(answer.subject.kind, kind);
         assert_eq!(answer.total, 0);
@@ -200,7 +222,7 @@ fn scopes_incomplete_sources_before_sampling() {
         (Query::References, "Listener::handle", true),
         (Query::Callers, "Listener::handle", false),
     ] {
-        let answer = graph.answer(query, subject, limit(1)).unwrap();
+        let answer = graph.answer(query, subject, limit(1), 0).unwrap();
         assert_eq!(answer.total, 0);
         assert_eq!(answer.unresolved_count, 0);
         assert_eq!(
@@ -286,7 +308,7 @@ fn inherited_listener_references_keep_the_registered_method() {
         Graph::new([php(), console()]),
     ] {
         let references = graph
-            .answer(Query::References, &base.name, limit(10))
+            .answer(Query::References, &base.name, limit(10), 0)
             .unwrap();
         let registrations: Vec<_> = references
             .occurrences
@@ -299,7 +321,7 @@ fn inherited_listener_references_keep_the_registered_method() {
             .enumerate()
         {
             let result = graph
-                .answer(Query::References, &method.name, limit(10))
+                .answer(Query::References, &method.name, limit(10), 0)
                 .unwrap();
             let [registration] = result.occurrences.as_slice() else {
                 panic!("expected one registration")
@@ -329,14 +351,14 @@ fn inherited_listener_references_keep_the_registered_method() {
         }
         assert_eq!(
             graph
-                .answer(Query::Callers, &base.name, limit(10))
+                .answer(Query::Callers, &base.name, limit(10), 0)
                 .unwrap()
                 .total,
             1
         );
         assert_eq!(
             graph
-                .answer(Query::Callers, &child.name, limit(10))
+                .answer(Query::Callers, &child.name, limit(10), 0)
                 .unwrap()
                 .total,
             0

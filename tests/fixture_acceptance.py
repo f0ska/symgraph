@@ -131,7 +131,22 @@ class Acceptance(unittest.TestCase):
         ]:
             self.expect_failure(self.run_cli("callers", HANDLER, *flags), diagnostic)
 
-    def test_calls_and_limit(self):
+    def test_invalid_offset_flags(self):
+        for arguments, diagnostic in [
+            (("references", HANDLER, "--offset"), "missing --offset value"),
+            (("references", HANDLER, "--offset="), "nonnegative integer"),
+            (("dependencies", EVENT, "--offset", "-1"), "nonnegative integer"),
+            (("callers", SAVE, "--offset=text"), "nonnegative integer"),
+            (("callers", SAVE, "--offset=" + "9" * 100), "nonnegative integer"),
+            (("callers", SAVE, "--offset=0", "--offset", "1"), "duplicate --offset"),
+            (("rebuild", "--offset=0"), "control commands accept only --diagnostics"),
+            (("daemon", "stop", "--offset", "0"), "control commands accept only --diagnostics"),
+        ]:
+            with self.subTest(arguments=arguments), TemporaryDirectory() as directory:
+                run = subprocess.run([self.binary, *arguments], cwd=directory, capture_output=True)
+                self.expect_failure(run, diagnostic)
+
+    def test_calls_and_pagination(self):
         callers = self.query("callers", SAVE)
         self.assertEqual(callers["total"], 2)
         first, second = callers["occurrences"]
@@ -145,6 +160,13 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(limited["total"], 2)
         self.assertEqual(limited["occurrences"], [first])
         self.assertTrue(limited["truncated"])
+        self.assertEqual(self.query("callers", SAVE, "--offset=0"), callers)
+        next_page = self.query("callers", SAVE, "--limit=1", "--offset=1")
+        self.assertEqual(next_page, dict(callers, occurrences=[second]))
+        self.assertEqual(limited["occurrences"] + next_page["occurrences"], callers["occurrences"])
+        self.assertEqual(
+            self.query("callers", SAVE, "--offset", "2"), dict(callers, occurrences=[])
+        )
 
     def test_type_resolution(self):
         calls = self.facts("dependencies", r"Fixture\probe", "calls")
@@ -380,6 +402,19 @@ echo json_encode(['definitions' => ['fixture.service' => [
                 size, = struct.unpack(">I", reader.read(4))
                 return json.loads(reader.read(size))
 
+    def test_default_page_size(self):
+        self.write_source(self.root, 51)
+        first = json.loads(self.success(self.callers()))
+        self.assertEqual(first["total"], 51)
+        self.assertEqual(len(first["occurrences"]), 50)
+        self.assertTrue(first["truncated"])
+        last = json.loads(self.success(self.callers("--offset", "50")))
+        self.assertEqual(last["total"], 51)
+        self.assertEqual(len(last["occurrences"]), 1)
+        self.assertFalse(last["truncated"])
+        full = json.loads(self.success(self.callers("--limit", "51")))
+        self.assertEqual(first["occurrences"] + last["occurrences"], full["occurrences"])
+
     def test_cache_and_output(self):
         cold = self.callers("--diagnostics")
         self.assertEqual(self.diagnostics(cold)["reason"], "started")
@@ -415,7 +450,12 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertEqual(self.count(self.callers()), 1)
         self.assertEqual(self.count(self.callers("--standalone")), 2)
         self.assertEqual(self.success(self.cli("rebuild")), b"")
-        self.assertEqual(self.count(self.callers()), 2)
+        full = json.loads(self.success(self.callers()))
+        self.assertEqual(full["total"], 2)
+        page = self.callers("--limit=1", "--offset=1", "--diagnostics")
+        self.assertEqual(self.diagnostics(page)["cache_outcome"], "hit")
+        self.assertEqual(json.loads(page.stdout), dict(full, occurrences=full["occurrences"][1:]))
+        self.assertEqual(page.stdout, self.success(self.callers("--standalone", "--limit=1", "--offset=1")))
         self.write_source(self.root, 3)
         self.write_tree(self.root, "b")
         failure = self.root / "failure"
@@ -445,7 +485,10 @@ echo json_encode(['definitions' => ['fixture.service' => [
         result = self.callers("--diagnostics")
         self.assertEqual(self.diagnostics(result)["reason"], "git_tree_unavailable")
         self.assertEqual(self.diagnostics(result)["execution_mode"], "standalone")
-        self.assertEqual(self.count(self.callers()), 1)
+        exhausted = self.callers("--offset=1")
+        self.assertEqual(
+            json.loads(self.success(exhausted)), dict(json.loads(result.stdout), occurrences=[])
+        )
         rebuild = self.cli("rebuild")
         self.assertNotEqual(rebuild.returncode, 0)
         self.assertEqual(rebuild.stdout, b"")

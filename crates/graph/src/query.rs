@@ -229,6 +229,7 @@ impl Graph {
         query: Query,
         subject: &str,
         limit: NonZeroUsize,
+        offset: usize,
     ) -> Result<Answer<'_>, LookupError> {
         let keys = if let Some(name) = subject.strip_prefix("service:") {
             vec![(Kind::Service, name.to_owned())]
@@ -313,6 +314,7 @@ impl Graph {
             .count();
         let matches = selected
             .into_iter()
+            .skip(offset)
             .take(limit.get())
             .map(|occurrence| Match {
                 relation: occurrence.relation,
@@ -410,7 +412,7 @@ impl Graph {
             occurrences: matches,
             unresolved_count,
             total,
-            truncated: total > limit.get(),
+            truncated: total.saturating_sub(offset) > limit.get(),
         })
     }
 
