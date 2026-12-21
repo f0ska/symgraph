@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{HANDSHAKE_LIMIT, HANDSHAKE_TIMEOUT, INVOCATION};
-use crate::project;
+use crate::project::{self, Selection};
 use crate::protocol::{self, Handshake, Identity, Operation, Request, Response};
 use crate::runtime::{Endpoint, verify_executable};
 
@@ -73,7 +73,7 @@ fn compatible(stream: &mut UnixStream) -> io::Result<bool> {
 }
 
 fn launch(
-    root: &Path,
+    selection: &Selection,
     endpoint: &Endpoint,
     owner: &File,
     installed: Option<&Path>,
@@ -86,7 +86,8 @@ fn launch(
     result?;
     let mut child = Command::new("/proc/self/exe")
         .args([INVOCATION, &ticket])
-        .current_dir(root)
+        .args(&selection.console)
+        .current_dir(&selection.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -107,13 +108,16 @@ fn launch(
     }
 }
 
-pub(crate) fn execute(root: &Path, operation: Operation) -> Result<Execution, &'static str> {
+pub(crate) fn execute(
+    selection: &Selection,
+    operation: Operation,
+) -> Result<Execution, &'static str> {
     let installed = std::env::current_exe().ok();
-    if project::tree(root).is_none() {
+    if project::tree(&selection.root).is_none() {
         return Ok(Execution::TreeUnavailable);
     }
     let coordinate = || -> io::Result<_> {
-        let endpoint = Endpoint::for_root(root)?;
+        let endpoint = Endpoint::for_selection(selection)?;
         let clients = endpoint.file("client.lock")?;
         clients.lock()?;
         let owner = endpoint.file("owner.lock")?;
@@ -121,7 +125,7 @@ pub(crate) fn execute(root: &Path, operation: Operation) -> Result<Execution, &'
     };
     let (endpoint, clients, owner) = coordinate().map_err(|_| "cannot coordinate daemon")?;
     // Resolve under admission coordination before starting the timed socket exchange.
-    let Some(tree) = project::tree(root) else {
+    let Some(tree) = project::tree(&selection.root) else {
         return Ok(Execution::TreeUnavailable);
     };
     let current = existing(&endpoint, &owner).map_err(|_| "cannot locate daemon")?;
@@ -137,14 +141,14 @@ pub(crate) fn execute(root: &Path, operation: Operation) -> Result<Execution, &'
             )
             .map_err(|_| "cannot drain daemon")?;
             (
-                launch(root, &endpoint, &owner, installed.as_deref())
+                launch(selection, &endpoint, &owner, installed.as_deref())
                     .map_err(|_| "cannot start daemon")?,
                 Some("restarted"),
             )
         }
     } else {
         (
-            launch(root, &endpoint, &owner, installed.as_deref())
+            launch(selection, &endpoint, &owner, installed.as_deref())
                 .map_err(|_| "cannot start daemon")?,
             Some("started"),
         )
@@ -160,9 +164,9 @@ pub(crate) fn execute(root: &Path, operation: Operation) -> Result<Execution, &'
     Ok(Execution::Daemon(result, reason))
 }
 
-pub(crate) fn stop(root: &Path) -> Result<&'static str, &'static str> {
+pub(crate) fn stop(selection: &Selection) -> Result<&'static str, &'static str> {
     let stop = || -> io::Result<_> {
-        let endpoint = Endpoint::for_root(root)?;
+        let endpoint = Endpoint::for_selection(selection)?;
         let clients = endpoint.file("client.lock")?;
         clients.lock()?;
         let owner = endpoint.file("owner.lock")?;

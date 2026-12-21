@@ -1,7 +1,8 @@
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use symgraph_graph::{Graph, LookupError, Producer, SourceFailure};
+
+use crate::project::Selection;
 
 pub(crate) type Timings = Vec<(&'static str, Duration)>;
 
@@ -26,10 +27,13 @@ fn source_failure(failure: SourceFailure) -> String {
     format!("{source}: {}", failure.reason)
 }
 
-pub(crate) fn build(root: &Path, timings: &mut Timings) -> Result<Graph, String> {
-    let php = phase(timings, "php", || symgraph_php::extract(root)).map_err(source_failure)?;
-    let console =
-        phase(timings, "console", || symgraph_console::extract(root)).map_err(source_failure)?;
+pub(crate) fn build(selection: &Selection, timings: &mut Timings) -> Result<Graph, String> {
+    let php =
+        phase(timings, "php", || symgraph_php::extract(&selection.root)).map_err(source_failure)?;
+    let console = phase(timings, "console", || {
+        symgraph_console::extract(&selection.root, &selection.console)
+    })
+    .map_err(source_failure)?;
     Ok(phase(timings, "graph", || Graph::new([php, console])))
 }
 

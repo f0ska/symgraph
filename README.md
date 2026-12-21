@@ -18,11 +18,15 @@ symgraph references 'service:app.order_repository'
 symgraph dependencies 'event:kernel.request'
 ~~~
 
+Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
+
+The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a PHP script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. Use the same selection options with queries, `rebuild` and `daemon stop`.
+
 Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains.
 
 ## Snapshot lifetime
 
-The first query starts a local daemon over a Unix socket. It keeps one graph per user and application root in RAM. Local edits alone leave the cached graph unchanged. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries run standalone.
+The first query starts a local daemon over a Unix socket. It keeps one graph per user, canonical Symfony directory, effective Console command and dev environment in RAM. Local edits alone leave the cached graph unchanged. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries run standalone.
 
 | Need | Command |
 | --- | --- |

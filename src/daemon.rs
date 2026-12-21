@@ -2,13 +2,12 @@ mod cache;
 
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use crate::application;
-use crate::project;
+use crate::project::{self, Selection};
 use crate::protocol::{self, Handshake, Identity, Operation, Output, Request, Response};
 use crate::runtime::{Endpoint, verify_executable};
 
@@ -19,8 +18,8 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HANDSHAKE_LIMIT: u32 = 64 * 1024;
 pub(crate) const REQUEST_LIMIT: u32 = 1024 * 1024;
 
-pub(crate) fn run(root: &Path, ticket: &str) -> io::Result<()> {
-    let endpoint = Endpoint::for_root(root)?;
+pub(crate) fn run(selection: &Selection, ticket: &str) -> io::Result<()> {
+    let endpoint = Endpoint::for_selection(selection)?;
     let owner = endpoint.file("owner.lock")?;
     owner.try_lock().map_err(io::Error::from)?;
     verify_executable(std::env::current_exe().ok().as_deref())?;
@@ -85,8 +84,8 @@ pub(crate) fn run(root: &Path, ticket: &str) -> io::Result<()> {
                 let cache = Arc::clone(&cache);
                 workers.push(scope.spawn(move || {
                     cache.build_pending(
-                        || project::tree(root),
-                        |timings| application::build(root, timings),
+                        || project::tree(&selection.root),
+                        |timings| application::build(selection, timings),
                     );
                 }));
             }

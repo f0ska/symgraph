@@ -7,7 +7,14 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 
 ### Which query answers the question?
 
-- Run `symgraph <query> '<subject>'` from the trusted Symfony application root in its development container.
+- Run `symgraph <query> '<subject>'` from the trusted local Symfony application directory by default.
+- Pass `--project DIR` to select the local Symfony application directory from elsewhere.
+- Select the Symfony directory whether it is the Git repository root or a subdirectory.
+- Use the default `php bin/console` when it can supply dev exports.
+- Pass a quoted PHP script path to `--console` as one argument, for example `--console "'bin/custom console'"`.
+- Pass a trusted local or remote Console command prefix to `--console` as one argument, for example `--console 'docker exec container php /app/bin/console'`.
+- Keep the PHP and Composer inputs available locally in the selected Symfony directory.
+- Use matching project and Console options for queries, rebuild and daemon stop.
 - PHP symbol → use its fully qualified name, including `::method` for a method.
 - Service → use `service:<exact ID>`.
 - Event → use `event:<exact default-dispatcher key>`.

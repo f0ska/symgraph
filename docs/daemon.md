@@ -1,6 +1,6 @@
 # SymGraph daemon and CLI
 
-Run SymGraph from the application root in a Linux development container with one installed executable and the prerequisites in the [prototype specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the prototype's extraction, lookup and JSON result contracts.
+Run SymGraph on Linux with an installed executable and the prerequisites in the [prototype specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the prototype's extraction, lookup and JSON result contracts.
 
 ```sh
 symgraph references 'App\EventListener\OrderListener::onOrderCreated'
@@ -10,9 +10,17 @@ symgraph rebuild
 symgraph daemon stop
 ```
 
+## Application selection
+
+Pass `--project DIR` to select the local Symfony application directory, which can be a Git repository root or a subdirectory. The default is the caller's current directory. SymGraph canonicalizes the selection and uses it for PHP and Composer inputs, Git discovery and the Console process working directory.
+
+Pass `--console CMD` as one CLI argument to select a trusted Console invocation. The default is `php bin/console`. A single parsed word containing a slash is treated as a PHP script path. Keep the inner quotation marks for paths containing spaces, as in `--console "'bin/custom console'"`. Otherwise, SymGraph executes the split words directly as a command prefix and appends the dev export arguments. Bare executables resolve through PATH and relative executable paths containing a slash resolve from the selected Symfony directory. Prefix arguments are passed literally. A prefix such as `docker exec container php /app/bin/console` or `ssh host php /app/bin/console` can supply the dev exports while PHP analysis runs on the local files selected by `--project`.
+
+Each selection option may appear once, in either `--option value` or `--option=value` form. Use matching selections on queries, rebuild and daemon stop. The selected root and Console command are omitted from results, diagnostics and errors.
+
 ## Cache and working files
 
-The default query starts the daemon on demand. A daemon holds one graph in RAM for its canonical application root. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A matching tree can reuse the graph. Different commits with the same tree can share it.
+The default query starts the daemon on demand. A daemon holds one graph in RAM for its canonical Symfony directory, effective Console arguments and the fixed dev environment. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A matching tree can reuse the graph. Different commits with the same tree can share it.
 
 An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached graph. After local edits, run `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
 
@@ -28,17 +36,17 @@ The daemon rechecks the admitted tree after reader drain and graph release, imme
 
 ## Lifecycle
 
-A private owner-only runtime directory contains a stable Unix socket endpoint per user and canonical project root. Client coordination serializes startup, comparison, replacement, stop and admission for each project. The client rechecks the endpoint under coordination and releases coordination before waiting for query or build results.
+A private owner-only runtime directory contains a stable Unix socket endpoint per user, canonical Symfony directory, effective Console arguments and dev environment. The default Console arguments retain the legacy root-only endpoint, including when supplied explicitly. Client coordination serializes startup, comparison, replacement, stop and admission for each selection. The client rechecks the endpoint under coordination and releases coordination before waiting for query or build results.
 
 The framed protocol begins with a stable compatibility and drain exchange. Both the protocol version and an embedded build ID sensitive to binary, graph, producer and locked dependency changes must match before application traffic. On mismatch, one client drains the previous daemon, waits for ownership release, starts the current executable with detached user streams and verifies readiness. Before initiating a mismatch drain or startup, that client verifies that its running executable still matches the installed executable. An inconclusive check fails without taking the lifecycle action. This prevents a delayed client from displacing the daemon after an atomic binary update. Stale endpoint recovery requires establishing that no live daemon owns it.
 
-Stop drains the project daemon even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched.
+Stop drains the daemon for the selected application and Console command even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched.
 
 The CLI is the agent interface. This release excludes service installation, MCP, file watching, local change tracking and persistent cache storage. The agent skill follows CLI stabilization.
 
 ## Command output
 
-Version display and argument validation run before project or daemon work. Control commands accept one optional `--diagnostics` flag and produce empty stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
+Version display and argument validation run before project or daemon work. Control commands accept the selection options and one optional `--diagnostics` flag. They produce empty stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
 
 ## Acceptance
 

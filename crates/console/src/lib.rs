@@ -6,6 +6,8 @@ use symgraph_graph::{
     Relation, Resolution, SourceFailure, Target,
 };
 
+pub const ENVIRONMENT: &str = "dev";
+
 const CONTAINER: Export = Export {
     command: "debug:container",
     producer: Producer::Container,
@@ -33,10 +35,23 @@ struct Export {
 }
 
 impl Export {
-    fn read(self, root: &Path) -> Result<Value, SourceFailure> {
-        let captured = Command::new("php")
+    fn read(self, root: &Path, command: &[String]) -> Result<Value, SourceFailure> {
+        let (program, arguments) = command
+            .split_first()
+            .ok_or_else(|| self.failure("could not start Console"))?;
+        let executable = if program.contains('/') {
+            root.join(program)
+        } else {
+            program.into()
+        };
+        let captured = Command::new(executable)
             .current_dir(root)
-            .args(["bin/console", self.command, "--env=dev", "--format=json"])
+            .args(arguments)
+            .args([
+                self.command,
+                &format!("--env={ENVIRONMENT}"),
+                "--format=json",
+            ])
             .args(self.options)
             .args(["--no-interaction", "--no-ansi"])
             .output()
@@ -62,12 +77,12 @@ impl Export {
     }
 }
 
-pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
+pub fn extract(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {
     let mut evidence = Evidence::default();
-    let ordinary = CONTAINER.read(root)?;
-    let hidden = HIDDEN_CONTAINER.read(root)?;
+    let ordinary = CONTAINER.read(root, command)?;
+    let hidden = HIDDEN_CONTAINER.read(root, command)?;
     read_containers(&ordinary, &hidden, &mut evidence)?;
-    read_events(&EVENTS.read(root)?, &mut evidence)?;
+    read_events(&EVENTS.read(root, command)?, &mut evidence)?;
     Ok(evidence)
 }
 

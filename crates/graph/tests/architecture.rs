@@ -47,7 +47,8 @@ fn workspace_dependencies_point_inward() {
                     ("blake3", None),
                     ("blake3", Some("build")),
                     ("serde", None),
-                    ("serde_json", None)
+                    ("serde_json", None),
+                    ("shlex", None)
                 ]),
             );
         }

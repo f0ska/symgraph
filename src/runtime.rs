@@ -3,14 +3,34 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::project::{DEFAULT_CONSOLE, Selection};
+
 pub(crate) struct Endpoint {
     directory: PathBuf,
 }
 
 impl Endpoint {
-    pub(crate) fn for_root(root: &Path) -> io::Result<Self> {
+    pub(crate) fn for_selection(selection: &Selection) -> io::Result<Self> {
         let user = fs::metadata("/proc/self")?.uid();
-        let digest = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+        let root = selection.root.as_os_str().as_encoded_bytes();
+        let digest = if selection.console == DEFAULT_CONSOLE {
+            blake3::hash(root)
+        } else {
+            let mut hash = blake3::Hasher::new();
+            // Filesystem paths cannot contain NUL, so this domain differs from legacy inputs.
+            hash.update(b"\0symgraph-selection");
+            let mut field = |bytes: &[u8]| {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            };
+            field(root);
+            field(symgraph_console::ENVIRONMENT.as_bytes());
+            for argument in &selection.console {
+                field(argument.as_bytes());
+            }
+            hash.finalize()
+        }
+        .to_hex();
         let directory = Path::new("/tmp").join(format!("symgraph-{user}-{}", &digest[..40]));
         match DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}

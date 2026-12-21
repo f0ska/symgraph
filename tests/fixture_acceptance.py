@@ -139,8 +139,8 @@ class Acceptance(unittest.TestCase):
             (("callers", SAVE, "--offset=text"), "nonnegative integer"),
             (("callers", SAVE, "--offset=" + "9" * 100), "nonnegative integer"),
             (("callers", SAVE, "--offset=0", "--offset", "1"), "duplicate --offset"),
-            (("rebuild", "--offset=0"), "control commands accept only --diagnostics"),
-            (("daemon", "stop", "--offset", "0"), "control commands accept only --diagnostics"),
+            (("rebuild", "--offset=0"), "control commands do not accept query options"),
+            (("daemon", "stop", "--offset", "0"), "control commands do not accept query options"),
         ]:
             with self.subTest(arguments=arguments), TemporaryDirectory() as directory:
                 run = subprocess.run([self.binary, *arguments], cwd=directory, capture_output=True)
@@ -276,6 +276,7 @@ class DaemonAcceptance(unittest.TestCase):
         git.write_text("""#!/bin/sh
 [ "$#" -eq 3 ] && [ "$1" = rev-parse ] &&
     [ "$2" = --verify ] && [ "$3" = 'HEAD^{tree}' ] || exit 2
+if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}" ]; then exit 3; fi
 if [ "${FIXTURE_DELAY_GIT:-}" = 1 ] && mkdir delayed 2>/dev/null; then
     attempt=0
     while [ ! -f continue ] && [ "$attempt" -lt 200 ]; do
@@ -285,6 +286,14 @@ if [ "${FIXTURE_DELAY_GIT:-}" = 1 ] && mkdir delayed 2>/dev/null; then
     [ -f continue ] || exit 1
 fi
 if [ -f slow-git ]; then sleep 6; fi
+if [ -f fail-recheck ]; then
+    if [ -f checked-twice ]; then exit 1; fi
+    if [ -f checked-once ]; then
+        : > checked-twice
+    else
+        : > checked-once
+    fi
+fi
 IFS= read -r tree < tree-id || exit 1
 printf '%s\n' "$tree"
 """)
@@ -566,6 +575,117 @@ echo json_encode(['definitions' => ['fixture.service' => [
                          ["daemon_status"], "absent")
         self.assertEqual(self.diagnostics(self.callers("--diagnostics", root=other))
                          ["cache_outcome"], "hit")
+
+    def test_portable_selection(self):
+        parent = self.directory / "checkout"
+        parent.mkdir()
+        (parent / "tree-id").write_text("b" * 40 + "\n")
+        root = self.project("checkout/application")
+        (parent / "alias").symlink_to(root, target_is_directory=True)
+        selection = ("--project", "application")
+        alias = "--project=alias"
+        script = root / "bin/custom console"
+        script.write_text((root / "bin/console").read_text())
+        php_script = "--console='bin/custom console'"
+
+        def stop(*options):
+            return self.diagnostics(self.cli(
+                "daemon", "stop", *options, "--diagnostics", root=parent,
+            ))["daemon_status"]
+
+        self.addCleanup(stop, *selection, php_script)
+        self.addCleanup(stop, *selection)
+        env = dict(self.environment, GIT_DIR=str(parent), GIT_WORK_TREE=str(parent))
+        default = self.callers(*selection, "--diagnostics", root=parent, env=env)
+        self.assertEqual(self.diagnostics(default)["reason"], "started")
+        self.assertEqual(json.loads(default.stdout)["total"], 1)
+        equivalent = self.callers(alias, "--console=php 'bin/console'", "--diagnostics", root=parent)
+        self.assertEqual(self.diagnostics(equivalent)["cache_outcome"], "hit")
+
+        self.write_source(root, 2)
+        custom = self.callers(alias, php_script, "--diagnostics", root=parent)
+        self.assertEqual(self.diagnostics(custom)["reason"], "started")
+        self.assertEqual(json.loads(custom.stdout)["total"], 2)
+        self.write_source(root, 3)
+        explicit = ("--console", "php \"bin/custom console\"")
+        hit = self.callers(*selection, *explicit, "--diagnostics", root=parent)
+        self.assertEqual(self.diagnostics(hit)["cache_outcome"], "hit")
+        self.assertEqual(json.loads(hit.stdout)["total"], 2)
+        self.assertEqual(self.success(self.cli("rebuild", alias, *explicit, root=parent)), b"")
+        self.assertEqual(self.count(self.callers(*selection, php_script, root=parent)), 3)
+        self.assertEqual(self.count(self.callers(*selection, root=parent)), 1)
+
+        script.unlink()
+        self.assertEqual(stop(alias, php_script), "stopped")
+        self.assertEqual(stop(alias, php_script), "absent")
+        self.assertEqual(self.count(self.callers(*selection, root=parent)), 1)
+
+    def test_selected_console_exports(self):
+        wrapper = self.root / "bin/wrapper with spaces"
+        wrapper.write_text("""#!/usr/bin/env php
+<?php
+file_put_contents('exports', json_encode([getcwd(), array_slice($argv, 1)]) . PHP_EOL, FILE_APPEND);
+$argv = array_merge([$argv[0]], array_slice($argv, 4));
+require 'bin/console';
+""")
+        wrapper.chmod(0o700)
+        command = "'./bin/wrapper with spaces' 'literal path' '$HOME' '$(touch marker)'"
+        (self.root / "tree-id").unlink()
+        prefix = ("--project", self.root.name, "--console", command)
+        self.addCleanup(lambda: self.success(self.cli(
+            "daemon", "stop", *prefix, root=self.directory,
+        )))
+        self.assertEqual(self.count(self.callers(*prefix, "--standalone", root=self.directory)), 1)
+        fallback = self.callers(*prefix, "--diagnostics", root=self.directory)
+        self.assertEqual(self.diagnostics(fallback)["reason"], "git_tree_unavailable")
+
+        self.write_tree(self.root, "a")
+        (self.root / "fail-recheck").touch()
+        recheck_fallback = self.callers(*prefix, "--diagnostics", root=self.directory)
+        self.assertEqual(self.diagnostics(recheck_fallback)["reason"], "git_tree_unavailable")
+        self.assertEqual(self.diagnostics(self.cli(
+            "daemon", "stop", *prefix, "--diagnostics", root=self.directory,
+        ))["daemon_status"], "stopped")
+
+        (self.root / "fail-recheck").unlink()
+        daemon = self.callers(*prefix, "--diagnostics", root=self.directory)
+        self.assertEqual(self.diagnostics(daemon)["reason"], "started")
+        self.assertEqual(fallback.stdout, recheck_fallback.stdout)
+        self.assertEqual(fallback.stdout, daemon.stdout)
+        exports = [
+            [str(self.root), ["literal path", "$HOME", "$(touch marker)", label,
+                              "--env=dev", "--format=json", *options, "--no-interaction", "--no-ansi"]]
+            for label, options in (("debug:container", []), ("debug:container", ["--show-hidden"]),
+                                   ("debug:event-dispatcher", []))
+        ]
+        self.assertEqual([json.loads(line) for line in (self.root / "exports").read_text().splitlines()],
+                         exports * 4)
+        self.assertFalse((self.root / "marker").exists())
+        for private in (command, str(self.root)):
+            self.assertNotIn(private.encode(), fallback.stdout + fallback.stderr)
+
+    def test_invalid_selection(self):
+        for options, error in (
+            (("--project=",), b"empty --project"),
+            (("--project", "--diagnostics"), b"missing or empty --project"),
+            (("--project", ".", "--project=."), b"duplicate --project"),
+            (("--project", "missing"), b"application root unavailable"),
+            (("--project", "composer.json"), b"application root unavailable"),
+            (("--console",), b"missing or empty --console"),
+            (("--console=",), b"empty --console"),
+            (("--console=php", "--console", "php"), b"duplicate --console"),
+            (("--console='",), b"invalid --console"),
+            (("--console=   ",), b"invalid --console"),
+            (("--console='' php",), b"invalid --console"),
+            (("--project=missing", "--console='"), b"invalid --console"),
+        ):
+            with self.subTest(options=options):
+                result = self.cli("callers", SAVE, *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(error, result.stderr)
+        result = self.cli("daemon", "stop", "--standalone", "--project=missing")
+        self.assertIn(b"query options", result.stderr)
 
     def test_concurrent_start_and_stale_socket(self):
         with ThreadPoolExecutor(max_workers=4) as pool:

@@ -1,10 +1,11 @@
 use std::env;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use project::{DEFAULT_CONSOLE, Selection};
 use protocol::{Operation, Output, Query};
 use serde_json::json;
 
@@ -17,7 +18,12 @@ mod runtime;
 
 const HELP: &str = r#"SymGraph — explore PHP and Symfony dependencies
 
-Run queries from the Symfony application root.
+Select the local Symfony application directory and its trusted Console command.
+  --project DIR   Symfony application directory (default current directory)
+  --console CMD   Quoted PHP script path or command prefix (default "php bin/console")
+
+Use the same selection for queries, rebuild and daemon stop.
+
   symgraph references <subject>     Find direct uses and registrations
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
@@ -56,6 +62,8 @@ enum Command {
 
 struct Invocation {
     command: Command,
+    project: PathBuf,
+    console: Vec<String>,
     diagnostics: bool,
 }
 
@@ -66,8 +74,38 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     let mut argument_filters = Vec::new();
     let mut diagnostics = false;
     let mut standalone = false;
+    let mut project = None;
+    let mut console = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        let (option, inline) = arg.split_once('=').unwrap_or((&arg, ""));
+        if let Some(slot) = match option {
+            "--project" => Some(&mut project),
+            "--console" => Some(&mut console),
+            _ => None,
+        } {
+            if slot.is_some() {
+                return Err(if option == "--project" {
+                    "duplicate --project"
+                } else {
+                    "duplicate --console"
+                });
+            }
+            let value = if arg == option {
+                args.next()
+                    .filter(|value| !value.starts_with("--") && value != "-h")
+            } else {
+                Some(inline.to_owned())
+            };
+            *slot = Some(value.filter(|value| !value.is_empty()).ok_or(
+                if option == "--project" {
+                    "missing or empty --project value"
+                } else {
+                    "missing or empty --console value"
+                },
+            )?);
+            continue;
+        }
         let filter = if arg == "--arg" {
             Some(args.next().ok_or("missing --arg value")?)
         } else {
@@ -128,6 +166,19 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             operands.push(arg);
         }
     }
+    let project = PathBuf::from(project.as_deref().unwrap_or("."));
+    let console = match console {
+        Some(value) => {
+            let mut words = shlex::split(&value)
+                .filter(|words| words.first().is_some_and(|word| !word.is_empty()))
+                .ok_or("invalid --console command")?;
+            if words.len() == 1 && words[0].contains('/') {
+                words.insert(0, "php".to_owned());
+            }
+            words
+        }
+        None => DEFAULT_CONSOLE.map(str::to_owned).into(),
+    };
     let command = match operands
         .iter()
         .map(String::as_str)
@@ -140,10 +191,12 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     };
     if let Some(command) = command {
         if limit.is_some() || offset.is_some() || standalone || !argument_filters.is_empty() {
-            return Err("control commands accept only --diagnostics");
+            return Err("control commands do not accept query options");
         }
         return Ok(Invocation {
             command,
+            project,
+            console,
             diagnostics,
         });
     }
@@ -186,6 +239,8 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             operation,
             standalone,
         },
+        project,
+        console,
         diagnostics,
     })
 }
@@ -217,72 +272,69 @@ fn run(start: Instant) -> Result<(), String> {
                 .map_err(|_| "cannot write CLI information".into());
         }
     }
-    if let [command, ticket] = args.as_slice()
+    if let [command, ticket, program, rest @ ..] = args.as_slice()
         && command == daemon::INVOCATION
     {
         let root = env::current_dir().map_err(|_| "application root unavailable")?;
-        return daemon::run(&root, ticket).map_err(|_| "daemon runtime failed".into());
+        let selection = Selection {
+            root,
+            console: std::iter::once(program).chain(rest).cloned().collect(),
+        };
+        return daemon::run(&selection, ticket).map_err(|_| "daemon runtime failed".into());
     }
     let Invocation {
         command,
+        project,
+        console,
         diagnostics,
     } = arguments(args)?;
     let result = (|| {
-        let root = env::current_dir().map_err(|_| "application root unavailable")?;
+        let root = project
+            .canonicalize()
+            .map_err(|_| "application root unavailable")?;
+        if !root.is_dir() {
+            return Err("application root unavailable".into());
+        }
+        let selection = Selection { root, console };
         match command {
             Command::Query {
                 operation,
                 standalone: true,
-            } => run_standalone(&root, operation, None),
+            } => run_standalone(&selection, operation, None),
             Command::Query {
                 operation,
                 standalone: false,
-            } => {
-                let root = root
-                    .canonicalize()
-                    .map_err(|_| "application root unavailable")?;
-                match client::execute(&root, operation.clone())? {
-                    client::Execution::TreeUnavailable => {
-                        run_standalone(&root, operation, Some("git_tree_unavailable"))
-                    }
-                    client::Execution::Daemon(response, reason) => match response.output {
-                        Output::TreeUnavailable => {
-                            run_standalone(&root, operation, Some("git_tree_unavailable"))
-                        }
-                        output => present(
-                            output,
-                            response.timings,
-                            diagnostics,
-                            "daemon",
-                            response.cache.as_deref(),
-                            reason,
-                        ),
-                    },
+            } => match client::execute(&selection, operation.clone())? {
+                client::Execution::TreeUnavailable => {
+                    run_standalone(&selection, operation, Some("git_tree_unavailable"))
                 }
-            }
-            Command::Rebuild => {
-                let root = root
-                    .canonicalize()
-                    .map_err(|_| "application root unavailable")?;
-                match client::execute(&root, Operation::Rebuild)? {
-                    client::Execution::TreeUnavailable => {
-                        Err("committed Git tree unavailable".into())
+                client::Execution::Daemon(response, reason) => match response.output {
+                    Output::TreeUnavailable => {
+                        run_standalone(&selection, operation, Some("git_tree_unavailable"))
                     }
-                    client::Execution::Daemon(response, reason) => present(
-                        response.output,
+                    output => present(
+                        output,
                         response.timings,
                         diagnostics,
                         "daemon",
                         response.cache.as_deref(),
                         reason,
                     ),
-                }
-            }
+                },
+            },
+            Command::Rebuild => match client::execute(&selection, Operation::Rebuild)? {
+                client::Execution::TreeUnavailable => Err("committed Git tree unavailable".into()),
+                client::Execution::Daemon(response, reason) => present(
+                    response.output,
+                    response.timings,
+                    diagnostics,
+                    "daemon",
+                    response.cache.as_deref(),
+                    reason,
+                ),
+            },
             Command::Stop => {
-                let root = root
-                    .canonicalize()
-                    .map_err(|_| "application root unavailable")?;
-                let status = client::stop(&root)?;
+                let status = client::stop(&selection)?;
                 if diagnostics {
                     print_diagnostics(
                         json!({ "execution_mode": "daemon", "daemon_status": status }),
@@ -300,12 +352,16 @@ fn run(start: Instant) -> Result<(), String> {
     result
 }
 
-fn run_standalone(root: &Path, operation: Operation, fallback: Option<&str>) -> Result<(), String> {
+fn run_standalone(
+    selection: &Selection,
+    operation: Operation,
+    fallback: Option<&str>,
+) -> Result<(), String> {
     let Operation::Query { diagnostics, .. } = operation else {
         unreachable!("standalone is query-only");
     };
     let mut timings = Vec::new();
-    let output = match application::build(root, &mut timings)
+    let output = match application::build(selection, &mut timings)
         .and_then(|graph| application::query(&graph, &operation, &mut timings))
     {
         Ok(result) => Output::Query {
