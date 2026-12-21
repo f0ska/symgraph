@@ -1,0 +1,46 @@
+---
+name: symgraph
+description: Use the symgraph CLI to trace PHP callers, Symfony service wiring and event listeners when investigating a change in a Symfony application.
+---
+
+# SymGraph
+
+### Which query answers the question?
+
+- Run `symgraph <query> '<subject>'` from the trusted Symfony application root in its development container.
+- PHP symbol → use its fully qualified name, including `::method` for a method.
+- Service → use `service:<exact ID>`.
+- Event → use `event:<exact default-dispatcher key>`.
+
+| Question | Query |
+| --- | --- |
+| Where is this PHP function or method invoked? | `callers` on the callable |
+| Which sites use this symbol, including configured registrations? | `references` on the symbol |
+| What does this callable invoke or dispatch? | `dependencies` on the callable |
+| Which services inject or alias this service? | `references` on the service |
+| Which class, alias target or injected services does this ID depend on? | `dependencies` on the service |
+| Where is this event dispatched? | `references` on the event |
+| Which listeners are registered for this event? | `dependencies` on the event |
+
+### Which snapshot should I query?
+
+- Last indexed files suffice → use the default query mode.
+- Readable Git tree and one query needs local edits since indexing → add `--standalone`.
+- Readable Git tree and multiple queries need local edits since indexing → run `symgraph rebuild` to refresh the shared graph.
+- Git tree unavailable → use ordinary queries for automatic standalone execution.
+
+### What does the result establish?
+
+- Follow relevant direct edges by querying the next subject.
+- PHP locator → inspect the indicated source range.
+- Console locator → use the command and JSON pointer as evidence of dev configuration.
+- Listener registration → verify dispatch and delivery separately before claiming the listener runs.
+- Listener target with a declaration → navigate to that declaration even when the registered class inherits the method.
+- `resolved` → treat the relationship as established within its source.
+- `possible` → check the candidate against the call site before claiming runtime use.
+- `unresolved` → inspect the site for a target the graph could not identify.
+- `truncated: true` → increase `--limit N` if the omitted occurrences matter.
+- `incomplete_sources` → check the affected sources before drawing a negative conclusion.
+- Empty result → report no indexed matches within the query scope.
+- Unknown subject error → check the namespace, subject prefix and spelling.
+- Need coverage details → repeat the query with `--diagnostics` and inspect stderr.

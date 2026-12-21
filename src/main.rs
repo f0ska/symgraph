@@ -15,6 +15,32 @@ mod project;
 mod protocol;
 mod runtime;
 
+const HELP: &str = r#"SymGraph — explore PHP and Symfony dependencies
+
+Run queries from the Symfony application root.
+  symgraph references <subject>     Find direct uses and registrations
+  symgraph dependencies <subject>   Find outgoing dependencies
+  symgraph callers <callable>       Find direct PHP calls
+
+Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
+  symgraph callers 'App\Repository\OrderRepository::save' --limit 10
+
+Query options
+  --limit N       Return at most N occurrences (default 50)
+  --standalone    Read current files once without using the daemon
+  --diagnostics   Show coverage and timings on stderr
+
+The daemon starts on demand. Local edits do not refresh the graph.
+  symgraph rebuild       Refresh the graph from current files
+  symgraph daemon stop   Finish pending work and stop the daemon
+
+  -h, --help      Show this help
+  --version       Show version information
+
+For coding agents, run symgraph --skill to print the embedded SKILL.md.
+"#;
+const SKILL: &str = include_str!("../skills/symgraph/SKILL.md");
+
 enum Command {
     Query {
         operation: Operation,
@@ -122,9 +148,23 @@ fn run(start: Instant) -> Result<(), String> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    if args.as_slice() == ["--version"] {
-        println!("symgraph {} (Mago 1.68.0)", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    if let [option] = args.as_slice() {
+        let text = match option.as_str() {
+            "-h" | "--help" => Some(HELP),
+            "--skill" => Some(SKILL),
+            "--version" => Some(concat!(
+                "symgraph ",
+                env!("CARGO_PKG_VERSION"),
+                " (Mago 1.68.0)\n"
+            )),
+            _ => None,
+        };
+        if let Some(text) = text {
+            return io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .map_err(|_| "cannot write CLI information".into());
+        }
     }
     if let [command, ticket] = args.as_slice()
         && command == daemon::INVOCATION

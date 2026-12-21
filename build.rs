@@ -27,6 +27,7 @@ fn main() {
     for path in ["Cargo.toml", "Cargo.lock", "build.rs", "src", "crates"] {
         fingerprint(Path::new(path), &mut hash);
     }
+    fingerprint(Path::new("skills/symgraph/SKILL.md"), &mut hash);
     for variable in ["TARGET", "PROFILE", "RUSTC", "CARGO_ENCODED_RUSTFLAGS"] {
         println!("cargo:rerun-if-env-changed={variable}");
         if let Ok(value) = std::env::var(variable) {
