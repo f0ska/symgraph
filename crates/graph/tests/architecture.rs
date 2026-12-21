@@ -30,9 +30,31 @@ fn workspace_dependencies_point_inward() {
             _ => panic!("unexpected workspace member {name}"),
         };
         assert_eq!(local, allowed.iter().copied().collect(), "{name}");
+        if name == "symgraph" {
+            let external: BTreeSet<_> = dependencies
+                .iter()
+                .filter(|dependency| !dependency["source"].is_null())
+                .map(|dependency| {
+                    (
+                        dependency["name"].as_str().unwrap(),
+                        dependency["kind"].as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                external,
+                BTreeSet::from([
+                    ("blake3", None),
+                    ("blake3", Some("build")),
+                    ("serde", None),
+                    ("serde_json", None)
+                ]),
+            );
+        }
         for dependency in dependencies {
             let dependency_name = dependency["name"].as_str().unwrap();
             let allowed_external = match name {
+                "symgraph" => true,
                 "symgraph-php" => {
                     dependency_name.starts_with("mago-") || dependency_name == "serde_json"
                 }

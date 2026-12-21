@@ -1,6 +1,6 @@
 # SymGraph CLI experiment
 
-Continue with the CLI for occasional investigations. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes. Reusing a graph could cut latency during multi-query investigations. Measure repeated-query workflows and the expected memory cost of keeping a graph before committing to a long-lived process.
+These measurements describe cold standalone execution. The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
 
 ## Reproduce
 
@@ -23,7 +23,7 @@ symgraph callers 'Symfony\Component\HttpKernel\EventListener\RouterListener::onK
 python3 /path/to/measure.py /path/to/symgraph dependencies 'event:kernel.request'
 ```
 
-Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script invokes SymGraph with `--diagnostics` and prints phase timings, stdout answer size, occurrence counts and source coverage aggregates.
+Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script invokes SymGraph with `--standalone` and `--diagnostics` and prints phase timings, stdout answer size, occurrence counts and source coverage aggregates.
 
 ## Controlled fixture
 

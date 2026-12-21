@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Exercise the installed Symfony fixture through the public CLI."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
+import os
 import shutil
+import socket
+import struct
 from pathlib import Path
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -22,7 +28,7 @@ def names(occurrence):
 
 class Acceptance(unittest.TestCase):
     def run_cli(self, *args, cwd=FIXTURE):
-        return subprocess.run([self.binary, *args], cwd=cwd, capture_output=True)
+        return subprocess.run([self.binary, "--standalone", *args], cwd=cwd, capture_output=True)
 
     def query(self, operation, subject, *args):
         runs = [self.run_cli(operation, subject, *args) for _ in range(3)]
@@ -235,8 +241,346 @@ class Acceptance(unittest.TestCase):
                         self.expect_failure(run, command)
 
 
+class DaemonAcceptance(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.path = self.directory / "path"
+        self.path.mkdir()
+        for tool in ("php", "mkdir", "sleep"):
+            (self.path / tool).symlink_to(shutil.which(tool))
+        git = self.path / "git"
+        git.write_text("""#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = rev-parse ] &&
+    [ "$2" = --verify ] && [ "$3" = 'HEAD^{tree}' ] || exit 2
+if [ "${FIXTURE_DELAY_GIT:-}" = 1 ] && mkdir delayed 2>/dev/null; then
+    attempt=0
+    while [ ! -f continue ] && [ "$attempt" -lt 200 ]; do
+        sleep .05
+        attempt=$((attempt + 1))
+    done
+    [ -f continue ] || exit 1
+fi
+if [ -f slow-git ]; then sleep 6; fi
+IFS= read -r tree < tree-id || exit 1
+printf '%s\n' "$tree"
+""")
+        git.chmod(0o700)
+        self.environment = dict(os.environ, PATH=str(self.path))
+        self.environment.pop("FIXTURE_DELAY_GIT", None)
+        self.root = self.project("app")
+
+    def project(self, name):
+        root = self.directory / name
+        root.mkdir()
+        self.addCleanup(self.stop, root)
+        (root / "src").mkdir()
+        (root / "bin").mkdir()
+        (root / "composer.json").write_text(r'{"autoload":{"psr-4":{"Fixture\\":"src/"}}}')
+        self.write_source(root, 1)
+        (root / "bin/console").write_text("""<?php
+if ($argv[1] === 'debug:event-dispatcher') {
+    echo '{}';
+    exit;
+}
+if (file_exists('failure')) {
+    fwrite(STDERR, 'SYNTHETIC_PRIVATE_CONSOLE_VALUE');
+    exit(7);
+}
+if (file_exists('block')) {
+    touch('entered');
+    $deadline = microtime(true) + 20;
+    while (!file_exists('release') && microtime(true) < $deadline) {
+        usleep(10000);
+    }
+    if (!file_exists('release')) {
+        exit(8);
+    }
+}
+echo json_encode(['definitions' => ['fixture.service' => [
+    'class' => getenv('FIXTURE_CLASS') ?: 'Fixture\\Store'
+]], 'aliases' => (object) [], 'services' => (object) []]);
+""")
+        self.write_tree(root, "a")
+        return root
+
+    def write_tree(self, root, digit):
+        (root / "tree-id").write_text(digit * 40 + "\n")
+
+    def write_source(self, root, calls):
+        (root / "src/Store.php").write_text(
+            "<?php namespace Fixture; class Store { function save() {} }\n"
+            "function caller() { $store = new Store(); "
+            + "$store->save(); " * calls + "}\n"
+        )
+
+    def cli(self, *args, root=None, binary=None, env=None):
+        return subprocess.run(
+            [binary or self.binary, *args], cwd=root or self.root,
+            env=self.environment if env is None else env,
+            capture_output=True, timeout=25,
+        )
+
+    def success(self, result, diagnostic=False):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if not diagnostic:
+            self.assertEqual(result.stderr, b"")
+        return result.stdout
+
+    def diagnostics(self, result):
+        self.success(result, diagnostic=True)
+        return json.loads(next(
+            line.removeprefix(b"diagnostics ") for line in result.stderr.splitlines()
+            if line.startswith(b"diagnostics ")
+        ))
+
+    def stop(self, root):
+        self.assertEqual(self.success(self.cli("daemon", "stop", root=root)), b"")
+
+    def callers(self, *args, **kwargs):
+        return self.cli(*args, "callers", SAVE, **kwargs)
+
+    def count(self, result):
+        return json.loads(self.success(result))["total"]
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if value := condition():
+                return value
+            time.sleep(0.01)
+        self.fail("Timed out waiting for fixture process state")
+
+    def daemon_endpoint(self):
+        # Match the temporary project cwd before reading daemon descriptors.
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                if (process / "cwd").readlink() != self.root:
+                    continue
+                if b"--internal-daemon\0" not in (process / "cmdline").read_bytes():
+                    continue
+                for fd in (process / "fd").iterdir():
+                    path = fd.readlink()
+                    if path.name == "owner.lock" and path.is_absolute():
+                        return path.with_name("daemon.sock")
+            except OSError:
+                continue
+
+    def exchange(self, stream, message):
+        payload = json.dumps(message).encode()
+        stream.sendall(struct.pack(">I", len(payload)) + payload)
+
+    def identity(self, endpoint):
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(5)
+            stream.connect(str(endpoint))
+            self.exchange(stream, "Identify")
+            with stream.makefile("rb") as reader:
+                size, = struct.unpack(">I", reader.read(4))
+                return json.loads(reader.read(size))
+
+    def test_cache_and_output(self):
+        cold = self.callers("--diagnostics")
+        self.assertEqual(self.diagnostics(cold)["reason"], "started")
+        self.assertEqual(self.diagnostics(cold)["cache_outcome"], "built")
+        warm = self.callers("--diagnostics")
+        self.assertEqual(self.diagnostics(warm)["cache_outcome"], "hit")
+        self.assertEqual(self.diagnostics(warm)["execution_mode"], "daemon")
+        self.assertEqual(
+            {line.split()[1] for line in warm.stderr.splitlines() if line.startswith(b"timing ")},
+            {b"query", b"total"},
+        )
+        self.assertEqual(cold.stdout, warm.stdout)
+        self.assertEqual(cold.stdout, self.success(self.callers("--standalone")))
+        self.assertEqual(cold.stdout, self.success(self.callers()))
+
+        # A successful Git lookup can take longer than the socket handshake timeout.
+        slow_git = self.root / "slow-git"
+        slow_git.touch()
+        self.assertEqual(cold.stdout, self.success(self.callers()))
+        slow_git.unlink()
+
+        self.stop(self.root)
+        errors = [self.cli(*flags, "references", r"Fixture\Missing")
+                  for flags in ((), (), ("--standalone",))]
+        for error in errors:
+            self.assertNotEqual(error.returncode, 0)
+            self.assertEqual(error.stdout, b"")
+            self.assertIn(b"unknown", error.stderr.lower())
+            self.assertEqual(error.stderr, errors[0].stderr)
+
+        self.assertEqual(self.diagnostics(self.callers("--diagnostics"))["cache_outcome"], "hit")
+        self.write_source(self.root, 2)
+        self.assertEqual(self.count(self.callers()), 1)
+        self.assertEqual(self.count(self.callers("--standalone")), 2)
+        self.assertEqual(self.success(self.cli("rebuild")), b"")
+        self.assertEqual(self.count(self.callers()), 2)
+        self.write_source(self.root, 3)
+        self.write_tree(self.root, "b")
+        failure = self.root / "failure"
+        failure.touch()
+        failed = self.callers()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, b"")
+        self.assertIn(b"debug:container", failed.stderr)
+        self.assertNotIn(MARKER.encode(), failed.stderr)
+        failure.unlink()
+        self.assertEqual(self.count(self.callers()), 3)
+
+    def test_isolation_and_git_fallback(self):
+        other = self.project("other")
+        self.write_source(other, 2)
+        self.assertEqual(self.count(self.callers()), 1)
+        self.assertEqual(self.count(self.callers(root=other)), 2)
+        path_without_git = self.directory / "without-git"
+        path_without_git.mkdir()
+        (path_without_git / "php").symlink_to(shutil.which("php"))
+        missing_git = self.callers(
+            "--diagnostics", env=dict(os.environ, PATH=str(path_without_git)),
+        )
+        self.assertEqual(self.diagnostics(missing_git)["reason"], "git_tree_unavailable")
+        self.assertEqual(json.loads(missing_git.stdout)["total"], 1)
+        (self.root / "tree-id").rename(self.root / "saved-tree-id")
+        result = self.callers("--diagnostics")
+        self.assertEqual(self.diagnostics(result)["reason"], "git_tree_unavailable")
+        self.assertEqual(self.diagnostics(result)["execution_mode"], "standalone")
+        self.assertEqual(self.count(self.callers()), 1)
+        rebuild = self.cli("rebuild")
+        self.assertNotEqual(rebuild.returncode, 0)
+        self.assertEqual(rebuild.stdout, b"")
+        self.assertIn(b"Git tree unavailable", rebuild.stderr)
+        self.assertEqual(self.diagnostics(self.cli("daemon", "stop", "--diagnostics"))
+                         ["daemon_status"], "stopped")
+        self.assertEqual(self.diagnostics(self.cli("daemon", "stop", "--diagnostics"))
+                         ["daemon_status"], "absent")
+        self.assertEqual(self.diagnostics(self.callers("--diagnostics", root=other))
+                         ["cache_outcome"], "hit")
+
+    def test_concurrent_start_and_stale_socket(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.callers("--diagnostics"), range(4)))
+        diagnostics = [self.diagnostics(result) for result in results]
+        self.assertEqual(sum(item.get("reason") == "started" for item in diagnostics), 1)
+        self.assertEqual(sum(item["cache_outcome"] == "built" for item in diagnostics), 1)
+        self.assertTrue(all(result.stdout == results[0].stdout for result in results))
+        endpoint = self.wait_for(self.daemon_endpoint)
+        self.stop(self.root)
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(endpoint))
+        self.assertEqual(self.diagnostics(self.callers("--diagnostics"))["reason"], "started")
+
+    def test_protocol_mismatch(self):
+        self.success(self.callers())
+        endpoint = self.wait_for(self.daemon_endpoint)
+        identity = self.identity(endpoint)
+        identity["version"] += 1
+        self.stop(self.root)
+
+        def old_protocol(listener, owner):
+            with listener.accept()[0] as stream:
+                with stream.makefile("rb") as reader:
+                    size, = struct.unpack(">I", reader.read(4))
+                    self.assertEqual(json.loads(reader.read(size)), "Identify")
+                self.exchange(stream, identity)
+            with listener.accept()[0] as stream:
+                with stream.makefile("rb") as reader:
+                    size, = struct.unpack(">I", reader.read(4))
+                    self.assertEqual(json.loads(reader.read(size)), "Drain")
+                listener.close()
+                endpoint.unlink()
+                fcntl.flock(owner, fcntl.LOCK_UN)
+                self.exchange(stream, None)
+
+        with (endpoint.with_name("owner.lock").open("rb") as owner,
+              socket.socket(socket.AF_UNIX) as listener,
+              ThreadPoolExecutor(max_workers=1) as pool):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            listener.settimeout(10)
+            listener.bind(str(endpoint))
+            listener.listen()
+            old = pool.submit(old_protocol, listener, owner)
+            result = self.callers("--diagnostics")
+            old.result(timeout=10)
+            self.assertEqual(self.diagnostics(result)["reason"], "restarted")
+            self.assertEqual(self.identity(endpoint)["build"], identity["build"])
+
+    def test_build_replacement_drains_and_rejects_delayed_old_client(self):
+        self.success(self.callers())
+        endpoint = self.wait_for(self.daemon_endpoint)
+        build = self.identity(endpoint)["build"].encode()
+        self.stop(self.root)
+
+        # Make an installed executable with a different embedded build identity.
+        # The same framing and application code are used by both real daemons.
+        installed = self.directory / "symgraph"
+        original = self.binary.read_bytes()
+        self.assertIn(build, original)
+        other_build = (b"1" if build[:1] == b"0" else b"0") + build[1:]
+        installed.write_bytes(original.replace(build, other_build))
+        installed.chmod(0o700)
+
+        old_environment = dict(self.environment, FIXTURE_DELAY_GIT="1")
+
+        def drain_closed():
+            with socket.socket(socket.AF_UNIX) as stream:
+                try:
+                    stream.connect(str(endpoint))
+                except ConnectionRefusedError:
+                    return True
+            return False
+
+        (self.root / "block").touch()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            try:
+                active = pool.submit(self.callers, binary=installed)
+                self.wait_for((self.root / "entered").exists)
+                self.assertEqual(self.identity(endpoint)["build"].encode(), other_build)
+                delayed = pool.submit(self.callers, binary=installed, env=old_environment)
+                self.wait_for((self.root / "delayed").is_dir)
+
+                replacement = self.directory / "replacement"
+                shutil.copy2(self.binary, replacement)
+                replacement.replace(installed)
+                clients = [pool.submit(self.callers, "--diagnostics", binary=installed)
+                           for _ in range(3)]
+                self.wait_for(drain_closed)
+                self.assertFalse(active.done())
+                self.assertTrue(all(not client.done() for client in clients))
+                (self.root / "release").touch()
+                self.assertEqual(self.count(active.result()), 1)
+                results = [self.diagnostics(client.result()) for client in clients]
+                self.assertEqual(sum(item.get("reason") == "restarted" for item in results), 1)
+                self.assertEqual(sum(item["cache_outcome"] == "built" for item in results), 1)
+                (self.root / "continue").touch()
+                rejected = delayed.result()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertEqual(rejected.stdout, b"")
+                self.assertIn(b"installed executable changed", rejected.stderr)
+                self.assertEqual(self.identity(endpoint)["build"].encode(), build)
+                self.assertEqual(self.diagnostics(self.callers("--diagnostics", binary=installed))
+                                 ["cache_outcome"], "hit")
+            finally:
+                (self.root / "release").touch()
+                (self.root / "continue").touch()
+
+    def test_environment_refresh(self):
+        def service(environment):
+            env = dict(self.environment, FIXTURE_CLASS=environment)
+            result = self.cli("dependencies", "service:fixture.service", env=env)
+            binding, = json.loads(self.success(result))["occurrences"]
+            return names(binding)
+
+        self.assertEqual(service(r"Fixture\Store"), {r"Fixture\Store"})
+        self.stop(self.root)
+        self.assertEqual(service(r"Fixture\Other"), {r"Fixture\Other"})
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda value: Path(value).resolve())
-    Acceptance.binary = parser.parse_args().binary
-    unittest.main(argv=[__file__])
+    parser.add_argument('tests', nargs='*', help='optional unittest test names')
+    arguments = parser.parse_args()
+    Acceptance.binary = arguments.binary
+    DaemonAcceptance.binary = Acceptance.binary
+    unittest.main(argv=[__file__, *arguments.tests])

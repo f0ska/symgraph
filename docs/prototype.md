@@ -6,7 +6,7 @@
 
 Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. Start with Mago 1.68.0 and one real dev project. Symfony 8.2 is the reference JSON schema, subject to verification against the installed version.
 
-One invocation builds an in-memory graph, answers one query and exits. Discard the graph on exit. No daemon, port, Git invalidation, persistent index, watcher, separate rebuild operation, MCP or model inference. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
+The original cold experiment built an in-memory graph for each invocation and discarded it on exit. The [daemon and CLI specification](daemon.md) defines the default daemon execution and the standalone mode for reproducing the original behavior. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
 
 ### Example invocations
 

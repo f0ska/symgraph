@@ -1,17 +1,39 @@
 use std::env;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use symgraph_graph::{Graph, LookupError, Producer, Query, SourceFailure};
+use protocol::{Operation, Output, Query};
+use serde_json::json;
 
-fn arguments(
-    args: impl IntoIterator<Item = String>,
-) -> Result<(Query, String, NonZeroUsize, bool), &'static str> {
+mod application;
+mod client;
+mod daemon;
+mod project;
+mod protocol;
+mod runtime;
+
+enum Command {
+    Query {
+        operation: Operation,
+        standalone: bool,
+    },
+    Rebuild,
+    Stop,
+}
+
+struct Invocation {
+    command: Command,
+    diagnostics: bool,
+}
+
+fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'static str> {
     let mut operands = Vec::new();
     let mut limit = None;
     let mut diagnostics = false;
+    let mut standalone = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let value = if arg == "--limit" {
@@ -33,15 +55,39 @@ fn arguments(
                 return Err("duplicate --diagnostics");
             }
             diagnostics = true;
+        } else if arg == "--standalone" {
+            if standalone {
+                return Err("duplicate --standalone");
+            }
+            standalone = true;
         } else if arg.starts_with("--") {
             return Err("unknown option");
         } else {
             operands.push(arg);
         }
     }
+    let command = match operands
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["rebuild"] => Some(Command::Rebuild),
+        ["daemon", "stop"] => Some(Command::Stop),
+        _ => None,
+    };
+    if let Some(command) = command {
+        if limit.is_some() || standalone {
+            return Err("control commands accept only --diagnostics");
+        }
+        return Ok(Invocation {
+            command,
+            diagnostics,
+        });
+    }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--diagnostics]",
+            "usage: symgraph <references|dependencies|callers> <subject> [--limit N] [--diagnostics] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -53,34 +99,22 @@ fn arguments(
     if subject.is_empty() || subject.starts_with("--") {
         return Err("invalid subject");
     }
-    Ok((
-        query,
-        subject.clone(),
-        limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+    Ok(Invocation {
+        command: Command::Query {
+            operation: Operation::Query {
+                query,
+                subject: subject.clone(),
+                limit: limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+                diagnostics,
+            },
+            standalone,
+        },
         diagnostics,
-    ))
+    })
 }
 
 fn timing(phase: &str, elapsed: Duration) {
     eprintln!("timing {phase} {:.6}s", elapsed.as_secs_f64());
-}
-
-fn phase<T>(diagnostics: bool, name: &str, operation: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let value = operation();
-    if diagnostics {
-        timing(name, start.elapsed());
-    }
-    value
-}
-
-fn source_failure(failure: SourceFailure) -> String {
-    let source = match failure.producer {
-        Producer::Php => "PHP",
-        Producer::Container => "debug:container",
-        Producer::EventDispatcher => "debug:event-dispatcher",
-    };
-    format!("{source}: {}", failure.reason)
 }
 
 fn run(start: Instant) -> Result<(), String> {
@@ -92,45 +126,174 @@ fn run(start: Instant) -> Result<(), String> {
         println!("symgraph {} (Mago 1.68.0)", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let (query, subject, limit, diagnostics) = arguments(args)?;
-    let result = query_application(query, &subject, limit, diagnostics);
+    if let [command, ticket] = args.as_slice()
+        && command == daemon::INVOCATION
+    {
+        let root = env::current_dir().map_err(|_| "application root unavailable")?;
+        return daemon::run(&root, ticket).map_err(|_| "daemon runtime failed".into());
+    }
+    let Invocation {
+        command,
+        diagnostics,
+    } = arguments(args)?;
+    let result = (|| {
+        let root = env::current_dir().map_err(|_| "application root unavailable")?;
+        match command {
+            Command::Query {
+                operation,
+                standalone: true,
+            } => run_standalone(&root, operation, None),
+            Command::Query {
+                operation,
+                standalone: false,
+            } => {
+                let root = root
+                    .canonicalize()
+                    .map_err(|_| "application root unavailable")?;
+                match client::execute(&root, operation.clone())? {
+                    client::Execution::TreeUnavailable => {
+                        run_standalone(&root, operation, Some("git_tree_unavailable"))
+                    }
+                    client::Execution::Daemon(response, reason) => match response.output {
+                        Output::TreeUnavailable => {
+                            run_standalone(&root, operation, Some("git_tree_unavailable"))
+                        }
+                        output => present(
+                            output,
+                            response.timings,
+                            diagnostics,
+                            "daemon",
+                            response.cache.as_deref(),
+                            reason,
+                        ),
+                    },
+                }
+            }
+            Command::Rebuild => {
+                let root = root
+                    .canonicalize()
+                    .map_err(|_| "application root unavailable")?;
+                match client::execute(&root, Operation::Rebuild)? {
+                    client::Execution::TreeUnavailable => {
+                        Err("committed Git tree unavailable".into())
+                    }
+                    client::Execution::Daemon(response, reason) => present(
+                        response.output,
+                        response.timings,
+                        diagnostics,
+                        "daemon",
+                        response.cache.as_deref(),
+                        reason,
+                    ),
+                }
+            }
+            Command::Stop => {
+                let root = root
+                    .canonicalize()
+                    .map_err(|_| "application root unavailable")?;
+                let status = client::stop(&root)?;
+                if diagnostics {
+                    print_diagnostics(
+                        json!({ "execution_mode": "daemon", "daemon_status": status }),
+                        None,
+                        None,
+                    );
+                }
+                Ok(())
+            }
+        }
+    })();
     if diagnostics {
         timing("total", start.elapsed());
     }
     result
 }
 
-fn query_application(
-    query: Query,
-    subject: &str,
-    limit: NonZeroUsize,
+fn run_standalone(root: &Path, operation: Operation, fallback: Option<&str>) -> Result<(), String> {
+    let Operation::Query {
+        query,
+        subject,
+        limit,
+        diagnostics,
+    } = operation
+    else {
+        unreachable!("standalone is query-only");
+    };
+    let mut timings = Vec::new();
+    let output = match application::build(root, &mut timings).and_then(|graph| {
+        application::query(
+            &graph,
+            query.into(),
+            &subject,
+            limit,
+            diagnostics,
+            &mut timings,
+        )
+    }) {
+        Ok(result) => Output::Query {
+            stdout: result.stdout,
+            diagnostics: result.diagnostics,
+        },
+        Err(error) => Output::Failed(error),
+    };
+    present(
+        output,
+        timings,
+        diagnostics,
+        "standalone",
+        Some("bypassed"),
+        fallback,
+    )
+}
+
+fn present(
+    output: Output,
+    timings: impl IntoIterator<Item = (impl AsRef<str>, Duration)>,
     diagnostics: bool,
+    mode: &str,
+    cache: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<(), String> {
-    let root = env::current_dir().map_err(|_| "application root unavailable")?;
-    let php = phase(diagnostics, "php", || symgraph_php::extract(&root)).map_err(source_failure)?;
-    let console = phase(diagnostics, "console", || symgraph_console::extract(&root))
-        .map_err(source_failure)?;
-    let graph = phase(diagnostics, "graph", || Graph::new([php, console]));
-    let answer =
-        phase(diagnostics, "query", || graph.answer(query, subject, limit)).map_err(|error| {
-            match error {
-                LookupError::Unknown => "unknown subject".to_owned(),
-                LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
-                LookupError::Ambiguous(candidates) => format!(
-                    "ambiguous subject: {}",
-                    serde_json::to_string(&candidates).expect("identity serializes"),
-                ),
-            }
-        })?;
     if diagnostics {
-        let data = serde_json::to_string(&graph.diagnostics())
-            .map_err(|_| "cannot serialize diagnostics")?;
-        eprintln!("diagnostics {data}");
+        for (phase, elapsed) in timings {
+            timing(phase.as_ref(), elapsed);
+        }
     }
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &answer).map_err(|_| "cannot write query result")?;
-    writeln!(stdout).map_err(|_| "cannot write query result")?;
-    Ok(())
+    match output {
+        Output::Query {
+            stdout,
+            diagnostics: data,
+        } => {
+            if let Some(data) = data {
+                let mut data: serde_json::Value =
+                    serde_json::from_str(&data).map_err(|_| "invalid query diagnostics")?;
+                data["execution_mode"] = json!(mode);
+                print_diagnostics(data, cache, reason);
+            }
+            io::stdout()
+                .lock()
+                .write_all(stdout.as_bytes())
+                .map_err(|_| "cannot write query result".into())
+        }
+        Output::Rebuilt => {
+            if diagnostics {
+                print_diagnostics(json!({ "execution_mode": mode }), cache, reason);
+            }
+            Ok(())
+        }
+        Output::TreeUnavailable => Err("committed Git tree unavailable".into()),
+        Output::Failed(error) => Err(error),
+    }
+}
+
+fn print_diagnostics(mut data: serde_json::Value, cache: Option<&str>, reason: Option<&str>) {
+    if let Some(cache) = cache {
+        data["cache_outcome"] = json!(cache);
+    }
+    if let Some(reason) = reason {
+        data["reason"] = json!(reason);
+    }
+    eprintln!("diagnostics {data}");
 }
 
 fn main() -> ExitCode {

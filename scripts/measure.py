@@ -39,7 +39,7 @@ def measure(binary, operation, subject):
     with TemporaryFile() as stdout, TemporaryFile() as stderr:
         start = time.monotonic()
         with subprocess.Popen(
-            [binary, "--diagnostics", operation, subject], stdout=stdout, stderr=stderr
+            [binary, "--standalone", "--diagnostics", operation, subject], stdout=stdout, stderr=stderr
         ) as child:
             peak = 0
             samples = 0
