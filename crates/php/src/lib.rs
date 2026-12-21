@@ -1,0 +1,155 @@
+mod facts;
+mod inputs;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use mago_allocator::LocalArena;
+use mago_analyzer::Analyzer;
+use mago_analyzer::analysis_result::AnalysisResult;
+use mago_analyzer::plugin::PluginRegistry;
+use mago_analyzer::settings::Settings;
+use mago_codex::populator::populate_codebase;
+use mago_codex::scanner::scan_program;
+use mago_database::file::{File, FileType};
+use mago_names::resolver::NameResolver;
+use mago_php_version::PHPVersion;
+use mago_prelude::Prelude;
+use mago_span::Span;
+use mago_syntax::parser::parse_file;
+use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
+
+pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| failure("php_root_unavailable"))?;
+    let mut coverage = Coverage {
+        producer: Producer::Php,
+        roots: Vec::new(),
+        counts: BTreeMap::new(),
+        gaps: Vec::new(),
+    };
+    let sources =
+        inputs::discover(&root, &mut coverage).map_err(|_| failure("php_discovery_failed"))?;
+    let version = sources
+        .manifest
+        .pointer("/config/platform/php")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| version.parse().ok())
+        .unwrap_or(PHPVersion::PHP85);
+    let Prelude {
+        mut metadata,
+        mut symbol_references,
+        database,
+    } = Prelude::decode(include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin")))
+        .map_err(|_| failure("php_stubs_unavailable"))?;
+    use mago_database::DatabaseReader;
+    coverage
+        .counts
+        .insert("stub_files".into(), database.files().count());
+    drop(database);
+
+    let mut application = Vec::new();
+    let mut paths = BTreeMap::new();
+    for (paths_to_scan, file_type) in [
+        (sources.vendor, FileType::Vendored),
+        (sources.application, FileType::Host),
+    ] {
+        for path in paths_to_scan {
+            let file =
+                File::read(&root, &path, file_type).map_err(|_| failure("php_file_unreadable"))?;
+            paths.insert(file.id, String::from_utf8_lossy(&file.name).into_owned());
+            let arena = LocalArena::new();
+            let program = parse_file(&arena, &file);
+            if program.has_errors() {
+                coverage.gaps.push(Gap {
+                    reason: "php_parse_error",
+                    locator: Some(Locator::Php {
+                        path: paths[&file.id].clone(),
+                        start: 0,
+                        end: file.size,
+                    }),
+                });
+            } else {
+                let names = NameResolver::new(&arena).resolve(program);
+                metadata.extend(scan_program(&arena, &file, program, &names, version));
+                if file_type == FileType::Host {
+                    application.push(file);
+                }
+            }
+        }
+    }
+    populate_codebase(
+        &mut metadata,
+        &mut symbol_references,
+        Default::default(),
+        Default::default(),
+    );
+
+    let mut evidence = Evidence::default();
+    let scopes = facts::declarations(&metadata, &paths, &mut evidence);
+    let plugins = PluginRegistry::with_library_providers();
+    for file in application {
+        let arena = LocalArena::new();
+        let program = parse_file(&arena, &file);
+        let names = NameResolver::new(&arena).resolve(program);
+        let mut result = AnalysisResult::new(Default::default());
+        let analyzer = Analyzer::new(
+            &arena,
+            &file,
+            &names,
+            &metadata,
+            &plugins,
+            Settings::new(version),
+        )
+        .with_editor_artifacts();
+        let artifacts = analyzer
+            .analyze_with_artifacts(program, &mut result)
+            .map_err(|_| failure("php_analysis_failed"))?;
+        let editor = artifacts
+            .editor_data(&file.contents, &metadata)
+            .unwrap_or_default();
+        facts::extract_file(
+            program,
+            &names,
+            &metadata,
+            &editor,
+            &paths[&file.id],
+            scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+            &mut evidence,
+        );
+    }
+
+    for occurrence in &evidence.occurrences {
+        if occurrence.targets.is_empty() {
+            coverage.gaps.push(Gap {
+                reason: "php_target_unresolved",
+                locator: Some(occurrence.locator.clone()),
+            });
+        }
+    }
+    coverage
+        .counts
+        .insert("declarations".into(), evidence.declarations.len());
+    coverage
+        .counts
+        .insert("occurrences".into(), evidence.occurrences.len());
+    coverage.gaps.sort();
+    evidence.coverage.push(coverage);
+    Ok(evidence)
+}
+
+fn failure(reason: &'static str) -> SourceFailure {
+    SourceFailure {
+        producer: Producer::Php,
+        reason,
+    }
+}
+
+fn locator(path: &str, span: Span) -> Locator {
+    Locator::Php {
+        path: path.to_owned(),
+        start: span.start.offset,
+        end: span.end.offset,
+    }
+}

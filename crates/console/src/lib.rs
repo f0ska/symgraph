@@ -1,0 +1,463 @@
+use std::{collections::BTreeSet, path::Path, process::Command};
+
+use serde_json::Value;
+use symgraph_graph::{
+    Coverage, Declaration, Details, Evidence, Gap, Identity, Kind, Locator, Occurrence, Producer,
+    Relation, Resolution, SourceFailure, Target,
+};
+
+const CONTAINER: Export = Export {
+    command: "debug:container",
+    producer: Producer::Container,
+    options: &[],
+    label: "debug:container",
+};
+const HIDDEN_CONTAINER: Export = Export {
+    options: &["--show-hidden"],
+    label: "debug:container --show-hidden",
+    ..CONTAINER
+};
+const EVENTS: Export = Export {
+    command: "debug:event-dispatcher",
+    label: "debug:event-dispatcher",
+    producer: Producer::EventDispatcher,
+    options: &[],
+};
+
+#[derive(Clone, Copy)]
+struct Export {
+    command: &'static str,
+    label: &'static str,
+    producer: Producer,
+    options: &'static [&'static str],
+}
+
+impl Export {
+    fn read(self, root: &Path) -> Result<Value, SourceFailure> {
+        let captured = Command::new("php")
+            .current_dir(root)
+            .args(["bin/console", self.command, "--env=dev", "--format=json"])
+            .args(self.options)
+            .args(["--no-interaction", "--no-ansi"])
+            .output()
+            .map_err(|_| self.failure("could not start Console"))?;
+        if !captured.status.success() {
+            return Err(self.failure("Console command failed"));
+        }
+        serde_json::from_slice(&captured.stdout).map_err(|_| self.failure("invalid JSON"))
+    }
+
+    fn failure(self, reason: &'static str) -> SourceFailure {
+        SourceFailure {
+            producer: self.producer,
+            reason,
+        }
+    }
+
+    fn locator(self, path: &str) -> Locator {
+        Locator::Console {
+            command: self.label.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+}
+
+pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
+    let mut evidence = Evidence::default();
+    let ordinary = CONTAINER.read(root)?;
+    let hidden = HIDDEN_CONTAINER.read(root)?;
+    read_containers(&ordinary, &hidden, &mut evidence)?;
+    read_events(&EVENTS.read(root)?, &mut evidence)?;
+    Ok(evidence)
+}
+
+struct Collector<'a> {
+    export: Export,
+    evidence: &'a mut Evidence,
+    coverage: Coverage,
+}
+
+impl<'a> Collector<'a> {
+    fn new(export: Export, scope: &str, evidence: &'a mut Evidence) -> Self {
+        Self {
+            export,
+            evidence,
+            coverage: Coverage {
+                producer: export.producer,
+                roots: vec![scope.to_owned()],
+                counts: Default::default(),
+                gaps: Vec::new(),
+            },
+        }
+    }
+
+    fn count(&mut self, name: &str) {
+        *self.coverage.counts.entry(name.to_owned()).or_default() += 1;
+    }
+
+    fn node(&mut self, kind: Kind, name: &str) -> Identity {
+        let identity = Identity::new(kind, name);
+        self.evidence.declarations.push(Declaration {
+            identity: identity.clone(),
+            locator: None,
+        });
+        identity
+    }
+
+    fn gap(&mut self, path: &str, reason: &'static str) {
+        self.coverage.gaps.push(Gap {
+            reason,
+            locator: Some(self.export.locator(path)),
+        });
+    }
+
+    fn occurrence(
+        &mut self,
+        source: &Identity,
+        relation: Relation,
+        path: &str,
+        target: Option<Identity>,
+        details: Details,
+    ) {
+        let targets = target
+            .into_iter()
+            .map(|identity| Target {
+                identity,
+                resolution: Resolution::Resolved,
+                role: None,
+            })
+            .collect();
+        self.evidence.occurrences.push(Occurrence {
+            relation,
+            source: source.clone(),
+            locator: self.export.locator(path),
+            producer: self.export.producer,
+            targets,
+            details,
+        });
+    }
+
+    fn finish(self) {
+        self.evidence.coverage.push(self.coverage);
+    }
+}
+
+fn pointer(parent: &str, key: &str) -> String {
+    format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+fn entries(value: &Value) -> Option<Vec<(String, &Value)>> {
+    match value {
+        Value::Object(entries) => Some(
+            entries
+                .iter()
+                .map(|(key, record)| (key.clone(), record))
+                .collect(),
+        ),
+        // Symfony serializes PHP arrays with sequential integer keys as JSON arrays.
+        Value::Array(entries) => Some(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(key, record)| (key.to_string(), record))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str().filter(|text| !text.is_empty())
+}
+
+fn php_identifier(value: &str) -> bool {
+    let first = |c: char| c == '_' || c.is_ascii_alphabetic() || !c.is_ascii();
+    let mut chars = value.chars();
+    chars.next().is_some_and(first) && chars.all(|c| first(c) || c.is_ascii_digit())
+}
+
+fn php_name(value: &str) -> bool {
+    value
+        .strip_prefix('\\')
+        .unwrap_or(value)
+        .split('\\')
+        .all(php_identifier)
+}
+
+struct ContainerRecords<'a> {
+    definitions: Vec<(String, &'a Value)>,
+    aliases: Vec<(String, &'a Value)>,
+    services: Vec<(String, &'a Value)>,
+}
+
+impl<'a> ContainerRecords<'a> {
+    fn parse(value: &'a Value, export: Export) -> Result<Self, SourceFailure> {
+        let section = |name| {
+            value
+                .get(name)
+                .and_then(entries)
+                .ok_or_else(|| export.failure("unsupported container JSON schema"))
+        };
+        Ok(Self {
+            definitions: section("definitions")?,
+            aliases: section("aliases")?,
+            services: section("services")?,
+        })
+    }
+
+    fn ids(&self) -> BTreeSet<&str> {
+        self.definitions
+            .iter()
+            .chain(&self.aliases)
+            .chain(&self.services)
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
+    fn exclude_duplicates(&mut self, other_ids: &BTreeSet<&str>, hidden: bool) {
+        // Prefer the export for this ID's visibility when both views contain it.
+        let keep = |(id, _): &(String, &Value)| {
+            id.starts_with('.') == hidden || !other_ids.contains(id.as_str())
+        };
+        self.definitions.retain(keep);
+        self.aliases.retain(keep);
+        self.services.retain(keep);
+    }
+}
+
+fn read_containers(
+    ordinary: &Value,
+    hidden: &Value,
+    evidence: &mut Evidence,
+) -> Result<(), SourceFailure> {
+    let mut ordinary = ContainerRecords::parse(ordinary, CONTAINER)?;
+    let mut hidden = ContainerRecords::parse(hidden, HIDDEN_CONTAINER)?;
+    ordinary.exclude_duplicates(&hidden.ids(), false);
+    hidden.exclude_duplicates(&ordinary.ids(), true);
+    read_container(
+        ordinary,
+        CONTAINER,
+        "ordinary dev container services",
+        evidence,
+    );
+    read_container(
+        hidden,
+        HIDDEN_CONTAINER,
+        "hidden dev container services",
+        evidence,
+    );
+    Ok(())
+}
+
+fn read_container(
+    records: ContainerRecords<'_>,
+    export: Export,
+    scope: &str,
+    evidence: &mut Evidence,
+) {
+    let mut facts = Collector::new(export, scope, evidence);
+
+    // The descriptor can unwrap DI argument wrappers into ordinary nested arrays or references.
+    facts.gap(
+        "",
+        "Console can omit argument wrapper detail for closures and service locators",
+    );
+
+    for (id, record) in records.definitions {
+        facts.count("definitions");
+        let path = pointer("/definitions", &id);
+        let source = facts.node(Kind::Service, &id);
+        binding(
+            &mut facts,
+            &source,
+            &pointer(&path, "class"),
+            field(record, "class"),
+        );
+        if let Some(arguments) = record
+            .get("arguments")
+            .filter(|value| value.is_array() || value.is_object())
+        {
+            visit_argument(
+                &mut facts,
+                &source,
+                &pointer(&path, "arguments"),
+                arguments,
+                false,
+            );
+        } else {
+            facts.gap(
+                &pointer(&path, "arguments"),
+                "definition has no usable argument collection",
+            );
+        }
+        for key in [
+            "factory",
+            "factory_service",
+            "factory_class",
+            "factory_function",
+            "factory_method",
+        ] {
+            if record.get(key).is_some() {
+                facts.gap(&pointer(&path, key), "factory dependency detail is opaque");
+            }
+        }
+        if record.get("calls").is_some() {
+            facts.gap(
+                &pointer(&path, "calls"),
+                "method call argument detail is opaque",
+            );
+        }
+    }
+
+    for (id, record) in records.aliases {
+        facts.count("aliases");
+        let path = pointer("/aliases", &id);
+        let source = facts.node(Kind::Service, &id);
+        let target = field(record, "service").map(|name| Identity::new(Kind::Service, name));
+        if target.is_none() {
+            facts.gap(&path, "alias has no usable target");
+        }
+        facts.occurrence(
+            &source,
+            Relation::Aliases,
+            &path,
+            target,
+            Details::default(),
+        );
+    }
+
+    for (id, record) in records.services {
+        facts.count("services");
+        let path = pointer("/services", &id);
+        let source = facts.node(Kind::Service, &id);
+        binding(&mut facts, &source, &path, record.as_str());
+    }
+    facts.finish();
+}
+
+fn binding(facts: &mut Collector<'_>, source: &Identity, path: &str, class: Option<&str>) {
+    let target = class
+        .filter(|name| php_name(name))
+        .map(|name| Identity::new(Kind::Class, name));
+    if target.is_none() {
+        facts.gap(path, "service has no usable class binding");
+    }
+    facts.occurrence(
+        source,
+        Relation::InstanceOf,
+        path,
+        target,
+        Details::default(),
+    );
+}
+
+fn visit_argument(
+    facts: &mut Collector<'_>,
+    source: &Identity,
+    path: &str,
+    value: &Value,
+    argument: bool,
+) {
+    let kind = field(value, "type");
+    if argument && matches!(kind, Some("service" | "lazy_proxy")) {
+        let target = value
+            .as_object()
+            .filter(|record| {
+                record.len() == 2
+                    || (kind == Some("lazy_proxy")
+                        && record.len() == 3
+                        && record.get("interfaces").is_some_and(Value::is_array))
+            })
+            .and_then(|_| field(value, "id"))
+            .map(|id| Identity::new(Kind::Service, id));
+        if target.is_none() {
+            facts.gap(path, "service reference has no usable typed target");
+        }
+        facts.count("service_references");
+        facts.occurrence(source, Relation::Injects, path, target, Details::default());
+    } else if argument
+        && (matches!(kind, Some("abstract" | "env_closure" | "tagged_class_map"))
+            || (value.get("class").is_some()
+                && value.get("arguments").is_some()
+                && value.get("public").is_some()))
+    {
+        facts.gap(path, "argument dependency detail is opaque");
+    } else if let Some(children) = entries(value) {
+        for (key, item) in children {
+            visit_argument(facts, source, &pointer(path, &key), item, true);
+        }
+    }
+}
+
+fn read_events(value: &Value, evidence: &mut Evidence) -> Result<(), SourceFailure> {
+    let events =
+        entries(value).ok_or_else(|| EVENTS.failure("unsupported event dispatcher JSON schema"))?;
+    // A non-empty JSON array is valid only for Symfony's sequential integer event names.
+    if !events.is_empty() && events.iter().all(|(_, value)| !value.is_array()) {
+        return Err(EVENTS.failure("unsupported event dispatcher JSON schema"));
+    }
+    if value.is_array() && events.iter().any(|(_, value)| !value.is_array()) {
+        return Err(EVENTS.failure("unsupported event dispatcher JSON schema"));
+    }
+    let mut facts = Collector::new(EVENTS, "default dev dispatcher", evidence);
+    for (key, registrations) in events {
+        facts.count("events");
+        let source = facts.node(Kind::Event, &key);
+        let path = pointer("", &key);
+        let Some(registrations) = registrations.as_array() else {
+            facts.gap(&path, "event has no usable listener list");
+            continue;
+        };
+        for (position, registration) in registrations.iter().enumerate() {
+            facts.count("listeners");
+            let path = pointer(&path, &position.to_string());
+            let target = listener_target(registration);
+            if target.is_none() {
+                facts.gap(&path, "listener has no identifiable PHP callable");
+            }
+            let priority = registration.get("priority").and_then(Value::as_i64);
+            if priority.is_none() {
+                facts.gap(
+                    &pointer(&path, "priority"),
+                    "listener has no usable priority",
+                );
+            }
+            facts.occurrence(
+                &source,
+                Relation::ListenedBy,
+                &path,
+                target,
+                Details {
+                    priority,
+                    position: Some(position),
+                },
+            );
+        }
+    }
+    facts.finish();
+    Ok(())
+}
+
+fn listener_target(record: &Value) -> Option<Identity> {
+    let name = field(record, "name")?;
+    match field(record, "type")? {
+        "function" | "closure" => match record.get("class") {
+            None if php_name(name) => Some(Identity::new(Kind::Function, name)),
+            Some(class)
+                if php_identifier(name)
+                    && record.get("parent").and_then(Value::as_bool) != Some(true) =>
+            {
+                let class = class.as_str().filter(|class| php_name(class))?;
+                Some(Identity::new(Kind::Method, format!("{class}::{name}")))
+            }
+            _ => None,
+        },
+        "object" if php_name(name) => {
+            Some(Identity::new(Kind::Method, format!("{name}::__invoke")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

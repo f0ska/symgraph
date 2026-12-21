@@ -1,0 +1,108 @@
+# SymGraph CLI prototype specification
+
+**Goal.** Determine whether an agent can locate PHP uses, configured service dependencies and event listeners using one Rust executable inside an existing Symfony development container. Measure what survives the three Console exports and what a cold query costs. See the [feasibility study](feasibility.md) for the evidence and deferred alternatives.
+
+## Execution contract
+
+Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. Start with Mago 1.68.0 and one real dev project. Symfony 8.2 is the reference JSON schema, subject to verification against the installed version.
+
+One invocation builds an in-memory graph, answers one query and exits. Discard the graph on exit. No daemon, port, Git invalidation, persistent index, watcher, separate rebuild operation, MCP or model inference. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
+
+### Example invocations
+
+```sh
+symgraph references 'App\EventListener\OrderListener::onOrderCreated'
+symgraph dependencies 'service:app.order_processor'
+symgraph dependencies 'App\Service\OrderService::process'
+symgraph dependencies 'event:App\Event\OrderCreated'
+symgraph callers 'App\Repository\OrderRepository::save'
+```
+
+Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. An unknown node returns a distinct lookup error.
+
+| Query | Required semantics |
+|---|---|
+| references | Direct incoming uses of the target, including typed framework registrations. Exclude the declaration itself. |
+| dependencies | Direct outgoing facts for the selected node. Keep service, class and method identities distinct. |
+| callers | Only PHP invocation sites targeting a method or function. Exclude injections, event registrations, callable creation and ordinary type references. |
+
+## Inputs and extraction
+
+### PHP
+
+1. Analyze application PHP under `src/` for the first fixture and record included roots for the real project. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs. Report missing roots or unavailable symbols.
+2. Use [Mago's project metadata and editor artifacts](feasibility.md#mago-as-an-embedded-library). Index class, interface, method and function declarations, inheritance, implementations, named uses and call sites. Preserve project-relative source spans and enclosing symbols.
+3. Exercise direct function calls, instance and static method calls, inherited methods, union receivers, PHPDoc generics and dynamic selectors. Record unsupported cases and their locators. Do not implement a second type engine.
+4. Recognize dispatch calls only with evidence of the Symfony dispatcher contract. Honor explicit literal event names. For an omitted name, infer the event class only when justified by the event argument. Mark ambiguous receiver, dispatcher or event identity as possible or unresolved. A matching method name alone is insufficient.
+
+### Symfony Console
+
+Run these commands once each per successful build. Capture stdout and stderr separately. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
+
+```sh
+php bin/console debug:container --env=dev --format=json --no-interaction --no-ansi
+php bin/console debug:container --env=dev --format=json --show-hidden --no-interaction --no-ansi
+php bin/console debug:event-dispatcher --env=dev --format=json --no-interaction --no-ansi
+```
+
+| Export | Required interpretation |
+|---|---|
+| [Container JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L125) | Identify definitions and aliases. Preserve service ID, class binding and explicit alias target. Recursively read typed service references in arguments with their argument paths. Preserve referenced external IDs. |
+| [Argument data](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L429-L449) | A service-shaped reference supports a configuration edge. Arbitrary scalar strings do not. Record missing detail for opaque factories, closures, inlined definitions, locators and method calls. |
+| [Listener JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L331-L426) | Keep default dispatcher, event key, callable, priority and registration position. Link class methods, named functions and invokable objects when identifiable. Keep anonymous closures unresolved. Do not invent subscriber origin. |
+
+Validate the actual exported shape before interpreting fields. A failed command, invalid JSON or unsupported top-level schema fails the query with a nonzero status and a sanitized diagnostic identifying the source. A recognized record with missing target information contributes to partial coverage. Keep raw Console payloads, scalar argument values and environment values out of results, logs and saved fixtures.
+
+## Joining facts
+
+Use a directed graph with multiple occurrences between the same endpoints. Keep PHP symbols, service IDs and dispatcher-scoped event names in separate namespaces. Use stable keys independent of traversal order.
+
+| Source | Relation | Target |
+|---|---|---|
+| PHP declaration | extends, implements, references | PHP symbol |
+| PHP callable | calls | PHP callable |
+| Service | instance_of | PHP class |
+| Service alias | aliases | Service ID |
+| Service | injects | Service ID |
+| PHP callable | dispatches | Event |
+| Event | listened_by | PHP callable |
+
+Preserve each edge's producer, resolution and locator. Use file and source range for PHP, command and JSON record path for Console. A listener's declaration is an additional navigation location. Keep multiple services of one class separate. Never promote an injection or a registration to a direct PHP call.
+
+Use `resolved` for an unambiguous fact within its source, `possible` for justified candidates and `unresolved` for an observed dependency with no target. Retain unresolved observations on their source. Keep candidates grouped by occurrence. A configured listener can be resolved as a registration even when actual delivery is unknown.
+
+## Output
+
+Write one JSON result to stdout. Include query, canonical subject, environment, covered roots, source coverage, matching occurrences, unresolved counts and truncation. Identify missing evidence separately from a valid empty answer. Send diagnostics and phase timings to stderr. Exclude volatile values from canonical output.
+
+Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. Apply a positive `--limit` after sorting, default 50 occurrences. Report the total before truncation. Never return the whole graph to answer one query.
+
+For a fixture where a method dispatches an event and Console registers a handler, these independent lookups should agree.
+
+| Lookup | Expected evidence |
+|---|---|
+| dependencies on the dispatching method | dispatches with the PHP call site and the event key |
+| dependencies on the event | listened_by with the Console registration and priority |
+| references on the listener method | The incoming registration with the same event key |
+| callers on the listener method | Only explicit PHP calls, possibly none |
+
+## Acceptance and experiment record
+
+Use a small controlled Symfony fixture with a manually verified answer key, then run against a representative dev project. Keep fixture changes outside the target application.
+
+| Check | Passing evidence |
+|---|---|
+| Architectural dependency directions | Automated checks enforce an independent graph core, isolated adapters depending inward on graph contracts, and Mago confined to the PHP adapter. |
+| Service visibility | The same build includes ordinary and hidden service definitions without duplicate occurrences from overlapping exports. |
+| Two calls to the same method | Both locations appear in callers. A first-class callable expression adds no invocation. |
+| Interface, inherited and union calls | The declared target and possible implementations remain distinguishable. A dynamic selector with insufficient evidence stays unresolved. |
+| Two services for one class, alias, nested reference and scalar matching an ID | Distinct service nodes, correct alias direction, exact injection path and no edge from the scalar |
+| Subscriber, named event, anonymous closure and unrelated method named dispatch | Registration and priority match Console, unknown closure remains visible, unrelated method creates no event edge |
+| Missing or malformed Console output | Nonzero status, source identified, no fabricated empty success or leaked values |
+| Empty, unknown and truncated lookups | Distinct outcomes and correct totals |
+| Repeated runs with fixed inputs | Three cold invocations produce identical canonical results for each checked query. |
+| Development container | All three operations work from the application root without installing project extensions or starting another service. |
+
+Record application size, vendor scope, service and listener counts, tool versions, CPU and memory limits, Symfony cache state, elapsed time by phase, total cold query time and peak RSS including child processes. Separate analysis and Console costs from graph traversal. Report precision, recall, candidate coverage, unresolved counts and missed fixtures by edge family. Document the first reproducible blocker if an acceptance check fails.
+
+The outcome should identify which queries are useful, which evidence is missing and whether cold builds justify a long-lived process. Defer additional sources and agent comparisons until these observations are available.

@@ -1,0 +1,23 @@
+[package]
+name = "symgraph-php"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1"
+symgraph-graph = { path = "../graph" }
+mago-allocator = "=1.68.0"
+mago-analyzer = "=1.68.0"
+mago-codex = "=1.68.0"
+mago-database = "=1.68.0"
+mago-names = "=1.68.0"
+mago-php-version = "=1.68.0"
+mago-span = "=1.68.0"
+mago-syntax = "=1.68.0"
+mago-prelude = { version = "=1.68.0", features = ["serde"] }
+
+[build-dependencies]
+mago-prelude = { version = "=1.68.0", features = ["build"] }
+
+[lib]
+path = "src/lib.rs"

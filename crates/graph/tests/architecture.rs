@@ -1,0 +1,47 @@
+use std::collections::BTreeSet;
+use std::process::Command;
+
+use serde_json::Value;
+
+#[test]
+fn workspace_dependencies_point_inward() {
+    let output = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .output()
+        .expect("run cargo metadata");
+    assert!(output.status.success(), "cargo metadata failed");
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    assert_eq!(packages.len(), 4);
+
+    for package in packages {
+        let name = package["name"].as_str().unwrap();
+        let dependencies = package["dependencies"].as_array().unwrap();
+        let local: BTreeSet<_> = dependencies
+            .iter()
+            .filter(|dependency| dependency["source"].is_null())
+            .map(|dependency| dependency["name"].as_str().unwrap())
+            .collect();
+        let allowed: &[&str] = match name {
+            "symgraph" => &["symgraph-graph", "symgraph-php", "symgraph-console"],
+            "symgraph-console" | "symgraph-php" => &["symgraph-graph"],
+            "symgraph-graph" => &[],
+            _ => panic!("unexpected workspace member {name}"),
+        };
+        assert_eq!(local, allowed.iter().copied().collect(), "{name}");
+        for dependency in dependencies {
+            let dependency_name = dependency["name"].as_str().unwrap();
+            let allowed_external = match name {
+                "symgraph-php" => {
+                    dependency_name.starts_with("mago-") || dependency_name == "serde_json"
+                }
+                _ => matches!(dependency_name, "serde" | "serde_json"),
+            };
+            assert!(
+                dependency["source"].is_null() || allowed_external,
+                "{name} may not depend on {dependency_name}"
+            );
+        }
+    }
+}

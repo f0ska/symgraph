@@ -1,0 +1,44 @@
+# Symfony acceptance fixture
+
+Run Composer and the acceptance check from the SymGraph repository root.
+
+```sh
+composer --working-dir=tests/fixtures/symfony install --no-interaction
+cargo build
+python3 tests/fixture_acceptance.py target/debug/symgraph
+```
+
+The fixture pins Symfony FrameworkBundle and Console to 8.2.2. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
+
+## PHP answer key
+
+| Query or site | Expected evidence |
+| --- | --- |
+| `callers Fixture\Store::save` | Two invocations in `Processor::process`. The following first-class callable expression contributes no invocation. |
+| `dependencies Fixture\Processor::process` | The dispatcher contract call emits `fixture.named`. The call to `Processor::dispatch` contributes only a PHP call. |
+| `dependencies Fixture\Processor::processByClass` | The event argument identifies `Fixture\Event` when the event name is omitted. |
+| `$contract->run()` in `probe` | Declared target `Operation::run`. Implementations must be distinguished from the declaration where justified. |
+| `$inherited->run()` in `probe` | The inherited declaration is `Base::run`. `Inherited` introduces no override. |
+| `$union->run()` in `probe` | One occurrence with `Base::run` and `Alternate::run` as possible targets. |
+| `$union->$selector()` in `probe` | One unresolved call. |
+| `$box->get()->run()` in `probe` | The PHPDoc template carries `Inherited` through `Box::get`. Its `run` method is inherited from `Base`. |
+| `helper()` and `Listener::getSubscribedEvents()` in `probe` | A direct function invocation and a static method invocation. |
+| `callers Fixture\Listener::onEvent` | Known method with zero invocations. |
+
+## Framework answer key
+
+The table records fixture wiring and what survives the prescribed commands on Symfony 8.2.2. Source locators use JSON Pointers rooted at each command's JSON document.
+
+| Fixture wiring | Export evidence |
+| --- | --- |
+| `.fixture.store` and `.fixture.store.second` each bind to `Fixture\Store` | Separate bindings under `/definitions`. |
+| `.fixture.store.alias` aliases `.fixture.store` | `/aliases/.fixture.store.alias` names the target. |
+| `.fixture.processor` takes a nested reference to `.fixture.store` | Typed service reference at `/definitions/.fixture.processor/arguments/0/nested/store`. |
+| The same argument includes a scalar equal to `.fixture.store.second` | The scalar contributes zero injection edges. |
+| `fixture.visible_store` also binds to `Fixture\Store` | The ordinary export includes this binding. The `--show-hidden` export selects only dot-prefixed IDs. |
+| `fixture.listener` subscribes `Fixture\Listener::onEvent` to `fixture.named` | `/fixture.named/0` gives class, method and priority 11. The export supplies no subscriber origin. The ordinary container export also binds the service ID to `Fixture\Listener`. |
+| The fixture registers an anonymous closure on the default dispatcher for `fixture.named` | `/fixture.named/1` gives priority -3 and closure type. No callable identity is available. |
+
+The ordinary, hidden and listener exports were inspected directly. The fixture stores no captured Console payloads.
+
+The acceptance check links the dispatch, event dependencies, listener references and listener callers. Its failure cases use a temporary Console launcher to exercise each source with invalid JSON, unsupported JSON shape or a nonzero status. The synthetic marker must stay out of results and diagnostics.

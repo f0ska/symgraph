@@ -1,0 +1,14 @@
+#!/usr/bin/env php
+<?php
+
+use Fixture\Kernel;
+use Symfony\Bundle\FrameworkBundle\Console\Application;
+use Symfony\Component\Console\Input\ArgvInput;
+
+require dirname(__DIR__).'/vendor/autoload.php';
+
+$input = new ArgvInput();
+$kernel = new Kernel($input->getParameterOption('--env', 'dev'), true);
+$kernel->boot();
+$kernel->getContainer()->get('event_dispatcher')->addListener('fixture.named', static function (): void {}, -3);
+exit((new Application($kernel))->run($input));
