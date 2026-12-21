@@ -1,0 +1,7 @@
+/target/
+**/vendor/
+**/var/cache/
+**/var/log/
+.env
+.env.local
+.env.*.local
