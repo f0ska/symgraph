@@ -26,10 +26,13 @@ Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
 
 Query options
+  --arg INDEX=VALUE  Require an exact known string at a zero-based position (callers only, repeatable)
   --limit N       Return at most N occurrences (default 50)
   --offset N      Skip the first N occurrences (default 0)
   --standalone    Read current files once without using the daemon
   --diagnostics   Show coverage and timings on stderr
+
+A filtered result excludes sites where a required positional string is unknown.
 
 The daemon starts on demand. Local edits do not refresh the graph.
   symgraph rebuild       Refresh the graph from current files
@@ -60,10 +63,25 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     let mut operands = Vec::new();
     let mut limit = None;
     let mut offset = None;
+    let mut argument_filters = Vec::new();
     let mut diagnostics = false;
     let mut standalone = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        let filter = if arg == "--arg" {
+            Some(args.next().ok_or("missing --arg value")?)
+        } else {
+            arg.strip_prefix("--arg=").map(str::to_owned)
+        };
+        if let Some(filter) = filter {
+            let (index, value) = filter.split_once('=').ok_or("--arg requires INDEX=VALUE")?;
+            if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("--arg index must be a nonnegative decimal integer");
+            }
+            let index = index.parse().map_err(|_| "--arg index is out of range")?;
+            argument_filters.push((index, value.to_owned()));
+            continue;
+        }
         let value = if arg == "--limit" {
             Some(args.next().ok_or("missing --limit value")?)
         } else {
@@ -121,7 +139,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         _ => None,
     };
     if let Some(command) = command {
-        if limit.is_some() || offset.is_some() || standalone {
+        if limit.is_some() || offset.is_some() || standalone || !argument_filters.is_empty() {
             return Err("control commands accept only --diagnostics");
         }
         return Ok(Invocation {
@@ -140,18 +158,32 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         "callers" => Query::Callers,
         _ => return Err("unknown query"),
     };
+    if !matches!(query, Query::Callers) && !argument_filters.is_empty() {
+        return Err("--arg is only accepted by callers");
+    }
     if subject.is_empty() || subject.starts_with("--") {
         return Err("invalid subject");
     }
+    let filtered = !argument_filters.is_empty();
+    let operation = Operation::Query {
+        query,
+        subject: subject.clone(),
+        limit: limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+        offset: offset.unwrap_or_default(),
+        argument_filters,
+        diagnostics,
+    };
+    if filtered {
+        // Allow either supported Git object ID size without inspecting the project.
+        let request = protocol::Request::new("0".repeat(64), operation.clone());
+        let bytes = serde_json::to_vec(&request).map_err(|_| "cannot encode query request")?;
+        if bytes.len() > daemon::REQUEST_LIMIT as usize {
+            return Err("filtered query exceeds the request size limit");
+        }
+    }
     Ok(Invocation {
         command: Command::Query {
-            operation: Operation::Query {
-                query,
-                subject: subject.clone(),
-                limit: limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
-                offset: offset.unwrap_or_default(),
-                diagnostics,
-            },
+            operation,
             standalone,
         },
         diagnostics,
@@ -269,28 +301,13 @@ fn run(start: Instant) -> Result<(), String> {
 }
 
 fn run_standalone(root: &Path, operation: Operation, fallback: Option<&str>) -> Result<(), String> {
-    let Operation::Query {
-        query,
-        subject,
-        limit,
-        offset,
-        diagnostics,
-    } = operation
-    else {
+    let Operation::Query { diagnostics, .. } = operation else {
         unreachable!("standalone is query-only");
     };
     let mut timings = Vec::new();
-    let output = match application::build(root, &mut timings).and_then(|graph| {
-        application::query(
-            &graph,
-            query.into(),
-            &subject,
-            limit,
-            offset,
-            diagnostics,
-            &mut timings,
-        )
-    }) {
+    let output = match application::build(root, &mut timings)
+        .and_then(|graph| application::query(&graph, &operation, &mut timings))
+    {
         Ok(result) => Output::Query {
             stdout: result.stdout,
             diagnostics: result.diagnostics,

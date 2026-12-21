@@ -415,6 +415,73 @@ echo json_encode(['definitions' => ['fixture.service' => [
         full = json.loads(self.success(self.callers("--limit", "51")))
         self.assertEqual(first["occurrences"] + last["occurrences"], full["occurrences"])
 
+    def test_call_argument_filters(self):
+        matching = (4, 8, 12, 16, 20, 24)
+        calls = [
+            "$store->save('record', 'flag=ready')" if index in matching else
+            ("$store->save('record', 'other')" if index % 2 else
+             "$store->save('other', 'flag=ready')")
+            for index in range(33)
+        ]
+        source = (
+            "<?php namespace Fixture; class Store { function save($kind, $value) {} }\n"
+            "function caller() { $store = new Store(); " + "; ".join(calls) + "; }"
+        )
+        (self.root / "src/Store.php").write_text(source)
+        full = json.loads(self.success(self.callers("--limit", "33")))
+        self.assertEqual(full["total"], 33)
+        expected = [full["occurrences"][index] for index in matching]
+        for occurrence in expected:
+            locator = occurrence["locator"]
+            self.assertEqual(source[locator["start"]:locator["end"]], calls[matching[0]])
+
+        filters = ("--arg", "0=record", "--arg=1=flag=ready")
+        filtered = self.callers(*filters, "--offset", "1", "--limit", "2", "--diagnostics")
+        self.assertEqual(self.diagnostics(filtered)["cache_outcome"], "hit")
+        page = json.loads(filtered.stdout)
+        self.assertEqual(page["total"], 6)
+        self.assertEqual(page["occurrences"], expected[1:3])
+        self.assertTrue(page["truncated"])
+        for value in (b"flag=ready", b"record", b"call_arguments"):
+            self.assertNotIn(value, filtered.stdout + filtered.stderr)
+        last = self.callers(*filters, "--offset", "5", "--limit", "2")
+        self.assertEqual(json.loads(self.success(last))["occurrences"], expected[5:])
+        self.assertFalse(json.loads(last.stdout)["truncated"])
+        empty = self.callers("--arg=1=")
+        self.assertEqual(self.count(empty), 0)
+        self.assertEqual(json.loads(empty.stdout)["occurrences"], [])
+        self.assertEqual(self.success(self.callers(
+            *filters, "--offset", "1", "--limit", "2", "--standalone"
+        )), filtered.stdout)
+
+        large_filters = ("--arg=0=" + "x" * 100_000,) * 11
+        for mode in ((), ("--standalone",)):
+            large = self.callers(*large_filters, *mode)
+            self.assertNotEqual(large.returncode, 0)
+            self.assertEqual(large.stdout, b"")
+            self.assertEqual(large.stderr, b"filtered query exceeds the request size limit\n")
+
+        (self.root / "tree-id").unlink()
+        self.assertEqual(self.success(self.callers(
+            *filters, "--offset", "1", "--limit", "2"
+        )), filtered.stdout)
+
+        for args in (
+            ("callers", SAVE, "--arg"),
+            ("callers", SAVE, "--arg", "SYNTHETIC_FILTER_VALUE"),
+            ("callers", SAVE, "--arg=+0=SYNTHETIC_FILTER_VALUE"),
+            ("callers", SAVE, "--arg=999999999999999999999999=SYNTHETIC_FILTER_VALUE"),
+            ("references", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
+            ("dependencies", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
+            ("rebuild", "--arg=0=SYNTHETIC_FILTER_VALUE"),
+            ("daemon", "stop", "--arg=0=SYNTHETIC_FILTER_VALUE"),
+        ):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(b"SYNTHETIC_FILTER_VALUE", result.stderr)
+
     def test_cache_and_output(self):
         cold = self.callers("--diagnostics")
         self.assertEqual(self.diagnostics(cold)["reason"], "started")

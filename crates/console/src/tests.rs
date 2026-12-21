@@ -203,7 +203,7 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
         ("Example\\Base::handle", true),
     ] {
         let answer = graph
-            .answer(Query::References, subject, NonZeroUsize::MIN, 0)
+            .answer(Query::References, subject, NonZeroUsize::MIN, 0, &[])
             .unwrap();
         assert_eq!(
             answer

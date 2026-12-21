@@ -38,7 +38,7 @@ The CLI is the agent interface. This release excludes service installation, MCP,
 
 ## Command output
 
-Version display and argument validation run before project or daemon work. Control commands accept one optional `--diagnostics` flag and produce empty stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
+Version display and argument validation run before project or daemon work. Control commands accept one optional `--diagnostics` flag and produce empty stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
 
 ## Acceptance
 

@@ -155,6 +155,7 @@ impl<'a> Collector<'a> {
             producer: self.export.producer,
             targets,
             details,
+            call_arguments: Vec::new(),
         });
     }
 

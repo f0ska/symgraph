@@ -75,6 +75,8 @@ Use `resolved` for an unambiguous fact within its source, `possible` for justifi
 
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.
 
+Use `symgraph callers 'Fixture\Store::save' --arg 0=record --arg=1=flag=ready` to require exact, case-sensitive strings at zero-based positions. All equalities must hold on the same site before counting and pagination. The value may be empty or contain additional equals signs. The filter uses explicit positional arguments up to the first named argument or unpack. A negative result means no indexed site had all the required known values. A site with missing or unknown evidence cannot match. Query output and diagnostics omit the argument evidence and filter values.
+
 When source limits affect a query, include the relevant producers in `incomplete_sources`, even when the result is empty. An incoming match requires a known target. Source limits do not add to the incoming match or unresolved counts. A gap with a known owner contributes only to that owner's outgoing dependencies.
 
 Successful default invocations leave stderr empty. The standalone `--diagnostics` flag keeps stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.

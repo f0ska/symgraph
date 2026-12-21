@@ -32,29 +32,30 @@ impl Drop for Project {
 fn call_sites_distinguish_declarations_candidates_and_callable_creation() {
     let source = r#"<?php
 namespace Demo;
-interface Runner { public function run(): void; }
+interface Runner { public function run(?string $value = null, ?string $detail = null): void; }
 class ParentRunner implements Runner {
-    public function run(): void {}
+    public function run(?string $value = null, ?string $detail = null): void {}
     public function __invoke(): void {}
-    public static function staticRun(): void {}
+    public static function staticRun(string ...$values): void {}
     private function hidden(): void {}
 }
 class ChildRunner extends ParentRunner {}
 class GrandchildRunner extends ChildRunner {}
-class OverrideRunner extends ParentRunner { public function run(): void {} }
-class OtherRunner implements Runner { public function run(): void {} }
-function helper(): void {}
+class OverrideRunner extends ParentRunner { public function run(?string $value = null, ?string $detail = null): void {} }
+class OtherRunner implements Runner { public function run(?string $value = null, ?string $detail = null): void {} }
+function helper(string $value): void {}
 function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open): void {
-    $runner->run();
-    $runner->run();
+    $runner->run($selector, "first\n");
+    $runner->run(value: "named");
     $runner->run(...);
     $union->run();
-    ChildRunner::staticRun();
+    ChildRunner::staticRun("prefix", ...["unpacked"]);
     $runner->$selector();
-    helper();
+    $known = "inferred";
+    helper($known);
     strlen('stub');
     (new ParentRunner())->run();
-    (new ParentRunner())?->run();
+    (new ParentRunner())?->run("");
     $open->run();
 }
 "#;
@@ -120,17 +121,40 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     assert_eq!(
         snippets,
         [
-            "$runner->run()",
-            "$runner->run()",
+            r#"$runner->run($selector, "first\n")"#,
+            r#"$runner->run(value: "named")"#,
             "$union->run()",
-            "ChildRunner::staticRun()",
+            r#"ChildRunner::staticRun("prefix", ...["unpacked"])"#,
             "$runner->$selector()",
-            "helper()",
+            "helper($known)",
             "strlen('stub')",
             "(new ParentRunner())->run()",
-            "(new ParentRunner())?->run()",
+            r#"(new ParentRunner())?->run("")"#,
             "$open->run()"
         ]
+    );
+    for (index, expected) in [
+        (0, vec![None, Some("first\n")]),
+        (1, vec![]),
+        (3, vec![Some("prefix")]),
+        (5, vec![Some("inferred")]),
+        (8, vec![Some("")]),
+    ] {
+        assert_eq!(
+            calls[index]
+                .call_arguments
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert!(
+        evidence
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.relation != Relation::Calls)
+            .all(|occurrence| occurrence.call_arguments.is_empty())
     );
     for occurrence in &calls[..2] {
         assert!(
@@ -300,7 +324,9 @@ function run(): void {
         (Query::References, "Demo\\present"),
         (Query::References, "Demo\\PresentType"),
     ] {
-        let answer = graph.answer(query, subject, NonZeroUsize::MIN, 0).unwrap();
+        let answer = graph
+            .answer(query, subject, NonZeroUsize::MIN, 0, &[])
+            .unwrap();
         assert!(
             !answer.incomplete_sources.contains(&Producer::Php),
             "{query:?} {subject}"

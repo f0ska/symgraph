@@ -111,6 +111,9 @@ pub struct Occurrence {
     pub locator: Locator,
     pub producer: Producer,
     pub details: Details,
+    /// Explicit positional slots up to a named argument or unpack. None is an unknown slot.
+    #[serde(skip)]
+    pub call_arguments: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]

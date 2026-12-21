@@ -22,6 +22,14 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 | Where is this event dispatched? | `references` on the event |
 | Which listeners are registered for this event? | `dependencies` on the event |
 
+### How do I narrow callers by argument?
+
+- Add `--arg INDEX=VALUE` to `callers` for each required positional string, counting from zero.
+- Every filter must match the same call site exactly, including case.
+- Only explicit positional arguments before the first named argument or unpack are indexed.
+- Filtered `total: 0` → no indexed site has all the required known strings.
+- Dynamic values could affect the conclusion → inspect the relevant unfiltered callers.
+
 ### Which snapshot should I query?
 
 - Last indexed files suffice → use the default query mode.

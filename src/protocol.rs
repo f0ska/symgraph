@@ -20,7 +20,7 @@ impl From<Query> for symgraph_graph::Query {
     }
 }
 
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(crate) const BUILD: &str = env!("SYMGRAPH_BUILD_ID");
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +42,7 @@ pub(crate) enum Operation {
         subject: String,
         limit: NonZeroUsize,
         offset: usize,
+        argument_filters: Vec<(usize, String)>,
         diagnostics: bool,
     },
     Rebuild,
@@ -52,6 +53,19 @@ pub(crate) struct Request {
     pub(crate) identity: Identity,
     pub(crate) tree: String,
     pub(crate) operation: Operation,
+}
+
+impl Request {
+    pub(crate) fn new(tree: String, operation: Operation) -> Self {
+        Self {
+            identity: Identity {
+                version: VERSION,
+                build: BUILD.to_owned(),
+            },
+            tree,
+            operation,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -230,6 +230,7 @@ impl Graph {
         subject: &str,
         limit: NonZeroUsize,
         offset: usize,
+        argument_filters: &[(usize, String)],
     ) -> Result<Answer<'_>, LookupError> {
         let keys = if let Some(name) = subject.strip_prefix("service:") {
             vec![(Kind::Service, name.to_owned())]
@@ -283,6 +284,13 @@ impl Graph {
                         occurrence.producer == Producer::Php
                             && occurrence.relation == Relation::Calls
                             && includes_subject()
+                            && argument_filters.iter().all(|(index, value)| {
+                                occurrence
+                                    .call_arguments
+                                    .get(*index)
+                                    .and_then(Option::as_deref)
+                                    == Some(value.as_str())
+                            })
                     }
                 }
             })

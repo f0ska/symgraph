@@ -95,23 +95,9 @@ pub(crate) fn run(root: &Path, ticket: &str) -> io::Result<()> {
                 let (output, cache) = match access {
                     Ok((read, outcome)) => {
                         let output = match operation {
-                            Operation::Query {
-                                query,
-                                subject,
-                                limit,
-                                offset,
-                                diagnostics,
-                            } => {
+                            operation @ Operation::Query { .. } => {
                                 let read = read.unwrap();
-                                match application::query(
-                                    read.graph(),
-                                    query.into(),
-                                    &subject,
-                                    limit,
-                                    offset,
-                                    diagnostics,
-                                    &mut timings,
-                                ) {
+                                match application::query(read.graph(), &operation, &mut timings) {
                                     Ok(result) => Output::Query {
                                         stdout: result.stdout,
                                         diagnostics: result.diagnostics,

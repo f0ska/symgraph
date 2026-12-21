@@ -149,18 +149,8 @@ pub(crate) fn execute(root: &Path, operation: Operation) -> Result<Execution, &'
             Some("started"),
         )
     };
-    protocol::send(
-        &mut stream,
-        &Request {
-            identity: Identity {
-                version: protocol::VERSION,
-                build: protocol::BUILD.to_owned(),
-            },
-            tree,
-            operation,
-        },
-    )
-    .map_err(|_| "daemon request failed")?;
+    protocol::send(&mut stream, &Request::new(tree, operation))
+        .map_err(|_| "daemon request failed")?;
     protocol::receive::<()>(&mut stream, HANDSHAKE_LIMIT).map_err(|_| "daemon admission failed")?;
     drop(clients);
     stream

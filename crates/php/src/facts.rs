@@ -202,6 +202,7 @@ impl FileFacts<'_, '_> {
             locator,
             producer: Producer::Php,
             details: Details::default(),
+            call_arguments: Vec::new(),
         });
     }
 
@@ -441,6 +442,7 @@ fn dispatcher_contract(metadata: &CodebaseMetadata, reference: &MethodReference)
 
 impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_, 'arena> {
     fn walk_in_call(&mut self, call: &'ast Call<'arena>, artifacts: &mut &AnalysisArtifacts) {
+        let occurrence_index = self.evidence.occurrences.len();
         match call {
             Call::Function(call) => self.function(call.function, call.span(), Relation::Calls),
             Call::Method(inner) => self.method(
@@ -455,6 +457,29 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             ),
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         }
+        // The invocation is recorded first, before any derived dispatch edge.
+        self.evidence.occurrences[occurrence_index].call_arguments = call
+            .get_argument_list()
+            .arguments
+            .iter()
+            .map_while(|argument| match argument {
+                Argument::Positional(argument) if argument.ellipsis.is_none() => {
+                    Some(argument.value)
+                }
+                _ => None,
+            })
+            .map(|expression| {
+                let value = match expression.unparenthesized() {
+                    Expression::Literal(Literal::String(literal)) => literal.value,
+                    _ => artifacts
+                        .get_expression_type(expression.unparenthesized())
+                        .and_then(|ty| ty.get_single_literal_string_value()),
+                };
+                value
+                    .and_then(|bytes| str::from_utf8(bytes).ok())
+                    .map(str::to_owned)
+            })
+            .collect();
     }
 
     fn walk_in_partial_application(

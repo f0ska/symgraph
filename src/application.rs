@@ -1,8 +1,7 @@
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use symgraph_graph::{Graph, LookupError, Producer, Query, SourceFailure};
+use symgraph_graph::{Graph, LookupError, Producer, SourceFailure};
 
 pub(crate) type Timings = Vec<(&'static str, Duration)>;
 
@@ -36,15 +35,22 @@ pub(crate) fn build(root: &Path, timings: &mut Timings) -> Result<Graph, String>
 
 pub(crate) fn query(
     graph: &Graph,
-    query: Query,
-    subject: &str,
-    limit: NonZeroUsize,
-    offset: usize,
-    diagnostics: bool,
+    operation: &crate::protocol::Operation,
     timings: &mut Timings,
 ) -> Result<QueryResult, String> {
+    let crate::protocol::Operation::Query {
+        query,
+        subject,
+        limit,
+        offset,
+        argument_filters,
+        diagnostics,
+    } = operation
+    else {
+        unreachable!("query requires a query operation");
+    };
     let answer = phase(timings, "query", || {
-        graph.answer(query, subject, limit, offset)
+        graph.answer((*query).into(), subject, *limit, *offset, argument_filters)
     })
     .map_err(|error| match error {
         LookupError::Unknown => "unknown subject".to_owned(),
