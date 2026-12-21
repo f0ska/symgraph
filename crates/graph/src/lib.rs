@@ -89,17 +89,25 @@ pub struct Target {
     pub role: Option<Role>,
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DispatchPath {
+    pub wrapper: Identity,
+    pub dispatch: Locator,
+}
+
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Details {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_path: Vec<DispatchPath>,
 }
 
 impl Details {
     fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.position.is_none()
+        self.priority.is_none() && self.position.is_none() && self.dispatch_path.is_empty()
     }
 }
 

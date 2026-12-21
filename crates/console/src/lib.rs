@@ -520,6 +520,7 @@ fn read_events(value: &Value, evidence: &mut Evidence) -> Result<(), SourceFailu
                 Details {
                     priority,
                     position: Some(position),
+                    ..Details::default()
                 },
             );
         }

@@ -333,3 +333,205 @@ function run(): void {
         );
     }
 }
+
+#[test]
+fn event_references_trace_cross_file_wrapper_calls() {
+    use std::num::NonZeroUsize;
+    use symgraph_graph::{Graph, Query};
+
+    let callers = r#"<?php
+namespace Demo;
+function emit(Publisher $publisher, string $unknown): void {
+    $publisher->publish('changed', 'Item');
+    $publisher->publish('changed', 'Item', 'required');
+    $publisher->publish('removed', 'Item');
+    $publisher->publish('changed', $unknown);
+    $publisher->publish('changed', 'Item', $unknown);
+    $publisher->publish('changed', 'Item', required: $unknown);
+    $publisher->publish('changed', 'item');
+    $publisher->unrelated('changed', 'Item');
+}
+"#;
+    let project = Project::new(callers);
+    fs::write(
+        project.0.join("src/publisher.php"),
+        r#"<?php
+namespace Symfony\Contracts\EventDispatcher;
+interface EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = null): object;
+}
+namespace Demo;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+final class Publisher {
+    public function __construct(private EventDispatcherInterface $dispatcher) {}
+    public function publish(string $verb, string $type, string $required, string $unused = ''): void {
+        $notice = new Notice($type, $verb, $unused);
+        $this->dispatcher->dispatch($notice, $notice->key());
+        $this->dispatcher->dispatch(eventName: $notice->key(), event: $notice);
+    }
+    public function unrelated(string $a, string $b): void {}
+    public function direct(object $event): void {
+        $this->dispatcher->dispatch($event, 'demo:Item:changed');
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(project.0.join("src/notice.php"), r#"<?php
+namespace Demo;
+final class Notice {
+    private string $Type;
+    private string $verb;
+    private string $type;
+    public function __construct(string $category, string $action, string $unused) {
+        $this->Type = $category;
+        $this->verb = $action;
+        $this->extra($unused);
+    }
+    public function key(): string { return implode(':', ['demo', $this->category(), $this->action()]); }
+    private function category(): string { return $this->Type; }
+    private function action(): string { return $this->verb; }
+    private function extra(string $value): void { $this->type = $value; }
+}
+"#).unwrap();
+    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let limit = NonZeroUsize::new(50).unwrap();
+    let answer = graph
+        .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+        .unwrap();
+    let indirect: Vec<_> = answer
+        .occurrences
+        .iter()
+        .filter(|item| item.source.name == "Demo\\emit")
+        .collect();
+    let expected: Vec<_> = [
+        "$publisher->publish('changed', 'Item', 'required')",
+        "$publisher->publish('changed', 'Item', $unknown)",
+        "$publisher->publish('changed', 'Item', required: $unknown)",
+    ]
+    .into_iter()
+    .map(|call| {
+        let start = callers.find(call).unwrap() as u32;
+        Locator::Php {
+            path: "src/app.php".into(),
+            start,
+            end: start + call.len() as u32,
+        }
+    })
+    .collect();
+    assert_eq!(
+        indirect
+            .iter()
+            .map(|item| item.locator.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for item in indirect {
+        assert_eq!(item.resolution, "possible");
+        let json = serde_json::to_value(item).unwrap();
+        assert_eq!(
+            json["details"]["dispatch_path"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            json["details"]["dispatch_path"][0]["wrapper"]["name"],
+            "Demo\\Publisher::publish"
+        );
+        assert_eq!(
+            json["details"]["dispatch_path"][0]["dispatch"]["path"],
+            "src/publisher.php"
+        );
+    }
+    assert_eq!(answer.total, 4);
+    assert_eq!(answer.incomplete_sources, [symgraph_graph::Producer::Php]);
+    let page = graph
+        .answer(
+            Query::References,
+            "event:demo:Item:changed",
+            NonZeroUsize::MIN,
+            1,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(page.total, 4);
+    assert!(page.truncated);
+    assert_eq!(page.occurrences[0].locator, &expected[0]);
+
+    let wrapper = "Demo\\Publisher::publish";
+    let deps = graph
+        .answer(Query::Dependencies, wrapper, limit, 0, &[])
+        .unwrap();
+    assert_eq!(deps.unresolved_count, 2);
+    assert!(
+        deps.occurrences
+            .iter()
+            .any(|item| item.relation == Relation::Dispatches && item.targets.is_empty())
+    );
+    assert_eq!(
+        graph
+            .answer(Query::Callers, wrapper, limit, 0, &[])
+            .unwrap()
+            .total,
+        7
+    );
+    assert_eq!(
+        graph
+            .answer(Query::References, wrapper, limit, 0, &[])
+            .unwrap()
+            .total,
+        7
+    );
+
+    let event_path = project.0.join("src/notice.php");
+    let event_source = fs::read_to_string(&event_path).unwrap();
+    let publisher_path = project.0.join("src/publisher.php");
+    let publisher_source = fs::read_to_string(&publisher_path).unwrap();
+    let origin_total = || {
+        Graph::new([extract(&project.0).unwrap()])
+            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .unwrap()
+            .total
+    };
+    fs::write(
+        &event_path,
+        event_source.replace(
+            "$this->extra($unused);",
+            "$alias = $this; $alias->Type = $unused;",
+        ),
+    )
+    .unwrap();
+    let aliased_constructor_total = origin_total();
+    fs::write(&event_path, &event_source).unwrap();
+
+    fs::write(
+        &publisher_path,
+        publisher_source
+            .replace(
+                "$notice = new Notice($type, $verb, $unused);",
+                "$notice = new Notice($type, $verb, $unused); $this->helper($notice, $notice->key());",
+            )
+            .replace(
+                "    public function unrelated",
+                "    private function helper(Notice $notice, string $key): void {}
+    public function unrelated",
+            ),
+    )
+    .unwrap();
+    let intervening_helper_total = origin_total();
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    assert_eq!(
+        (aliased_constructor_total, intervening_helper_total),
+        (1, 1)
+    );
+
+    fs::write(
+        &event_path,
+        event_source.replace("$this->type = $value", "$this->Type = $value"),
+    )
+    .unwrap();
+    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let answer = graph
+        .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+        .unwrap();
+    assert_eq!(answer.total, 1);
+}

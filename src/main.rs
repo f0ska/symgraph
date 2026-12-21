@@ -24,11 +24,13 @@ Select the local Symfony application directory and its trusted Console command.
 
 Use the same selection for queries, rebuild and daemon stop.
 
-  symgraph references <subject>     Find direct uses and registrations
+  symgraph references <subject>     Find uses, registrations and possible event origins
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
 
 Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
+To trace origins from a listener, look up its references and use the event
+key from its listened_by registration with 'references event:<key>'.
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
 
 Query options

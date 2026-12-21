@@ -10,7 +10,7 @@ use mago_syntax::cst::*;
 use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
-use crate::locator;
+use crate::{event_origins::EventOrigins, locator};
 
 pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
 
@@ -111,6 +111,7 @@ struct FileFacts<'data, 'arena> {
     excluded_names: BTreeSet<u32>,
     evidence: &'data mut Evidence,
     gaps: &'data mut Vec<Gap>,
+    origins: &'data mut EventOrigins,
 }
 
 pub(crate) fn extract_file<'arena>(
@@ -120,7 +121,7 @@ pub(crate) fn extract_file<'arena>(
     (editor, mut artifacts): (&EditorFileData, &AnalysisArtifacts),
     path: &str,
     scopes: &[(Span, Span, Identity)],
-    (evidence, gaps): (&mut Evidence, &mut Vec<Gap>),
+    (evidence, gaps, origins): (&mut Evidence, &mut Vec<Gap>, &mut EventOrigins),
 ) {
     let mut methods = BTreeMap::<_, Vec<_>>::new();
     for reference in &editor.methods {
@@ -143,6 +144,7 @@ pub(crate) fn extract_file<'arena>(
         excluded_names,
         evidence,
         gaps,
+        origins,
     };
     facts.walk_program(program, &mut artifacts);
     for (start, end, name, _) in names.iter() {
@@ -228,11 +230,7 @@ impl FileFacts<'_, '_> {
         let mut possible_targets = None;
         let targets = if let Expression::Identifier(identifier) = callee {
             self.excluded_names.insert(identifier.span().start.offset);
-            let raw = identifier.value();
-            let name = self.names.resolve(identifier).unwrap_or(raw);
-            let fallback =
-                (!self.names.is_imported(identifier) && !raw.contains(&b'\\')).then_some(raw);
-            let names = std::iter::once(name).chain(fallback);
+            let names = function_candidates(self.names, identifier);
             let target = names
                 .clone()
                 .find_map(|name| self.metadata.get_function(name));
@@ -336,19 +334,7 @@ impl FileFacts<'_, '_> {
     }
 
     fn dispatch(&mut self, span: Span, args: &ArgumentList<'_>, artifacts: &AnalysisArtifacts) {
-        let mut event = None;
-        let mut name = None;
-        let mut unpacked = false;
-        for (index, argument) in args.arguments.iter().enumerate() {
-            match argument {
-                Argument::Positional(arg) if arg.ellipsis.is_some() => unpacked = true,
-                Argument::Positional(arg) if index == 0 => event = Some(arg.value),
-                Argument::Positional(arg) if index == 1 => name = Some(arg.value),
-                Argument::Named(arg) if arg.name.value == b"event" => event = Some(arg.value),
-                Argument::Named(arg) if arg.name.value == b"eventName" => name = Some(arg.value),
-                _ => {}
-            }
-        }
+        let (event, name, unpacked) = dispatch_arguments(args);
         // Receiver type evidence alone does not identify the configured default dispatcher.
         let explicit_name = name.filter(|name| {
             !matches!(
@@ -404,6 +390,39 @@ impl FileFacts<'_, '_> {
     }
 }
 
+pub(crate) fn function_candidates<'arena>(
+    names: &ResolvedNames<'arena>,
+    identifier: &Identifier<'arena>,
+) -> impl std::clone::Clone + Iterator<Item = &'arena [u8]> {
+    let raw = identifier.value();
+    let name = names.resolve(identifier).unwrap_or(raw);
+    let fallback = (!names.is_imported(identifier) && !raw.contains(&b'\\')).then_some(raw);
+    std::iter::once(name).chain(fallback)
+}
+
+pub(crate) fn dispatch_arguments<'arena>(
+    args: &ArgumentList<'arena>,
+) -> (
+    Option<&'arena Expression<'arena>>,
+    Option<&'arena Expression<'arena>>,
+    bool,
+) {
+    let mut event = None;
+    let mut name = None;
+    let mut unpacked = false;
+    for (index, argument) in args.arguments.iter().enumerate() {
+        match argument {
+            Argument::Positional(arg) if arg.ellipsis.is_some() => unpacked = true,
+            Argument::Positional(arg) if index == 0 => event = Some(arg.value),
+            Argument::Positional(arg) if index == 1 => name = Some(arg.value),
+            Argument::Named(arg) if arg.name.value == b"event" => event = Some(arg.value),
+            Argument::Named(arg) if arg.name.value == b"eventName" => name = Some(arg.value),
+            _ => {}
+        }
+    }
+    (event, name, unpacked)
+}
+
 fn exact_construction(mut receiver: &Expression<'_>) -> bool {
     while let Expression::Parenthesized(parenthesized) = receiver {
         receiver = parenthesized.expression;
@@ -457,6 +476,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             ),
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         }
+        self.origins.record_call(self.path, call);
         // The invocation is recorded first, before any derived dispatch edge.
         self.evidence.occurrences[occurrence_index].call_arguments = call
             .get_argument_list()
@@ -480,6 +500,17 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                     .map(str::to_owned)
             })
             .collect();
+    }
+
+    fn walk_in_method(&mut self, method: &'ast Method<'arena>, _: &mut &AnalysisArtifacts) {
+        if let Some((_, _, identity)) = self
+            .scopes
+            .iter()
+            .find(|(_, name, identity)| *name == method.name.span && identity.kind == Kind::Method)
+        {
+            self.origins
+                .record_method(identity, method, self.names, self.metadata, self.path);
+        }
     }
 
     fn walk_in_partial_application(

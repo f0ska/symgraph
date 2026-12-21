@@ -42,6 +42,8 @@ The framed protocol begins with a stable compatibility and drain exchange. Both 
 
 Stop drains the daemon for the selected application and Console command even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched.
 
+The daemon exits after 15 continuous minutes of idle time. The interval begins at readiness and starts again after the last admitted work finishes, including queued builds and response delivery attempts. The daemon defers expiry while a client holds coordination for the selection. The next daemon-backed operation starts a new daemon and extracts the current working files.
+
 The CLI is the agent interface. This release excludes service installation, MCP, file watching, local change tracking and persistent cache storage. The agent skill follows CLI stabilization.
 
 ## Command output

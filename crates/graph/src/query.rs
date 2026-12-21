@@ -271,6 +271,11 @@ impl Graph {
             .occurrences
             .iter()
             .filter(|occurrence| {
+                if !occurrence.details.dispatch_path.is_empty()
+                    && (query != Query::References || subject.kind != Kind::Event)
+                {
+                    return false;
+                }
                 let includes_subject = || {
                     occurrence
                         .targets

@@ -22,5 +22,18 @@ final class Processor
         $dispatcher->dispatch(new Event());
     }
 
+    public function processThroughWrapper(EventDispatcherInterface $dispatcher, string $unknown): void
+    {
+        $this->dispatchNamed('named', $dispatcher);
+        $this->dispatchNamed('other', $dispatcher);
+        $this->dispatchNamed($unknown, $dispatcher);
+    }
+
+    private function dispatchNamed(string $name, EventDispatcherInterface $dispatcher): void
+    {
+        $event = new Event($name);
+        $dispatcher->dispatch($event, $event->key());
+    }
+
     public function dispatch(Event $event): void {}
 }

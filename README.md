@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for exploring a Symfony application before changing it. It combines PHP analysis from Mago with service wiring and event registrations from Symfony Console in the **dev** environment. Queries return direct relationships and source locations as JSON.
+SymGraph is a Linux CLI for exploring a Symfony application before changing it. It combines PHP analysis from Mago with service wiring and event registrations from Symfony Console in the **dev** environment. Queries return relationships and source locations as JSON. Event references include possible origins through a PHP wrapper.
 
 ## Build and run
 
@@ -15,6 +15,7 @@ Put `target/release/symgraph` on the development container's PATH. Run it from t
 ~~~sh
 symgraph callers 'App\Repository\OrderRepository::save' --limit 10 --offset 10
 symgraph references 'service:app.order_repository'
+symgraph references 'event:kernel.request'
 symgraph dependencies 'event:kernel.request'
 ~~~
 
@@ -26,7 +27,7 @@ Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts 
 
 ## Snapshot lifetime
 
-The first query starts a local daemon over a Unix socket. It keeps one graph per user, canonical Symfony directory, effective Console command and dev environment in RAM. Local edits alone leave the cached graph unchanged. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries run standalone.
+The first query starts a local daemon over a Unix socket. It keeps one graph per user, canonical Symfony directory, effective Console command and dev environment in RAM. Local edits alone leave the cached graph unchanged. The daemon exits after 15 minutes of inactivity, and the next daemon-backed operation extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries run standalone.
 
 | Need | Command |
 | --- | --- |

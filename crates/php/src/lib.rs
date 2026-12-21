@@ -1,3 +1,4 @@
+mod event_origins;
 mod facts;
 mod inputs;
 
@@ -92,6 +93,7 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
 
     let mut evidence = Evidence::default();
     let scopes = facts::declarations(&metadata, &paths, &mut evidence);
+    let mut origins = event_origins::EventOrigins::default();
     let plugins = PluginRegistry::with_library_providers();
     for file in application {
         let arena = LocalArena::new();
@@ -120,9 +122,11 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
             (&editor, &artifacts),
             &paths[&file.id],
             scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-            (&mut evidence, &mut coverage.gaps),
+            (&mut evidence, &mut coverage.gaps, &mut origins),
         );
     }
+
+    origins.extend(&mut evidence);
 
     coverage
         .counts

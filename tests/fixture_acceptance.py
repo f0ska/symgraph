@@ -76,6 +76,17 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(closure["resolution"], "unresolved")
         self.assertEqual(names(closure), set())
         self.assertEqual(self.facts("references", HANDLER, "listened_by"), [listener])
+        direct, indirect = sorted(
+            self.facts("references", "event:" + listener["source"]["name"], "dispatches"),
+            key=lambda fact: "details" in fact,
+        )
+        self.assertEqual(self.source_text(direct), "$dispatcher->dispatch(new Event(), 'fixture.named')")
+        self.assertEqual(self.source_text(indirect), "$this->dispatchNamed('named', $dispatcher)")
+        self.assertEqual(indirect["resolution"], "possible")
+        path, = indirect["details"]["dispatch_path"]
+        self.assertEqual(path["wrapper"]["name"], r"Fixture\Processor::dispatchNamed")
+        self.assertEqual(self.source_text({"locator": path["dispatch"]}),
+                         "$dispatcher->dispatch($event, $event->key())")
         declaring_method = r"Fixture\BaseListener::onEvent"
         self.assertEqual(self.facts("references", declaring_method, "listened_by"), [listener])
         self.assertEqual(self.query("callers", declaring_method)["total"], 0)
