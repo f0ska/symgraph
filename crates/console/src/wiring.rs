@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use symgraph_graph::{ConstructorBinding, ConstructorWiring};
+use symgraph_graph::{ConstructorBinding, ConstructorTarget, ConstructorWiring};
 
 use super::{ContainerRecords, field, php_name};
 
@@ -31,6 +31,19 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
                 .or_insert(service);
         }
     }
+    let default = default_dispatcher(&ids);
+    let separate_dispatchers = default
+        .filter(|(_, record)| stock_dispatcher(record))
+        .into_iter()
+        .flat_map(|(default_id, _)| {
+            ids.iter().filter_map(move |(&id, service)| match service {
+                Service::Definition(record) if id != default_id && stock_dispatcher(record) => {
+                    Some(id.to_owned())
+                }
+                _ => None,
+            })
+        })
+        .collect();
     let mut bindings = Vec::new();
     for records in containers {
         for (id, record) in &records.definitions {
@@ -42,7 +55,9 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
                         .map(|arguments| {
                             arguments
                                 .iter()
-                                .map(|argument| resolve_reference(argument, &ids))
+                                .map(|argument| {
+                                    constructor_target(argument, &ids, default.map(|(id, _)| id))
+                                })
                                 .collect()
                         }),
                     _ => None,
@@ -61,10 +76,18 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
             opaque(record.as_str(), &mut bindings);
         }
     }
-    ConstructorWiring(bindings)
+    ConstructorWiring {
+        bindings,
+        default_dispatcher: default.map(|(id, _)| id.to_owned()),
+        separate_dispatchers,
+    }
 }
 
 fn ordinary(record: &Value) -> bool {
+    ordinary_with_calls(record, &[])
+}
+
+fn ordinary_with_calls(record: &Value, allowed: &[&str]) -> bool {
     ["synthetic", "abstract", "lazy"]
         .into_iter()
         .all(|flag| record.get(flag).and_then(Value::as_bool) == Some(false))
@@ -74,11 +97,18 @@ fn ordinary(record: &Value) -> bool {
             "factory_class",
             "factory_method",
             "factory_function",
-            "calls",
             "errors",
         ]
         .into_iter()
         .all(|field| record.get(field).is_none())
+        && record.get("calls").is_none_or(|calls| {
+            !allowed.is_empty()
+                && calls.as_array().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .all(|call| call.as_str().is_some_and(|name| allowed.contains(&name)))
+                })
+        })
         && record
             .get("arguments")
             .is_some_and(|args| args.is_array() || args.is_object())
@@ -91,24 +121,97 @@ fn ordinary(record: &Value) -> bool {
             })
 }
 
-fn resolve_reference<'a>(argument: &Value, ids: &BTreeMap<&'a str, Service<'a>>) -> Option<String> {
+type Services<'a> = BTreeMap<&'a str, Service<'a>>;
+
+const DISPATCHER: &str = r"Symfony\Component\EventDispatcher\EventDispatcher";
+
+fn dispatcher_definition(record: &Value) -> bool {
+    ordinary_with_calls(record, &["addListener"])
+        && record.get("shared").and_then(Value::as_bool) == Some(true)
+        && record.get("decoration_stack").is_none()
+}
+
+fn stock_dispatcher(record: &Value) -> bool {
+    field(record, "class") == Some(DISPATCHER) && dispatcher_definition(record)
+}
+
+fn reference_id(argument: &Value) -> Option<&str> {
     if field(argument, "type") != Some("service") || argument.as_object()?.len() != 2 {
         return None;
     }
-    let mut id = field(argument, "id")?;
+    field(argument, "id")
+}
+
+fn resolve<'a>(id: &str, ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
     let mut visited = BTreeSet::new();
-    while visited.insert(id) {
-        match ids.get(id)? {
-            Service::Alias(record) => id = field(record, "service")?,
-            Service::Definition(record) if ordinary(record) => {
-                return field(record, "class")
-                    .filter(|class| php_name(class))
-                    .map(str::to_owned);
-            }
-            _ => return None,
+    let mut entry = ids.get_key_value(id)?;
+    loop {
+        let (&terminal, service) = entry;
+        if !visited.insert(terminal) {
+            return None;
+        }
+        match service {
+            Service::Alias(record) => entry = ids.get_key_value(field(record, "service")?)?,
+            Service::Definition(record) => return Some((terminal, record)),
+            Service::Opaque => return None,
         }
     }
-    None
+}
+
+fn constructor_target(
+    argument: &Value,
+    ids: &Services<'_>,
+    default: Option<&str>,
+) -> Option<ConstructorTarget> {
+    let (id, record) = resolve(reference_id(argument)?, ids)?;
+    let ordinary = ordinary(record);
+    if !ordinary && !(stock_dispatcher(record) || default == Some(id)) {
+        return None;
+    }
+    Some(ConstructorTarget {
+        id: id.to_owned(),
+        class: field(record, "class")
+            .filter(|class| php_name(class))?
+            .to_owned(),
+        ordinary,
+    })
+}
+
+fn positional_argument(definition: &Value, slot: usize) -> Option<&Value> {
+    definition.get("arguments")?.as_array()?.get(slot)
+}
+
+fn default_dispatcher<'a>(ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
+    let (_, loader) = resolve("console.command_loader", ids)?;
+    let (_, command) = resolve("console.command.event_dispatcher_debug", ids)?;
+    if field(loader, "class")
+        != Some(r"Symfony\Component\Console\CommandLoader\ContainerCommandLoader")
+        || !ordinary(loader)
+        || positional_argument(loader, 1)?
+            .get("debug:event-dispatcher")?
+            .as_str()
+            != Some("console.command.event_dispatcher_debug")
+        || field(command, "class")
+            != Some(r"Symfony\Bundle\FrameworkBundle\Command\EventDispatcherDebugCommand")
+        || !ordinary_with_calls(command, &["setName", "setDescription"])
+        || loader.get("decoration_stack").is_some()
+        || command.get("decoration_stack").is_some()
+    {
+        return None;
+    }
+    let (_, locator) = resolve(reference_id(positional_argument(command, 0)?)?, ids)?;
+    if field(locator, "class") != Some(r"Symfony\Component\DependencyInjection\ServiceLocator")
+        || !ordinary(locator)
+        || locator.get("decoration_stack").is_some()
+    {
+        return None;
+    }
+    let (located, record) = resolve(
+        reference_id(positional_argument(locator, 0)?.get("event_dispatcher")?)?,
+        ids,
+    )?;
+    let (default, _) = resolve("event_dispatcher", ids)?;
+    (default == located && dispatcher_definition(record)).then_some((default, record))
 }
 
 fn collect_inline_factory(record: &Value, bindings: &mut Vec<ConstructorBinding>) {

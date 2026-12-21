@@ -451,13 +451,16 @@ fn constructor_slots_use_unambiguous_positional_references() {
 
     let wiring = read_containers(&ordinary, &hidden, &mut Evidence::default()).unwrap();
     let entries: std::collections::BTreeMap<_, _> = wiring
-        .0
+        .bindings
         .iter()
         .map(|binding| (binding.class.as_str(), binding.slots.as_deref()))
         .collect();
     let slots = entries["Consumer"].unwrap();
     assert_eq!(
-        slots.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        slots
+            .iter()
+            .map(|target| target.as_ref().map(|target| target.class.as_str()))
+            .collect::<Vec<_>>(),
         [
             Some("Preferred"),
             Some("RightCase"),
@@ -482,15 +485,79 @@ fn constructor_slots_use_unambiguous_positional_references() {
         "InvalidService",
         "AmbiguousDefinition",
     ] {
-        assert_eq!(entries[class], None, "{class}");
+        assert!(entries[class].is_none(), "{class}");
     }
     assert!(!entries.contains_key("DiscardedVisibility"));
     assert_eq!(
         wiring
-            .0
+            .bindings
             .iter()
             .filter(|binding| binding.class == "Consumer")
             .count(),
         1
     );
+}
+
+#[test]
+fn dispatcher_wiring_requires_default_command_locator_agreement() {
+    let definition = |class: &str, args| {
+        json!({
+            "class": class, "shared": true, "synthetic": false, "abstract": false,
+            "lazy": false, "tags": [], "arguments": args,
+        })
+    };
+    let reference = |id| json!({"type": "service", "id": id});
+    let stock = r"Symfony\Component\EventDispatcher\EventDispatcher";
+    let mut dispatcher = definition(stock, json!([]));
+    dispatcher["calls"] = json!(["addListener"]);
+    dispatcher["tags"] = json!([{"name": "event_dispatcher.dispatcher"}]);
+    let mut command = definition(
+        r"Symfony\Bundle\FrameworkBundle\Command\EventDispatcherDebugCommand",
+        json!([reference(".locator")]),
+    );
+    command["calls"] = json!(["setName", "setDescription"]);
+    let visible = json!({
+        "definitions": {
+            "console.command_loader": definition(
+                r"Symfony\Component\Console\CommandLoader\ContainerCommandLoader",
+                json!([reference(".commands"), {"debug:event-dispatcher": "console.command.event_dispatcher_debug"}]),
+            ),
+            "console.command.event_dispatcher_debug": command,
+            "consumer": definition("Consumer", json!([reference("event_dispatcher"), reference(".competing")])),
+        },
+        "aliases": {"event_dispatcher": {"service": ".default"}},
+        "services": [],
+    });
+    for (located, expected) in [
+        (Some(".default"), Some(".default")),
+        (None, None),
+        (Some(".competing"), None),
+    ] {
+        let mut definitions = json!({".default": dispatcher, ".competing": dispatcher});
+        if let Some(located) = located {
+            definitions[".locator"] = definition(
+                r"Symfony\Component\DependencyInjection\ServiceLocator",
+                json!([{"event_dispatcher": reference(located)}]),
+            );
+        }
+        let hidden = json!({"definitions": definitions, "aliases": [], "services": []});
+        let wiring = read_containers(&visible, &hidden, &mut Evidence::default()).unwrap();
+        assert_eq!(
+            wiring.default_dispatcher.as_deref(),
+            expected,
+            "{located:?}"
+        );
+        assert_eq!(
+            wiring.separate_dispatchers.contains(".competing"),
+            expected.is_some()
+        );
+        let consumer = wiring
+            .bindings
+            .iter()
+            .find(|binding| binding.class == "Consumer")
+            .unwrap();
+        let slots = consumer.slots.as_ref().unwrap();
+        assert_eq!(slots[0].as_ref().unwrap().id, ".default");
+        assert_eq!(slots[1].as_ref().unwrap().id, ".competing");
+    }
 }

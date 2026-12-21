@@ -76,10 +76,8 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(closure["resolution"], "unresolved")
         self.assertEqual(names(closure), set())
         self.assertEqual(self.facts("references", HANDLER, "listened_by"), [listener])
-        direct, indirect = sorted(
-            self.facts("references", "event:" + listener["source"]["name"], "dispatches"),
-            key=lambda fact: "details" in fact,
-        )
+        dispatches = self.facts("references", "event:" + listener["source"]["name"], "dispatches")
+        direct, indirect = [fact for fact in dispatches if fact["source"]["name"].startswith(r"Fixture\Processor::")]
         self.assertEqual(self.source_text(direct), "$dispatcher->dispatch(new Event(), 'fixture.named')")
         self.assertEqual(self.source_text(indirect), "$this->dispatchNamed('named', $dispatcher)")
         self.assertEqual(indirect["resolution"], "possible")
@@ -87,17 +85,51 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(path["wrapper"]["name"], r"Fixture\Processor::dispatchNamed")
         self.assertEqual(self.source_text({"locator": path["dispatch"]}),
                          "$dispatcher->dispatch($event, $event->key())")
+
+        wired = self.facts("dependencies", r"Fixture\WiredDispatch::direct", "dispatches")
+        self.assertCountEqual(
+            [(fact["targets"][0]["identity"]["name"], fact["details"]["dispatcher"]) for fact in wired],
+            [("fixture.named", "event_dispatcher"), ("fixture.named", "fixture.separate_dispatcher"),
+             ("fixture.separate", "fixture.separate_dispatcher")],
+        )
+        default, = [fact for fact in wired if fact["details"]["dispatcher"] == "event_dispatcher"]
+        wrapped, = [fact for fact in dispatches if fact["source"]["name"] == r"Fixture\WiredDispatch::throughWrapper"]
+        path, = wrapped["details"]["dispatch_path"]
+        self.assertEqual(path["dispatcher"], "event_dispatcher")
+        self.assertEqual(self.source_text({"locator": path["dispatch"]}),
+                         "$this->default->dispatch($event, $event->key())")
+        self.assertCountEqual(dispatches, [direct, indirect, default, wrapped])
+        self.assertEqual(self.facts("dependencies", r"Fixture\WiredDispatch::throughWrapper", "dispatches"), [])
+        self.expect_failure(self.run_cli("references", "event:fixture.separate"), "unknown")
+        conflict, = self.facts("dependencies", r"Fixture\ConflictingDispatch::dispatch", "dispatches")
+        self.assertNotIn("dispatcher", conflict.get("details", {}))
         declaring_method = r"Fixture\BaseListener::onEvent"
         self.assertEqual(self.facts("references", declaring_method, "listened_by"), [listener])
         for callable_name in (HANDLER, declaring_method):
             with self.subTest(callable_name=callable_name):
                 result = self.query("origins", callable_name)
                 self.assertEqual(result["subject"]["name"], callable_name)
-                self.assertCountEqual(result["occurrences"], [direct, indirect])
+                self.assertCountEqual(result["occurrences"], dispatches)
                 self.assertEqual(result["registrations"], [listener])
-                self.assertEqual(result["total"], 2)
+                self.assertEqual(result["total"], 4)
         self.assertEqual(self.query("callers", declaring_method)["total"], 0)
         self.assertEqual(self.query("callers", HANDLER)["total"], 0)
+
+    def test_explicit_default_dispatcher_selection(self):
+        environment = dict(os.environ, FIXTURE_OVERRIDE_DISPATCHER="1")
+        implicit = subprocess.run(
+            ["php", "bin/console", "debug:event-dispatcher", "--env=dev", "--format=json",
+             "--no-interaction", "--no-ansi"],
+            cwd=FIXTURE, env=environment, check=True, capture_output=True,
+        )
+        self.assertNotIn("fixture.named", json.loads(implicit.stdout))
+        result = subprocess.run(
+            [self.binary, "--standalone", "dependencies", EVENT],
+            cwd=FIXTURE, env=environment, check=True, capture_output=True,
+        )
+        listeners = [fact for fact in json.loads(result.stdout)["occurrences"]
+                     if fact["relation"] == "listened_by"]
+        self.assertCountEqual([names(fact) for fact in listeners], [{HANDLER}, set()])
 
     def test_dispatch_with_inferred_event_name(self):
         dispatch, = self.facts(
@@ -570,8 +602,29 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertEqual(self.diagnostics(result)["execution_mode"], "daemon")
         self.assertEqual(result.stdout, self.success(self.cli("origins", HANDLER, "--standalone")))
         answer = json.loads(result.stdout)
-        self.assertEqual(answer["total"], 2)
+        self.assertEqual(answer["total"], 5)
         self.assertEqual(len(answer["registrations"]), 1)
+        def location(fact):
+            locator = fact["locator"]
+            prefix = (self.root / locator["path"]).read_bytes()[:locator["start"]]
+            return locator["path"], prefix.count(b"\n") + 1
+
+        self.assertCountEqual(
+            [location(fact) for fact in answer["occurrences"]],
+            [("src/Processor.php", 16), ("src/Processor.php", 27),
+             ("src/WiredDispatch.php", 16), ("src/WiredDispatch.php", 18),
+             ("src/WiredDispatch.php", 24)],
+        )
+        wrapped, = [fact for fact in answer["occurrences"]
+                    if fact["source"]["name"] == r"Fixture\WiredDispatch::throughWrapper"]
+        self.assertEqual(len(wrapped["details"]["dispatch_path"]), 2)
+        for fact in answer["occurrences"]:
+            self.assertEqual(fact["resolution"], "possible")
+            self.assertEqual(names(fact), {"fixture.named"})
+            details = fact.get("details", {})
+            self.assertNotIn("dispatcher", details)
+            for path in details.get("dispatch_path", []):
+                self.assertNotIn("dispatcher", path)
         for mode in ((), ("--standalone",)):
             error = self.cli("origins", r"Fixture\Listener", *mode)
             self.assertNotEqual(error.returncode, 0)

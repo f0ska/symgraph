@@ -60,6 +60,12 @@ Validate the actual exported shape before interpreting fields. A failed command,
 
 Use a directed graph with multiple occurrences between the same endpoints. Keep PHP symbols, service IDs and dispatcher-scoped event names in separate namespaces. Use stable keys independent of traversal order.
 
+For dispatch calls through a private promoted readonly dispatcher interface, visible constructor bindings can identify a terminal service ID. The PHP adapter requires certain Mago method references before and after refining the receiver type at the same site. All contributing bindings must agree on the terminal ID and concrete class. The result records the supported ID in `details.dispatcher`, including when the event key is unresolved.
+
+The default is established from the dev container exports. The stock Console command loader must map `debug:event-dispatcher` to the stock FrameworkBundle command. The command's service locator entry for `event_dispatcher` and the container service named `event_dispatcher` must resolve to the same eligible definition. With that evidence, the listener export passes `--dispatcher=event_dispatcher` explicitly, so changes to the option default in `console.command` listeners do not affect the selection. Otherwise the export uses the command’s existing arguments. This assumes standard Console command selection and lazy wrapper wiring on the observed dev container. Manual construction and runtime changes to delivery lie outside the observed wiring. Container aliases resolve by exact ID. The dispatcher definition can include the exported `addListener` calls.
+
+When a different terminal definition and the default are both shared, undecorated stock `EventDispatcher` services, callable dependencies keep their dispatches distinct by dispatcher and exact event key. Default event references and listener origins exclude these separately scoped dispatches and their event-name gaps. The gaps remain visible in diagnostics and in coverage for the dispatching callable. Callable dependencies include direct dispatch sites. Default event references and listener origins keep eligible wrapper paths and record the dispatcher ID for each path when supported.
+
 | Source | Relation | Target |
 |---|---|---|
 | PHP declaration | extends, implements, references | PHP symbol |

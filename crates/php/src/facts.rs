@@ -337,7 +337,6 @@ impl FileFacts<'_, '_> {
 
     fn dispatch(&mut self, span: Span, args: &ArgumentList<'_>, artifacts: &AnalysisArtifacts) {
         let (event, name, unpacked) = dispatch_arguments(args);
-        // Receiver type evidence alone does not identify the configured default dispatcher.
         let explicit_name = name.filter(|name| {
             !matches!(
                 name.unparenthesized(),
@@ -453,7 +452,10 @@ fn resolved(identity: Identity) -> Target {
     }
 }
 
-fn dispatcher_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
+pub(super) fn dispatcher_contract(
+    metadata: &CodebaseMetadata,
+    reference: &MethodReference,
+) -> bool {
     reference.method.get_method_name().as_ref() == b"dispatch"
         && [
             b"Symfony\\Contracts\\EventDispatcher\\EventDispatcherInterface".as_slice(),

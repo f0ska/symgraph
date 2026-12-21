@@ -96,6 +96,8 @@ pub struct Target {
 pub struct DispatchPath {
     pub wrapper: Identity,
     pub dispatch: Locator,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcher: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -108,6 +110,10 @@ pub struct Details {
     pub dispatch_path: Vec<DispatchPath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub factory_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcher: Option<String>,
+    #[serde(skip)]
+    pub separate_dispatcher: bool,
 }
 
 impl Details {
@@ -116,6 +122,7 @@ impl Details {
             && self.position.is_none()
             && self.dispatch_path.is_empty()
             && self.factory_method.is_none()
+            && self.dispatcher.is_none()
     }
 }
 
@@ -164,12 +171,23 @@ pub struct InheritedMethod {
 
 /// Visible container bindings, with unknown constructor arguments left unset.
 #[derive(Debug, Default)]
-pub struct ConstructorWiring(pub Vec<ConstructorBinding>);
+pub struct ConstructorWiring {
+    pub bindings: Vec<ConstructorBinding>,
+    pub default_dispatcher: Option<String>,
+    pub separate_dispatchers: std::collections::BTreeSet<String>,
+}
 
 #[derive(Debug)]
 pub struct ConstructorBinding {
     pub class: String,
-    pub slots: Option<Vec<Option<String>>>,
+    pub slots: Option<Vec<Option<ConstructorTarget>>>,
+}
+
+#[derive(Debug)]
+pub struct ConstructorTarget {
+    pub id: String,
+    pub class: String,
+    pub ordinary: bool,
 }
 
 #[derive(Default)]

@@ -374,6 +374,10 @@ final class Publisher {
     public function configured(object $event): void {
         $this->configured->dispatch($event, 'configured');
     }
+    public function unknown(object $event, string $name): void {
+        $local = $this->configured;
+        $local->dispatch($event, $name);
+    }
     public function publish(string $verb, string $type, string $required, string $unused = ''): void {
         $notice = new Notice($type, $verb, $unused);
         $this->dispatcher->dispatch($notice, $notice->key());
@@ -404,10 +408,17 @@ final class Notice {
     private function extra(string $value): void { $this->type = $value; }
 }
 "#).unwrap();
-    let wiring = ConstructorWiring(vec![ConstructorBinding {
-        class: "Demo\\Publisher".to_owned(),
-        slots: Some(vec![None, Some("Demo\\ConcreteDispatcher".to_owned())]),
-    }]);
+    let wiring = ConstructorWiring {
+        bindings: vec![ConstructorBinding {
+            class: "Demo\\Publisher".to_owned(),
+            slots: Some(vec![
+                None,
+                Some(constructor_target("Demo\\ConcreteDispatcher")),
+            ]),
+        }],
+        default_dispatcher: Some("default".to_owned()),
+        separate_dispatchers: ["Demo\\ConcreteDispatcher".to_owned()].into(),
+    };
     let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
     let limit = NonZeroUsize::new(50).unwrap();
     let configured = graph
@@ -426,6 +437,26 @@ final class Notice {
             .flat_map(|fact| &fact.targets)
             .any(|item| item.target.di_supported)
     );
+    let unknown = graph
+        .answer(
+            Query::Dependencies,
+            "Demo\\Publisher::unknown",
+            limit,
+            0,
+            &[],
+        )
+        .unwrap();
+    let dispatch = unknown
+        .occurrences
+        .iter()
+        .find(|fact| fact.relation == Relation::Dispatches)
+        .unwrap();
+    assert!(dispatch.targets.is_empty());
+    assert_eq!(
+        dispatch.details.dispatcher.as_deref(),
+        Some("Demo\\ConcreteDispatcher")
+    );
+    assert_eq!(unknown.incomplete_sources, [symgraph_graph::Producer::Php]);
     let answer = graph
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
@@ -559,10 +590,16 @@ final class Notice {
         event_source.replace("$this->type = $value", "$this->Type = $value"),
     )
     .unwrap();
-    let wiring = ConstructorWiring(vec![ConstructorBinding {
-        class: "Demo\\Publisher".to_owned(),
-        slots: Some(vec![None, Some("Demo\\ConcreteDispatcher".to_owned())]),
-    }]);
+    let wiring = ConstructorWiring {
+        bindings: vec![ConstructorBinding {
+            class: "Demo\\Publisher".to_owned(),
+            slots: Some(vec![
+                None,
+                Some(constructor_target("Demo\\ConcreteDispatcher")),
+            ]),
+        }],
+        ..Default::default()
+    };
     let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
     let answer = graph
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
@@ -688,8 +725,8 @@ trait InnerCloneTrait {
     ] {
         let slots = || {
             Some(vec![
-                Some("demo\\INHERITED".to_owned()),
-                Some("Demo\\Configured".to_owned()),
+                Some(constructor_target("demo\\INHERITED")),
+                Some(constructor_target("Demo\\Configured")),
             ])
         };
         let bindings = [
@@ -707,8 +744,14 @@ trait InnerCloneTrait {
             class: class.to_owned(),
             slots: slots(),
         });
-        let mut actual =
-            extract_with_wiring(&project.0, &ConstructorWiring(bindings.collect())).unwrap();
+        let mut actual = extract_with_wiring(
+            &project.0,
+            &ConstructorWiring {
+                bindings: bindings.collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut marked = Vec::new();
         for occurrence in &mut actual.occurrences {
             for target in &mut occurrence.targets {
@@ -754,10 +797,13 @@ class Consumer {
 }
 "#;
     let project = Project::new(source);
-    let wiring = ConstructorWiring(vec![ConstructorBinding {
-        class: "Demo\\Consumer".to_owned(),
-        slots: Some(vec![Some("Demo\\Configured".to_owned())]),
-    }]);
+    let wiring = ConstructorWiring {
+        bindings: vec![ConstructorBinding {
+            class: "Demo\\Consumer".to_owned(),
+            slots: Some(vec![Some(constructor_target("Demo\\Configured"))]),
+        }],
+        ..Default::default()
+    };
     let actual = extract_with_wiring(&project.0, &wiring).unwrap();
     let marked: Vec<_> = actual
         .occurrences
@@ -794,17 +840,23 @@ class_alias(Child::class, 'Demo\ChildAlias');
     );
     let binding = |class: &str, implementation: &str| ConstructorBinding {
         class: class.to_owned(),
-        slots: Some(vec![Some(implementation.to_owned())]),
+        slots: Some(vec![Some(symgraph_graph::ConstructorTarget {
+            id: class.to_owned(),
+            ..constructor_target(implementation)
+        })]),
     };
     for (alias, implementation, supported) in [
         ("Demo\\ConsumerAlias", "Demo\\Configured", true),
         ("Demo\\ConsumerAlias", "Demo\\Competing", false),
         ("Demo\\ChildAlias", "Demo\\Competing", false),
     ] {
-        let wiring = ConstructorWiring(vec![
-            binding("\\DEMO\\Consumer", "Demo\\Configured"),
-            binding(alias, implementation),
-        ]);
+        let wiring = ConstructorWiring {
+            bindings: vec![
+                binding("\\DEMO\\Consumer", "Demo\\Configured"),
+                binding(alias, implementation),
+            ],
+            ..Default::default()
+        };
         let actual = extract_with_wiring(&project.0, &wiring).unwrap();
         let marked = actual
             .occurrences
@@ -812,5 +864,13 @@ class_alias(Child::class, 'Demo\ChildAlias');
             .flat_map(|occurrence| &occurrence.targets)
             .any(|target| target.di_supported);
         assert_eq!(marked, supported, "{alias} wired to {implementation}");
+    }
+}
+
+fn constructor_target(class: &str) -> symgraph_graph::ConstructorTarget {
+    symgraph_graph::ConstructorTarget {
+        id: class.to_owned(),
+        class: class.to_owned(),
+        ordinary: true,
     }
 }

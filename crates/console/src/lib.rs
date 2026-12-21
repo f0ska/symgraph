@@ -91,7 +91,15 @@ pub fn extract_with_wiring(
     let ordinary = CONTAINER.read(root, command)?;
     let hidden = HIDDEN_CONTAINER.read(root, command)?;
     let wiring = read_containers(&ordinary, &hidden, &mut evidence)?;
-    read_events(&EVENTS.read(root, command)?, &mut evidence)?;
+    let events = if wiring.default_dispatcher.is_some() {
+        Export {
+            options: &["--dispatcher=event_dispatcher"],
+            ..EVENTS
+        }
+    } else {
+        EVENTS
+    };
+    read_events(&events.read(root, command)?, &mut evidence)?;
     Ok((evidence, wiring))
 }
 

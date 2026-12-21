@@ -3,14 +3,17 @@
 use Fixture\Alternate;
 use Fixture\ConfiguredOperation;
 use Fixture\ConflictingOperation;
+use Fixture\ConflictingDispatch;
 use Fixture\Inherited;
 use Fixture\InlineOperation;
 use Fixture\Listener;
 use Fixture\OperationHolder;
 use Fixture\WiredOperation;
+use Fixture\WiredDispatch;
 use Fixture\Processor;
 use Fixture\Store;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\inline_service;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
@@ -41,5 +44,15 @@ return static function (ContainerConfigurator $container): void {
     $services->set('fixture.holder', OperationHolder::class)->args([[
         'nested' => [inline_service(InlineOperation::class)->args([service('fixture.alternate')])],
     ]])->public();
+    $services->alias('fixture.default_dispatcher', 'event_dispatcher')->public();
+    $services->set('fixture.separate_dispatcher', EventDispatcher::class)
+        ->tag('event_dispatcher.dispatcher', ['name' => 'fixture.separate_dispatcher'])
+        ->public();
+    $services->set('fixture.wired_dispatch', WiredDispatch::class)
+        ->args([service('fixture.default_dispatcher'), service('fixture.separate_dispatcher')])->public();
+    $services->set('fixture.conflicting_dispatch', ConflictingDispatch::class)
+        ->args([service('event_dispatcher')])->public();
+    $services->set('.fixture.conflicting_dispatch', ConflictingDispatch::class)
+        ->args([service('fixture.separate_dispatcher')])->public();
     $services->set('fixture.listener', Listener::class)->tag('kernel.event_subscriber')->public();
 };

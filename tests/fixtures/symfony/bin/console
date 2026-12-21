@@ -3,6 +3,7 @@
 
 use Fixture\Kernel;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
+use Symfony\Component\Console\Event\ConsoleCommandEvent;
 use Symfony\Component\Console\Input\ArgvInput;
 
 require dirname(__DIR__).'/vendor/autoload.php';
@@ -10,5 +11,14 @@ require dirname(__DIR__).'/vendor/autoload.php';
 $input = new ArgvInput();
 $kernel = new Kernel($input->getParameterOption('--env', 'dev'), true);
 $kernel->boot();
-$kernel->getContainer()->get('event_dispatcher')->addListener('fixture.named', static function (): void {}, -3);
+$dispatcher = $kernel->getContainer()->get('event_dispatcher');
+$dispatcher->addListener('fixture.named', static function (): void {}, -3);
+if ('1' === getenv('FIXTURE_OVERRIDE_DISPATCHER')) {
+    $dispatcher->addListener('console.command', static function (ConsoleCommandEvent $event): void {
+        $command = $event->getCommand();
+        if ('debug:event-dispatcher' === $command?->getName()) {
+            $command->getDefinition()->getOption('dispatcher')->setDefault('fixture.separate_dispatcher');
+        }
+    });
+}
 exit((new Application($kernel))->run($input));

@@ -488,12 +488,12 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
     assert_eq!(page.unresolved_count, 0);
     assert!(page.truncated);
     assert_eq!(page.incomplete_sources, [Producer::Php]);
-    let [dispatch] = page.occurrences.as_slice() else {
+    let [page_dispatch] = page.occurrences.as_slice() else {
         panic!("expected one grouped dispatch")
     };
-    assert_eq!(dispatch.locator, &site(20));
+    assert_eq!(page_dispatch.locator, &site(20));
     assert_eq!(
-        dispatch
+        page_dispatch
             .targets
             .iter()
             .map(|item| &item.target.identity)
@@ -520,6 +520,45 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
     assert!(!empty.truncated);
     assert!(empty.occurrences.is_empty());
     assert!(empty.registrations.is_empty());
+
+    for additional_gap in [false, true] {
+        let mut scoped_gap = gap(Relation::Dispatches, &[]);
+        scoped_gap.locator = Some(site(40));
+        scoped_gap.owner = Some(dispatching.clone());
+        scoped_gap.target_kind = Some(Kind::Event);
+        scoped_gap.possible_targets = None;
+        let mut input = evidence(scoped_gap, gap(Relation::ListenedBy, &[&another]));
+        let separate = input.occurrences.last_mut().unwrap();
+        separate.details.dispatcher = Some("other".to_owned());
+        separate.details.separate_dispatcher = true;
+        if additional_gap {
+            let mut unresolved = dispatch(50, &[]);
+            unresolved.source = dispatching.clone();
+            input.occurrences.push(unresolved);
+            let mut gap = input.coverage[0].gaps[0].clone();
+            gap.locator = Some(site(50));
+            input.coverage[0].gaps.push(gap);
+        }
+        let graph = Graph::new([input]);
+        let dependencies = graph
+            .answer(Query::Dependencies, &dispatching.name, limit(20), 0, &[])
+            .unwrap();
+        assert!(dependencies.incomplete_sources.contains(&Producer::Php));
+        assert_eq!(
+            dependencies.unresolved_count,
+            if additional_gap { 2 } else { 1 }
+        );
+        for (query, subject) in [
+            (Query::References, "event:alpha"),
+            (Query::Origins, listener.name.as_str()),
+        ] {
+            let answer = graph.answer(query, subject, limit(20), 0, &[]).unwrap();
+            assert_eq!(
+                answer.incomplete_sources.contains(&Producer::Php),
+                additional_gap
+            );
+        }
+    }
 
     let graph = Graph::new([evidence(
         gap(Relation::Dispatches, &[&different_case]),

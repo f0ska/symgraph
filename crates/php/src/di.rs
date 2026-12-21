@@ -18,7 +18,14 @@ type Offsets = (u32, u32);
 struct Site<'a> {
     read: Offsets,
     receiver: Offsets,
+    binding: Binding<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct Binding<'a> {
     concrete: &'a [u8],
+    ordinary: bool,
+    dispatcher: Option<(&'a str, bool)>,
 }
 
 struct Hook(BTreeMap<Offsets, Vec<u8>>);
@@ -59,7 +66,7 @@ impl Sites<'_> {
         plugins.register_expression_hook(Hook(
             self.0
                 .values()
-                .map(|site| (site.read, site.concrete.to_vec()))
+                .map(|site| (site.read, site.binding.concrete.to_vec()))
                 .collect(),
         ));
         Some(plugins)
@@ -78,7 +85,7 @@ impl Sites<'_> {
             let Locator::Php { start, end, .. } = occurrence.locator else {
                 continue;
             };
-            if occurrence.relation != Relation::Calls {
+            if !matches!(occurrence.relation, Relation::Calls | Relation::Dispatches) {
                 continue;
             }
             let span = (start, end);
@@ -97,13 +104,28 @@ impl Sites<'_> {
                 || !hooked
                     .receiver_class
                     .as_ref()
-                    .eq_ignore_ascii_case(site.concrete)
+                    .eq_ignore_ascii_case(site.binding.concrete)
                 || !metadata
                     .get_class_like(hooked.method.get_class_name().as_ref())
                     .is_some_and(|class| class.kind.is_class() || class.kind.is_trait())
-                || metadata
-                    .method_is_abstract(site.concrete, hooked.method.get_method_name().as_ref())
+                || metadata.method_is_abstract(
+                    site.binding.concrete,
+                    hooked.method.get_method_name().as_ref(),
+                )
             {
+                continue;
+            }
+            if occurrence.relation == Relation::Dispatches {
+                if let Some((id, separate)) = site.binding.dispatcher
+                    && super::facts::dispatcher_contract(metadata, original)
+                    && super::facts::dispatcher_contract(metadata, hooked)
+                {
+                    occurrence.details.dispatcher = Some(id.to_owned());
+                    occurrence.details.separate_dispatcher = separate;
+                }
+                continue;
+            }
+            if !site.binding.ordinary {
                 continue;
             }
             let identity = super::facts::method_identity(metadata, hooked.method);
@@ -148,6 +170,7 @@ fn certain<'a>(
 
 pub(super) struct Bindings<'a> {
     metadata: &'a CodebaseMetadata,
+    wiring: &'a ConstructorWiring,
     clone_overrides: CloneOverrides,
     bindings: BTreeMap<Vec<u8>, Vec<&'a ConstructorBinding>>,
 }
@@ -159,7 +182,7 @@ impl<'a> Bindings<'a> {
         clone_overrides: CloneOverrides,
     ) -> Self {
         let mut bindings = BTreeMap::<_, Vec<_>>::new();
-        for binding in &wiring.0 {
+        for binding in &wiring.bindings {
             if let Some(class) = metadata.get_class_like(class_name(&binding.class)) {
                 bindings
                     .entry(class.name.as_ref().to_vec())
@@ -169,6 +192,7 @@ impl<'a> Bindings<'a> {
         }
         Self {
             metadata,
+            wiring,
             clone_overrides,
             bindings,
         }
@@ -190,7 +214,7 @@ impl<'a> Bindings<'a> {
         sites
     }
 
-    fn concrete(&self, owner: &[u8], interface: &[u8], slot: usize) -> Option<&'a [u8]> {
+    fn concrete(&self, owner: &[u8], interface: &[u8], slot: usize) -> Option<Binding<'a>> {
         let expected = self.metadata.get_class_like(interface)?;
         if !expected.kind.is_interface() {
             return None;
@@ -205,6 +229,9 @@ impl<'a> Bindings<'a> {
             return None;
         }
         let mut concrete = None;
+        let mut common_id = None;
+        let mut ids_agree = true;
+        let mut ordinary = true;
         for name in std::iter::once(class.name).chain(self.metadata.get_all_descendants(owner)) {
             let Some(bindings) = self.bindings.get(name.as_ref()) else {
                 continue;
@@ -218,8 +245,13 @@ impl<'a> Bindings<'a> {
                 return None;
             }
             for binding in bindings {
-                let target = class_name(binding.slots.as_ref()?.get(slot)?.as_ref()?);
-                let target = self.metadata.get_class_like(&target.to_ascii_lowercase())?;
+                let slot = binding.slots.as_ref()?.get(slot)?.as_ref()?;
+                let target = self
+                    .metadata
+                    .get_class_like(&class_name(&slot.class).to_ascii_lowercase())?;
+                ordinary &= slot.ordinary;
+                ids_agree &= common_id.is_none_or(|id| id == slot.id);
+                common_id = Some(slot.id.as_str());
                 if !target.kind.is_class()
                     || target.flags.is_abstract()
                     || !self
@@ -233,7 +265,20 @@ impl<'a> Bindings<'a> {
             }
         }
         // Word stores an interned name with static lifetime.
-        concrete
+        let dispatcher = common_id.filter(|_| ids_agree).and_then(|id| {
+            if self.wiring.default_dispatcher.as_deref() == Some(id) {
+                Some((id, false))
+            } else if self.wiring.separate_dispatchers.contains(id) {
+                Some((id, true))
+            } else {
+                None
+            }
+        });
+        Some(Binding {
+            concrete: concrete?,
+            ordinary,
+            dispatcher,
+        })
     }
 }
 
@@ -420,7 +465,7 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
 }
 
 struct Reads<'w, 'a, 'arena> {
-    properties: &'w BTreeMap<&'arena [u8], &'a [u8]>,
+    properties: &'w BTreeMap<&'arena [u8], Binding<'a>>,
 }
 
 impl<'a> Reads<'_, 'a, '_> {
@@ -438,13 +483,13 @@ impl<'a> Reads<'_, 'a, '_> {
         let ClassLikeMemberSelector::Identifier(name) = &property.property else {
             return;
         };
-        if let Some(&concrete) = self.properties.get(name.value) {
+        if let Some(&binding) = self.properties.get(name.value) {
             sites.0.insert(
                 call.span().to_offset_tuple(),
                 Site {
                     read: read.span().to_offset_tuple(),
                     receiver: receiver.span().to_offset_tuple(),
-                    concrete,
+                    binding,
                 },
             );
         }

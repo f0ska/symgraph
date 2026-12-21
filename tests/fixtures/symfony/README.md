@@ -26,6 +26,9 @@ The fixture pins Symfony FrameworkBundle and Console to 8.2.2. Composer resolves
 | `callers Fixture\Listener::onEvent` | Known method with zero invocations. |
 | Direct and immediate local calls in `WiredOperation::invoke` | Both sites retain `Operation::run`, `Base::run` and `Alternate::run`. Only the inherited implementation `Base::run` has `di_supported: true`. |
 | Calls in `ConflictingOperation::invoke`, `ConfiguredOperation::invoke` and `InlineOperation::invoke` | A conflicting binding, a configured method call and a nested inline consumer each prevent DI support. |
+| `WiredDispatch::direct` | Both dispatchers emit `fixture.named`. The default is reached through a configured alias. Only the default contributes to event references and listener origins. The separate dispatcher's `fixture.separate` appears in callable dependencies. |
+| `WiredDispatch::throughWrapper` | The wrapper emits through both dispatchers. Its default path appears in event references and listener origins. Callable dependencies contain its PHP call to the wrapper. |
+| `ConflictingDispatch::dispatch` | The visible and hidden consumer bindings agree on concrete class and disagree on terminal ID. The dispatch stays possible with no dispatcher ID. |
 
 ## Framework answer key
 
@@ -41,6 +44,8 @@ The table records fixture wiring and what survives the prescribed commands on Sy
 | `fixture.visible_store` also binds to `Fixture\Store` | The ordinary export includes this binding. The `--show-hidden` export selects only dot-prefixed IDs. |
 | `fixture.listener` subscribes `Fixture\Listener::onEvent` to `fixture.named` | `/fixture.named/0` gives class, method and priority 11. The export supplies no subscriber origin. The ordinary container export also binds the service ID to `Fixture\Listener`. |
 | The fixture registers an anonymous closure on the default dispatcher for `fixture.named` | `/fixture.named/1` gives priority -3 and closure type. No callable identity is available. |
+
+The ordinary dev export maps `debug:event-dispatcher` to the stock FrameworkBundle command through `console.command_loader`. The command's first argument points to a hidden service locator whose `event_dispatcher` entry points to the default dispatcher. The definition exports its listener method calls as `addListener`. SymGraph explicitly selects `--dispatcher=event_dispatcher` when this wiring is visible. The acceptance check uses a `console.command` listener to change the option default to the separate dispatcher and verifies that SymGraph still exports the default dispatcher’s listeners. This evidence assumes standard Console command selection and lazy wrapper wiring. It covers the observed dev container. Manual construction and runtime changes can route dispatch elsewhere.
 
 The ordinary, hidden and listener exports were inspected directly. The fixture stores no captured Console payloads.
 

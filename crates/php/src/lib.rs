@@ -86,7 +86,7 @@ pub fn extract_with_wiring(
                 });
             } else {
                 let names = NameResolver::new(&arena).resolve(program);
-                if !wiring.0.is_empty() {
+                if !wiring.bindings.is_empty() {
                     clone_overrides.scan(program, &names);
                 }
                 metadata.extend(scan_program(&arena, &file, program, &names, version));

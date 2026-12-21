@@ -208,7 +208,7 @@ impl EventOrigins {
             .occurrences
             .iter()
             .filter(|occurrence| occurrence.relation == Relation::Dispatches)
-            .map(|occurrence| (&occurrence.locator, occurrence.targets.is_empty()))
+            .map(|occurrence| (&occurrence.locator, occurrence))
             .collect();
         let mut by_method = BTreeMap::<String, Vec<_>>::new();
         let verified_prefixes = self.wrappers.iter().flat_map(|calls| {
@@ -217,13 +217,15 @@ impl EventOrigins {
                 .take_while(|call| dispatches.contains_key(&call.dispatch))
         });
         for wrapper in verified_prefixes {
-            if dispatches[&wrapper.dispatch]
+            let dispatch = dispatches[&wrapper.dispatch];
+            if !dispatch.details.separate_dispatcher
+                && dispatch.targets.is_empty()
                 && let Some(key) = self.bind_key(wrapper)
             {
                 by_method
                     .entry(wrapper.name.name.to_ascii_lowercase())
                     .or_default()
-                    .push((wrapper, key));
+                    .push((wrapper, key, &dispatch.details));
             }
         }
         let positional_only = CallShape::default();
@@ -250,7 +252,7 @@ impl EventOrigins {
                 if !shape.supplies(call.call_arguments.len(), required) {
                     continue;
                 }
-                for (wrapper, key) in wrappers {
+                for (wrapper, key, details) in wrappers {
                     let Some(parts) = key
                         .parts
                         .iter()
@@ -272,6 +274,7 @@ impl EventOrigins {
                         .insert(DispatchPath {
                             wrapper: wrapper.name.clone(),
                             dispatch: wrapper.dispatch.clone(),
+                            dispatcher: details.dispatcher.clone(),
                         });
                 }
             }

@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 
 use super::*;
 
-type Key = (Kind, String);
+type Key = (Kind, String, Option<String>);
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct GapScope {
@@ -12,6 +12,7 @@ struct GapScope {
     owner: Option<Key>,
     target_kind: Option<Kind>,
     possible_targets: Option<BTreeSet<Key>>,
+    separate_dispatcher: bool,
 }
 
 fn key(identity: &Identity) -> Key {
@@ -21,7 +22,15 @@ fn key(identity: &Identity) -> Key {
         }
         _ => identity.name.clone(),
     };
-    (identity.kind.clone(), name)
+    (identity.kind.clone(), name, None)
+}
+
+fn target_key(details: &Details, identity: &Identity) -> Key {
+    let mut key = key(identity);
+    if details.separate_dispatcher {
+        key.2.clone_from(&details.dispatcher);
+    }
+    key
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -130,16 +139,24 @@ impl Graph {
         }
         let declared: BTreeSet<_> = identities.keys().cloned().collect();
         for occurrence in &occurrences {
-            for identity in std::iter::once(&occurrence.source)
-                .chain(occurrence.targets.iter().map(|target| &target.identity))
+            for (identity, identity_key) in
+                std::iter::once((&occurrence.source, key(&occurrence.source))).chain(
+                    occurrence.targets.iter().map(|target| {
+                        (
+                            &target.identity,
+                            target_key(&occurrence.details, &target.identity),
+                        )
+                    }),
+                )
             {
+                let already_declared = declared.contains(&identity_key);
                 let entry = identities
-                    .entry(key(identity))
+                    .entry(identity_key)
                     .or_insert_with(|| Declaration {
                         identity: identity.clone(),
                         locator: None,
                     });
-                if !declared.contains(&key(identity)) && identity < &entry.identity {
+                if !already_declared && identity < &entry.identity {
                     entry.identity = identity.clone();
                 }
             }
@@ -147,7 +164,9 @@ impl Graph {
         for occurrence in &mut occurrences {
             occurrence.source = identities[&key(&occurrence.source)].identity.clone();
             for target in &mut occurrence.targets {
-                target.identity = identities[&key(&target.identity)].identity.clone();
+                target.identity = identities[&target_key(&occurrence.details, &target.identity)]
+                    .identity
+                    .clone();
             }
             occurrence.targets.sort();
             occurrence.targets.dedup();
@@ -171,10 +190,28 @@ impl Graph {
             source.gaps.sort();
         }
         coverage.sort_by_key(|source| source.producer);
+        // Only direct unresolved dispatches emit coverage gaps at their own call sites.
+        let separate_dispatch_sites: BTreeSet<_> = occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.producer == Producer::Php
+                    && occurrence.relation == Relation::Dispatches
+                    && occurrence.targets.is_empty()
+                    && occurrence.details.dispatch_path.is_empty()
+                    && occurrence.details.separate_dispatcher
+            })
+            .map(|occurrence| &occurrence.locator)
+            .collect();
         let gap_scopes = coverage
             .iter()
             .flat_map(|source| {
                 source.gaps.iter().map(|gap| GapScope {
+                    separate_dispatcher: source.producer == Producer::Php
+                        && gap.relation == Some(Relation::Dispatches)
+                        && gap
+                            .locator
+                            .as_ref()
+                            .is_some_and(|locator| separate_dispatch_sites.contains(locator)),
                     producer: source.producer,
                     relation: gap.relation,
                     owner: gap.owner.as_ref().map(key),
@@ -218,7 +255,7 @@ impl Graph {
     }
 
     fn target_declaration(&self, occurrence: &Occurrence, target: &Target) -> &Declaration {
-        let identity = key(&target.identity);
+        let identity = target_key(&occurrence.details, &target.identity);
         if occurrence.relation == Relation::ListenedBy
             && let Some(declaration) = self.inherited_methods.get(&identity)
         {
@@ -236,14 +273,14 @@ impl Graph {
         argument_filters: &[(usize, String)],
     ) -> Result<Answer<'_>, LookupError> {
         let keys = if let Some(name) = subject.strip_prefix("service:") {
-            vec![(Kind::Service, name.to_owned())]
+            vec![(Kind::Service, name.to_owned(), None)]
         } else if let Some(name) = subject.strip_prefix("event:") {
-            vec![(Kind::Event, name.to_owned())]
+            vec![(Kind::Event, name.to_owned(), None)]
         } else {
             let name = subject.trim_start_matches('\\').to_ascii_lowercase();
             [Kind::Class, Kind::Method, Kind::Function]
                 .into_iter()
-                .map(|kind| (kind, name.clone()))
+                .map(|kind| (kind, name.clone(), None))
                 .collect()
         };
 
@@ -298,6 +335,9 @@ impl Graph {
             .occurrences
             .iter()
             .filter(|occurrence| {
+                if occurrence.details.separate_dispatcher && query != Query::Dependencies {
+                    return false;
+                }
                 if !occurrence.details.dispatch_path.is_empty()
                     && !(query == Query::Origins
                         || (query == Query::References && subject.kind == Kind::Event))
@@ -401,6 +441,7 @@ impl Graph {
                         .as_ref()
                         .is_none_or(|targets| targets.contains(&subject_key))
             })
+            .filter(|scope| query == Query::Dependencies || !scope.separate_dispatcher)
             .filter(|scope| match query {
                 Query::Dependencies => {
                     scope
