@@ -779,6 +779,15 @@ function emit(Publisher $publisher, Arguments $args): void {
     $publisher->publish(...[...Arguments::$ordered, 1 => 'Other']);
     $publisher->publish(...$args->unknown);
     $publisher->publish(...$args->named, type: 'Other');
+    $publisher->publish(...Defaults::NAMED);
+    $publisher->publish(...Defaults::ORDERED);
+    $publisher->publish(...[...Defaults::NAMED, 'required' => 'other']);
+    $publisher->publish(...[...Defaults::ORDERED, 1 => 'Other']);
+    $publisher->publish(...Defaults::NAMED, type: 'Item');
+}
+final class Defaults {
+    public const NAMED = ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok'];
+    public const ORDERED = ['changed', 'Item', 'ok'];
 }
 /** @return list{'changed', 'Item', 'ok', ...<string>} */
 function openArgs(): array { return ['changed', 'Item', 'ok']; }
@@ -787,7 +796,7 @@ function optionalArgs(): array { return ['type' => 'Item', 'verb' => 'changed'];
 "#;
     fs::write(&caller_path, returned_arrays).unwrap();
     let (_, lines) = event_sites(returned_arrays);
-    assert_eq!(lines, [18, 19, 20, 21, 28, 29, 30, 31]);
+    assert_eq!(lines, [18, 19, 20, 21, 28, 29, 30, 31, 35, 36, 37]);
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
