@@ -17,7 +17,8 @@ use symgraph_graph::{
 
 use crate::method_references::MethodReferences;
 use crate::syntax::{
-    assignment_statement, instance_call, simple_assignment, this_property, variable,
+    assignment_statement, instance_call, ordinary_local, simple_assignment, statement_value,
+    this_property, variable,
 };
 
 use crate::value_origins::{parameter_slot, promoted_property, write_property};
@@ -789,21 +790,7 @@ impl<'arena> ConstructorScan<'_, 'arena> {
         if let Some(local) = variable(copy.lhs) {
             // Replacing a parameter can release the last reference to an object
             // and run a destructor. Superglobals can change outside local scope.
-            if self.parameters.contains(local)
-                || matches!(
-                    local,
-                    b"$this"
-                        | b"$GLOBALS"
-                        | b"$_SESSION"
-                        | b"$_GET"
-                        | b"$_POST"
-                        | b"$_COOKIE"
-                        | b"$_SERVER"
-                        | b"$_ENV"
-                        | b"$_FILES"
-                        | b"$_REQUEST"
-                )
-            {
+            if self.parameters.contains(local) || !ordinary_local(local) {
                 return None;
             }
             if let Some(slot) = slot {
@@ -931,12 +918,4 @@ fn guard_condition(expression: &Expression<'_>, sources: &Sources<'_>) -> bool {
 fn receiver<'arena>(call: &Call<'arena>) -> Option<&'arena Expression<'arena>> {
     let (object, selector) = instance_call(call)?;
     matches!(selector, ClassLikeMemberSelector::Identifier(_)).then_some(object)
-}
-
-fn statement_value<'arena>(statement: &Statement<'arena>) -> Option<&'arena Expression<'arena>> {
-    match statement {
-        Statement::Expression(statement) => Some(statement.expression),
-        Statement::Return(statement) => statement.value,
-        _ => None,
-    }
 }

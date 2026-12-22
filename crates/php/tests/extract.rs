@@ -881,6 +881,203 @@ final class DefaultNotice {
             .total
     };
     let first_dispatch = "$this->dispatcher->dispatch($notice, $notice->key())";
+    let saved_dispatch = "$this->dispatcher->dispatch($notice, $key)";
+    let reference_dispatch = "$this->dispatcher->dispatch($notice, $key, $key)";
+    let nullsafe_dispatch = "$this->dispatcher?->dispatch($notice, $notice->key())";
+    let nullsafe_saved_dispatch = "$this->dispatcher?->dispatch($notice, $key)";
+    let construction = "$notice = new Notice($type, $verb, $unused);";
+    let saved_key = "$key = $notice->key();";
+    fs::write(
+        &event_path,
+        event_source.replace(
+            "final class Notice {",
+            "final class Notice { public function mutate(): void { $this->Type = 'Other'; }",
+        ),
+    )
+    .unwrap();
+    for (prefix, statements, path) in [
+        (
+            "",
+            format!("return {first_dispatch};"),
+            vec![first_dispatch],
+        ),
+        (
+            "",
+            format!("$result = {first_dispatch};"),
+            vec![first_dispatch],
+        ),
+        ("", format!("{nullsafe_dispatch};"), vec![nullsafe_dispatch]),
+        (
+            "",
+            format!("{saved_key} {saved_dispatch};"),
+            vec![saved_dispatch],
+        ),
+        (
+            "$copy = $verb; $category = self::EXACT_ITEM; $ignored = 0;",
+            format!("$notice = new Notice($category, $copy, $unused); {first_dispatch};"),
+            vec![first_dispatch],
+        ),
+        (
+            "",
+            format!("{saved_key} $result = {saved_dispatch}; return {nullsafe_saved_dispatch};"),
+            vec![saved_dispatch, nullsafe_saved_dispatch],
+        ),
+        (
+            "",
+            format!("{saved_key} $key = {saved_dispatch}; {nullsafe_saved_dispatch};"),
+            vec![saved_dispatch],
+        ),
+        (
+            "",
+            format!("return {first_dispatch}; {nullsafe_dispatch};"),
+            vec![first_dispatch],
+        ),
+        (
+            "",
+            format!("$notice = {first_dispatch}; {nullsafe_dispatch};"),
+            vec![first_dispatch],
+        ),
+        (
+            "",
+            format!(
+                "$other = new Notice('Other', $verb, $unused); $key = $other->key(); {saved_dispatch};"
+            ),
+            vec![],
+        ),
+        (
+            "",
+            format!("{saved_key} $key = 'changed'; {saved_dispatch};"),
+            vec![],
+        ),
+        (
+            "",
+            format!("$ignored = $notice->mutate(); {first_dispatch};"),
+            vec![],
+        ),
+        (
+            "",
+            format!("{saved_key} {reference_dispatch}; {nullsafe_saved_dispatch};"),
+            vec![reference_dispatch],
+        ),
+        ("$verb = 'changed';", format!("{first_dispatch};"), vec![]),
+        ("$copy = &$verb;", format!("{first_dispatch};"), vec![]),
+        ("$copy = trim($verb);", format!("{first_dispatch};"), vec![]),
+        (
+            "",
+            format!(
+                "{saved_key} {saved_dispatch}; $this->dispatcher->dispatch($notice, $key, $key = 'changed'); {nullsafe_saved_dispatch};"
+            ),
+            vec![saved_dispatch],
+        ),
+    ] {
+        let body = if statements.starts_with("$notice = new Notice(") {
+            format!("{prefix} {statements}")
+        } else {
+            format!("{prefix} {construction} {statements}")
+        };
+        let modified = publisher_source
+            .replace(
+                "public function dispatch(object $event, ?string $eventName = null): object { return $event; }",
+                "public function dispatch(object $event, ?string $eventName = null, ?string &$copy = null): object { $copy = 'changed'; return $event; }",
+            )
+            .replace(
+                ": void {\n        $notice = new Notice($type, $verb, $unused);",
+                ": mixed {\n        $notice = new Notice($type, $verb, $unused);",
+            )
+            .replace(
+                &format!("{construction}\n        {first_dispatch};\n        {unpacked_dispatch};"),
+                &body,
+            );
+        fs::write(&publisher_path, &modified).unwrap();
+        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let answer = graph
+            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .unwrap();
+        let origins: Vec<_> = answer
+            .occurrences
+            .iter()
+            .filter(|item| item.source.name == "Demo\\emit")
+            .collect();
+        let sites: Vec<_> = if path.is_empty() {
+            Vec::new()
+        } else {
+            expected.clone()
+        };
+        assert_eq!(
+            origins
+                .iter()
+                .map(|item| item.locator.clone())
+                .collect::<Vec<_>>(),
+            sites,
+            "{body}"
+        );
+        for item in origins {
+            let json = serde_json::to_value(item).unwrap();
+            let actual = json["details"]["dispatch_path"].as_array().unwrap();
+            assert_eq!(actual.len(), path.len(), "{body}");
+            for (entry, needle) in actual.iter().zip(&path) {
+                let start = modified.find(needle).unwrap() as u32;
+                assert_eq!(entry["wrapper"]["name"], "Demo\\Publisher::publish");
+                assert_eq!(entry["dispatch"]["path"], "src/publisher.php");
+                assert_eq!(entry["dispatch"]["start"], start, "{body}");
+                assert_eq!(
+                    entry["dispatch"]["end"],
+                    start + needle.len() as u32,
+                    "{body}"
+                );
+            }
+        }
+    }
+    // Constructor arguments can become aliases or acquire an object before
+    // dispatch, while the by-value string parameter can safely become the event.
+    let original_body =
+        format!("{construction}\n        {first_dispatch};\n        {unpacked_dispatch};");
+    let mut path_counts = Vec::new();
+    for (constructor, body, mutates_saved_key) in [
+        (
+            event_source.clone(),
+            "$verb = new Notice($type, $verb, $unused); $this->dispatcher->dispatch($verb, $verb->key());".to_owned(),
+            false,
+        ),
+        (
+            event_source
+                .replace("final class Notice {", "final class Notice { public static mixed $captured;")
+                .replace("string $unused) {", "mixed &$unused) {")
+                .replace("$this->extra($unused);", "self::$captured =& $unused;"),
+            format!("$notice = new Notice($type, $verb, $key); {saved_key} {saved_dispatch}; {nullsafe_saved_dispatch};"),
+            true,
+        ),
+        (
+            event_source
+                .replace("final class Notice {", "class Cleanup { public function __construct(private Notice $notice) {} public function __destruct() { $this->notice->mutate(); } } final class Notice { public function mutate(): void { $this->Type = 'Other'; }")
+                .replace("string $unused) {", "mixed &$unused) {")
+                .replace("$this->extra($unused);", "$unused = new Cleanup($this);"),
+            format!("$notice = new Notice($type, $verb, $result); $result = {first_dispatch}; {nullsafe_dispatch};"),
+            false,
+        ),
+    ] {
+        fs::write(&event_path, constructor).unwrap();
+        let mut modified = publisher_source.replace(&original_body, &body);
+        if mutates_saved_key {
+            modified = modified.replace("return $event; }", "Notice::$captured = 'changed'; return $event; }");
+        }
+        fs::write(&publisher_path, modified).unwrap();
+        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let answer = graph
+            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .unwrap();
+        path_counts.push(
+            answer.occurrences.iter()
+                .filter(|item| item.source.name == "Demo\\emit")
+                .map(|item| {
+                    let json = serde_json::to_value(item).unwrap();
+                    json["details"]["dispatch_path"].as_array().unwrap().len()
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(path_counts, [vec![1; 3], vec![], vec![1; 3]]);
+    fs::write(&event_path, &event_source).unwrap();
     for binding in [
         "$notice, ...func_get_args()",
         "...[0 => ($notice = new Notice('Other', $verb, $unused)), 0 => $notice, $notice->key()]",

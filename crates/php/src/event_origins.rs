@@ -25,7 +25,10 @@ use symgraph_graph::*;
 use crate::{
     locator,
     method_references::MethodReferences,
-    syntax::{assignment_statement, instance_call, this_property, variable},
+    syntax::{
+        assignment_statement, instance_call, ordinary_local, statement_value, this_property,
+        variable,
+    },
     value_origins::{parameter_slot, promoted_property, write_property},
 };
 
@@ -77,11 +80,18 @@ enum KeyPart {
     Property(Vec<u8>),
 }
 
+struct WrapperLocals<'arena> {
+    event: &'arena [u8],
+    saved_key: Option<(&'arena [u8], String)>,
+    results: BTreeSet<&'arena [u8]>,
+}
+
 struct Wrapper {
     name: Identity,
     dispatch: Locator,
     event_class: String,
     key_method: String,
+    saved_key_method: Option<String>,
     constructor_arguments: Vec<Option<ConstructorValue>>,
     constructor_shape: CallShape<ConstructorValue>,
 }
@@ -1112,14 +1122,44 @@ impl EventOrigins {
             .insert(identity.name.to_ascii_lowercase(), summary);
 
         let mut statements = body.statements.iter();
-        let Some(assignment) = statements.next().and_then(assignment_statement) else {
-            return;
-        };
-        let Some(object) = variable(assignment.lhs) else {
-            return;
-        };
-        let Expression::Instantiation(new) = assignment.rhs.unparenthesized() else {
-            return;
+        let mut locals = BTreeMap::new();
+        let mut bound: BTreeSet<_> = parameters.iter().map(|p| p.variable.name).collect();
+        let (object, new) = loop {
+            let Some(assignment) = statements.next().and_then(assignment_statement) else {
+                return;
+            };
+            let Some(local) = variable(assignment.lhs).filter(|name| ordinary_local(name)) else {
+                return;
+            };
+            let value = assignment.rhs.unparenthesized();
+            if let Expression::Instantiation(new) = value {
+                // A direct construction can replace a by-value string
+                // parameter without releasing an object.
+                if bound.contains(local)
+                    && !(locals.is_empty()
+                        && position(local).is_some_and(|slot| {
+                            matches!(parameters[slot].hint, Some(Hint::String(_)))
+                        }))
+                {
+                    return;
+                }
+                break (local, new);
+            }
+            if !bound.insert(local) {
+                return;
+            }
+            let input = if let Some(name) = variable(value) {
+                let Some(input) = position(name) else {
+                    return;
+                };
+                Some(ConstructorValue::Forwarded(string_binding(input)))
+            } else if matches!(value, Expression::Literal(_)) || constant_read_is_safe(value, types)
+            {
+                types.key_string(value).map(ConstructorValue::Literal)
+            } else {
+                return;
+            };
+            locals.insert(local, input);
         };
         let Expression::Identifier(class) = new.class.unparenthesized() else {
             return;
@@ -1135,8 +1175,22 @@ impl EventOrigins {
         let mut writes = BTreeMap::new();
         let mut dynamic_write = None;
         let mut may_interrupt = false;
+        // A constructor with reference parameters can bind an otherwise
+        // unused argument local. Track destinations separately from reads.
+        let may_bind_arguments = metadata
+            .get_method(class.original_name.as_bytes(), b"__construct")
+            .is_none_or(|constructor| {
+                constructor
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.flags.is_by_reference())
+            });
+        let mut constructor_locals = BTreeSet::new();
         let mut record_effects = |value: &Expression<'_>| {
-            if variable(value).is_some() {
+            if let Some(name) = variable(value) {
+                if may_bind_arguments {
+                    constructor_locals.insert(name.to_vec());
+                }
                 return;
             }
             let mut effects = ArgumentEffects::default();
@@ -1157,9 +1211,15 @@ impl EventOrigins {
                 visit_array_values(argument.value(), &mut record_effects);
             }
         }
-        if may_interrupt {
+        if may_interrupt
+            || (bound.contains(object)
+                && (dynamic_write.is_some()
+                    || writes.contains_key(object)
+                    || constructor_locals.contains(object)))
+        {
             return;
         }
+        bound.insert(object);
         let constructor_value = |value: &Expression<'_>| {
             let Some(name) = variable(value) else {
                 return types.key_string(value).map(ConstructorValue::Literal);
@@ -1173,6 +1233,7 @@ impl EventOrigins {
             position(name)
                 .map(string_binding)
                 .map(ConstructorValue::Forwarded)
+                .or_else(|| locals.get(name).cloned().flatten())
         };
         let (constructor_arguments, constructor_shape) = new.argument_list.as_ref().map_or_else(
             || (Vec::new(), CallShape::default()),
@@ -1194,31 +1255,74 @@ impl EventOrigins {
             },
         );
 
-        let mut dispatches = Vec::new();
-        for statement in statements {
-            let Some((call, key_method)) =
-                wrapper_dispatch(statement, object, self.version, types, metadata, methods)
-            else {
-                break;
-            };
-            // A call from outside the method's scope can resolve to __call instead.
+        let accessible_key = |key_method: &str| {
             let event = class.original_name.as_bytes();
             let Some(visibility) = metadata.get_method_visibility(event, key_method.as_bytes())
             else {
+                return false;
+            };
+            if visibility.is_public() {
+                return true;
+            }
+            let Some((owner, _)) = identity.name.rsplit_once("::") else {
+                return false;
+            };
+            let owner = owner.as_bytes();
+            owner.eq_ignore_ascii_case(event)
+                || (visibility.is_protected()
+                    && (metadata.class_extends(owner, event)
+                        || metadata.class_extends(event, owner)))
+        };
+        let mut dispatches = Vec::new();
+        let mut tracked = WrapperLocals {
+            event: object,
+            saved_key: None,
+            results: BTreeSet::new(),
+        };
+        for statement in statements {
+            let destination = assignment_statement(statement).and_then(|copy| variable(copy.lhs));
+            if assignment_statement(statement).is_some() && !destination.is_some_and(ordinary_local)
+            {
+                break;
+            }
+            let value = assignment_statement(statement)
+                .map(|copy| copy.rhs)
+                .or_else(|| statement_value(statement));
+            let Some(Expression::Call(call)) = value.map(Expression::unparenthesized) else {
                 break;
             };
-            if !visibility.is_public() {
-                let Some((owner, _)) = identity.name.rsplit_once("::") else {
-                    break;
-                };
-                let owner = owner.as_bytes();
-                if !owner.eq_ignore_ascii_case(event)
-                    && !(visibility.is_protected()
-                        && (metadata.class_extends(owner, event)
-                            || metadata.class_extends(event, owner)))
-                {
+            let fresh_destination = destination.is_some_and(|name| {
+                !bound.contains(name)
+                    && !constructor_locals.contains(name)
+                    && dynamic_write.is_none()
+                    && !writes.contains_key(name)
+            });
+            if tracked.saved_key.is_none()
+                && dispatches.is_empty()
+                && fresh_destination
+                && let Some(key) = wrapper_key(call, object, self.version, types)
+            {
+                if !accessible_key(&key) {
                     break;
                 }
+                let local = destination.unwrap();
+                bound.insert(local);
+                tracked.saved_key = Some((local, key));
+                continue;
+            }
+            let Some((key_method, preserves_bindings)) = wrapper_dispatch(
+                call,
+                &tracked,
+                destination,
+                self.version,
+                types,
+                metadata,
+                methods,
+            ) else {
+                break;
+            };
+            if !accessible_key(&key_method) {
+                break;
             }
             dispatches.push(Wrapper {
                 name: identity.clone(),
@@ -1229,9 +1333,22 @@ impl EventOrigins {
                     .trim_start_matches('\\')
                     .to_ascii_lowercase(),
                 key_method,
+                saved_key_method: tracked.saved_key.as_ref().map(|(_, key)| key.clone()),
                 constructor_arguments: constructor_arguments.clone(),
                 constructor_shape: constructor_shape.clone(),
             });
+            // Assigning over a bound local can release an object. The call
+            // itself has already evaluated, but a later call may see changed state.
+            if matches!(statement, Statement::Return(_))
+                || destination.is_some() && !fresh_destination
+                || !preserves_bindings
+            {
+                break;
+            }
+            if let Some(local) = destination {
+                bound.insert(local);
+                tracked.results.insert(local);
+            }
         }
         if !dispatches.is_empty() {
             self.wrappers.push(dispatches);
@@ -1247,14 +1364,18 @@ impl EventOrigins {
             .collect();
         let mut by_method = BTreeMap::<String, Vec<_>>::new();
         let verified_prefixes = self.wrappers.iter().flat_map(|calls| {
-            calls
-                .iter()
-                .take_while(|call| dispatches.contains_key(&call.dispatch))
+            calls.iter().take_while(|call| {
+                dispatches.contains_key(&call.dispatch)
+                    && call
+                        .saved_key_method
+                        .as_ref()
+                        .is_none_or(|method| self.bind_key(call, method).is_some())
+            })
         });
         for wrapper in verified_prefixes {
             let dispatch = dispatches[&wrapper.dispatch];
             if dispatch.targets.is_empty()
-                && let Some(key) = self.bind_key(wrapper)
+                && let Some(key) = self.bind_key(wrapper, &wrapper.key_method)
             {
                 by_method
                     .entry(wrapper.name.name.to_ascii_lowercase())
@@ -1355,7 +1476,7 @@ impl EventOrigins {
         ));
     }
 
-    fn bind_key<'a>(&'a self, wrapper: &'a Wrapper) -> Option<BoundKey<'a>> {
+    fn bind_key<'a>(&'a self, wrapper: &'a Wrapper, key_method: &str) -> Option<BoundKey<'a>> {
         let class = &wrapper.event_class;
         let constructor = self.methods.get(&format!("{class}::__construct"))?;
         let arguments = wrapper
@@ -1363,7 +1484,7 @@ impl EventOrigins {
             .bind(&wrapper.constructor_arguments, &constructor.signature)?;
         let key = self
             .methods
-            .get(&format!("{class}::{}", wrapper.key_method))?
+            .get(&format!("{class}::{key_method}"))?
             .key
             .as_ref()?;
         let mut effects = PropertyEffects::default();
@@ -1533,50 +1654,88 @@ fn method_name(selector: &ClassLikeMemberSelector<'_>) -> Option<String> {
     Some(str::from_utf8(name.value).ok()?.to_ascii_lowercase())
 }
 
-fn wrapper_dispatch<'arena>(
-    statement: &Statement<'arena>,
+fn wrapper_key<'arena>(
+    call: &Call<'arena>,
     object: &[u8],
+    version: PHPVersion,
+    types: ArgumentTypes<'_, 'arena>,
+) -> Option<String> {
+    let (receiver, selector) = instance_call(call)?;
+    if variable(receiver)? != object || !empty_arguments(call.get_argument_list(), version, types) {
+        return None;
+    }
+    method_name(selector)
+}
+
+fn wrapper_dispatch<'arena>(
+    call: &Call<'arena>,
+    locals: &WrapperLocals<'arena>,
+    destination: Option<&[u8]>,
     version: PHPVersion,
     types: ArgumentTypes<'_, 'arena>,
     metadata: &CodebaseMetadata,
     methods: &MethodReferences<'_>,
-) -> Option<(&'arena MethodCall<'arena>, String)> {
-    let Statement::Expression(statement) = statement else {
-        return None;
-    };
-    let Expression::Call(Call::Method(call)) = statement.expression.unparenthesized() else {
-        return None;
-    };
-    let (event, name) = dispatch_arguments(&call.argument_list, version, types.artifacts, || {
-        crate::facts::dispatch_signature(
-            metadata,
-            methods.at(call.span().to_offset_tuple()),
-            call.object,
-            version,
-        )
+) -> Option<(String, bool)> {
+    let (receiver, selector) = instance_call(call)?;
+    method_name(selector)?;
+    let arguments = call.get_argument_list();
+    let references = methods.at(call.span().to_offset_tuple());
+    let (event, name) = dispatch_arguments(arguments, version, types.artifacts, || {
+        crate::facts::dispatch_signature(metadata, references, receiver, version)
     })?;
     let event = event?.expression()?;
-    if variable(event)? != object {
+    if variable(event)? != locals.event {
         return None;
     }
     let name_value = name?.expression()?;
-    let Expression::Call(Call::Method(name)) = name_value.unparenthesized() else {
-        return None;
+    let key = match name_value.unparenthesized() {
+        Expression::Call(key) => wrapper_key(key, locals.event, version, types)?,
+        value => {
+            let (local, key) = locals.saved_key.as_ref()?;
+            if variable(value)? != *local {
+                return None;
+            }
+            key.clone()
+        }
     };
-    if variable(name.object)? != object || !empty_arguments(&name.argument_list, version, types) {
+    let tracked = |effects: &ArgumentEffects| {
+        effects.variables.contains(locals.event)
+            || locals
+                .saved_key
+                .as_ref()
+                .is_some_and(|(name, _)| effects.variables.contains(*name))
+            || locals
+                .results
+                .iter()
+                .any(|name| effects.variables.contains(*name))
+    };
+    let unsafe_effects = |effects: &ArgumentEffects| {
+        effects.may_interrupt
+            || effects.may_convert_object_to_string
+            || ((effects.may_write || effects.may_run_user_code)
+                && (effects.dynamic || tracked(effects)))
+    };
+    let may_bind_destination = |effects: &ArgumentEffects| {
+        destination.is_some_and(|name| effects.may_write && effects.variables.contains(name))
+    };
+    let mut receiver_effects = ArgumentEffects::default();
+    receiver_effects.walk_expression(receiver, &mut { types });
+    if unsafe_effects(&receiver_effects) {
         return None;
     }
-    // Discarded values and evaluated keys can reach or rebind the local event.
     let mut unsafe_arguments = false;
-    for argument in &call.argument_list.arguments {
+    let mut forwards_tracked_local = false;
+    let mut binds_destination = may_bind_destination(&receiver_effects);
+    for argument in &arguments.arguments {
         let mut visit = |value: &Expression<'_>| {
             if value.span() != event.span() && value.span() != name_value.span() {
                 let mut effects = ArgumentEffects::default();
                 effects.walk_expression(value, &mut { types });
-                unsafe_arguments |= effects.may_interrupt
-                    || effects.may_convert_object_to_string
-                    || ((effects.may_write || effects.may_run_user_code)
-                        && (effects.dynamic || effects.variables.contains(object)));
+                unsafe_arguments |= unsafe_effects(&effects);
+                forwards_tracked_local |= tracked(&effects);
+                // Assigning the result can destroy an object installed by evaluation.
+                binds_destination |= may_bind_destination(&effects)
+                    || destination.is_some_and(|name| effects.variables.contains(name));
             }
         };
         if argument.is_unpacked() {
@@ -1588,7 +1747,27 @@ fn wrapper_dispatch<'arena>(
     if unsafe_arguments {
         return None;
     }
-    Some((call, method_name(&name.method)?))
+    // The standard dispatch inputs are by value. Extra arguments can bind
+    // references in a concrete implementation, so check all candidate declarations.
+    let preserves_bindings = !forwards_tracked_local
+        || (!references.is_empty()
+            && references.iter().all(|reference| {
+                !reference.uncertain
+                    && !reference.magic
+                    && std::iter::once(reference.method)
+                        .chain(crate::facts::method_overrides(
+                            metadata, reference, receiver,
+                        ))
+                        .all(|method| {
+                            metadata.get_method_by_id(&method).is_some_and(|method| {
+                                method
+                                    .parameters
+                                    .iter()
+                                    .all(|parameter| !parameter.flags.is_by_reference())
+                            })
+                        })
+            }));
+    Some((key, preserves_bindings && !binds_destination))
 }
 
 fn literal(expression: &Expression<'_>) -> Option<String> {

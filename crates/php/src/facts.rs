@@ -353,7 +353,7 @@ pub(crate) fn function_candidates<'arena>(
     std::iter::once(name).chain(fallback)
 }
 
-fn method_overrides(
+pub(crate) fn method_overrides(
     metadata: &CodebaseMetadata,
     reference: &MethodReference,
     object: &Expression<'_>,

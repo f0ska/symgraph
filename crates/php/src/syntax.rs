@@ -47,3 +47,29 @@ pub(crate) fn assignment_statement<'ast, 'arena>(
     };
     simple_assignment(statement.expression)
 }
+
+pub(crate) fn statement_value<'arena>(
+    statement: &Statement<'arena>,
+) -> Option<&'arena Expression<'arena>> {
+    match statement {
+        Statement::Expression(statement) => Some(statement.expression),
+        Statement::Return(statement) => statement.value,
+        _ => None,
+    }
+}
+
+pub(crate) fn ordinary_local(name: &[u8]) -> bool {
+    !matches!(
+        name,
+        b"$this"
+            | b"$GLOBALS"
+            | b"$_SESSION"
+            | b"$_GET"
+            | b"$_POST"
+            | b"$_COOKIE"
+            | b"$_SERVER"
+            | b"$_ENV"
+            | b"$_FILES"
+            | b"$_REQUEST"
+    )
+}
