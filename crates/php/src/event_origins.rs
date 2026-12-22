@@ -108,87 +108,20 @@ impl<T: Default> CallShape<T> {
         version: PHPVersion,
         value: &impl Fn(&Expression<'arena>) -> Option<T>,
     ) {
-        let elements = match expression.unparenthesized() {
-            Expression::Array(array) => &array.elements,
-            Expression::LegacyArray(array) => &array.elements,
-            _ => {
-                self.arguments.push(CallArgument::UnknownSpread);
-                return;
-            }
+        let Some(array) = LiteralArray::read(expression, version) else {
+            self.invalid = true;
+            return;
         };
-        // PHP replaces repeated keys in place before unpacking. Integer keys
-        // contribute positional arguments in insertion order, not key order.
-        let mut uncertain = false;
-        let mut unknown_before_name = false;
-        let mut named = BTreeMap::new();
-        let mut positions = Vec::new();
-        let mut indices = BTreeMap::new();
-        let mut max_index: Option<i64> = None;
-        for element in elements {
-            let (index, item) = match element {
-                ArrayElement::Value(item) => {
-                    let Some(next) = max_index.unwrap_or(-1).checked_add(1) else {
-                        self.invalid = true;
-                        return;
-                    };
-                    (next, item.value)
-                }
-                ArrayElement::KeyValue(pair) => {
-                    if let Some(key) = literal(pair.key) {
-                        if let Ok(index) = key.parse::<i64>()
-                            && index.to_string() == key
-                        {
-                            (index, pair.value)
-                        } else {
-                            if named.is_empty() {
-                                unknown_before_name = uncertain;
-                            }
-                            named.insert(key.into_bytes(), pair.value);
-                            continue;
-                        }
-                    } else if let Some(index) = integer_key(pair.key) {
-                        (index, pair.value)
-                    } else {
-                        // A computed key could overwrite any earlier value.
-                        uncertain = true;
-                        continue;
-                    }
-                }
-                _ => {
-                    uncertain = true;
-                    continue;
-                }
-            };
-            if let Some(&slot) = indices.get(&index) {
-                positions[slot] = item;
-            } else {
-                // Only a key preceding the first name could have inserted
-                // this index early enough for a later overwrite to be legal.
-                self.invalid |= !named.is_empty()
-                    && (!unknown_before_name || matches!(element, ArrayElement::Value(_)));
-                indices.insert(index, positions.len());
-                positions.push(item);
-                if index >= 0 || version >= PHPVersion::PHP83 {
-                    max_index = Some(max_index.map_or(index, |max| max.max(index)));
-                }
-            }
-        }
-        if uncertain {
+        if array.uncertain {
             self.arguments.push(CallArgument::UnknownSpread);
         }
-        self.invalid |= !named.is_empty() && version < PHPVersion::PHP80;
-        for item in positions {
-            self.arguments.push(CallArgument::Positional(if uncertain {
-                None
-            } else {
-                value(item)
-            }));
+        self.invalid |= !array.named.is_empty() && version < PHPVersion::PHP80;
+        let known = |item| if array.uncertain { None } else { value(item) };
+        for item in array.positions {
+            self.arguments.push(CallArgument::Positional(known(item)));
         }
-        for (name, item) in named {
-            self.arguments.push(CallArgument::Named(
-                name,
-                if uncertain { None } else { value(item) },
-            ));
+        for (name, item) in array.named {
+            self.arguments.push(CallArgument::Named(name, known(item)));
         }
     }
 
@@ -246,6 +179,112 @@ impl<T: Default> CallShape<T> {
     }
 }
 
+// Keep expressions until all overwrites are resolved. Each nested array has
+// its own integer keys, which are discarded when appending to its parent.
+#[derive(Default)]
+struct LiteralArray<'arena> {
+    positions: Vec<&'arena Expression<'arena>>,
+    named: BTreeMap<Vec<u8>, &'arena Expression<'arena>>,
+    indices: BTreeMap<i64, usize>,
+    max_index: Option<i64>,
+    uncertain: bool,
+    unknown_before_name: bool,
+}
+
+impl<'arena> LiteralArray<'arena> {
+    fn read(expression: &Expression<'arena>, version: PHPVersion) -> Option<Self> {
+        let mut array = Self::default();
+        let elements = match expression.unparenthesized() {
+            Expression::Array(array) => &array.elements,
+            Expression::LegacyArray(array) => &array.elements,
+            _ => {
+                array.uncertain = true;
+                return Some(array);
+            }
+        };
+        for element in elements {
+            match element {
+                ArrayElement::Value(item) => array.append(item.value)?,
+                ArrayElement::KeyValue(pair) => {
+                    if matches!(
+                        pair.key.unparenthesized(),
+                        Expression::Literal(Literal::Null(_))
+                    ) {
+                        array.insert_name(Vec::new(), pair.value);
+                        continue;
+                    }
+                    let index = if let Some(key) = literal(pair.key) {
+                        if let Ok(index) = key.parse::<i64>()
+                            && index.to_string() == key
+                        {
+                            index
+                        } else {
+                            array.insert_name(key.into_bytes(), pair.value);
+                            continue;
+                        }
+                    } else if let Some(index) = integer_key(pair.key) {
+                        index
+                    } else {
+                        array.uncertain = true;
+                        continue;
+                    };
+                    if let Some(&slot) = array.indices.get(&index) {
+                        array.positions[slot] = pair.value;
+                    } else {
+                        if !array.named.is_empty() && !array.unknown_before_name {
+                            return None;
+                        }
+                        array.indices.insert(index, array.positions.len());
+                        array.positions.push(pair.value);
+                        if index >= 0 || version >= PHPVersion::PHP83 {
+                            array.max_index =
+                                Some(array.max_index.map_or(index, |max| max.max(index)));
+                        }
+                    }
+                }
+                ArrayElement::Variadic(item) => {
+                    if version < PHPVersion::PHP74 {
+                        return None;
+                    }
+                    let nested = Self::read(item.value, version)?;
+                    if !nested.named.is_empty() && version < PHPVersion::PHP81 {
+                        return None;
+                    }
+                    for value in nested.positions {
+                        array.append(value)?;
+                    }
+                    array.uncertain |= nested.unknown_before_name;
+                    for (key, value) in nested.named {
+                        array.insert_name(key, value);
+                    }
+                    array.uncertain |= nested.uncertain;
+                }
+                ArrayElement::Missing(_) => return None,
+            }
+        }
+        Some(array)
+    }
+
+    fn insert_name(&mut self, key: Vec<u8>, value: &'arena Expression<'arena>) {
+        if self.named.is_empty() {
+            self.unknown_before_name = self.uncertain;
+        }
+        self.named.insert(key, value);
+    }
+
+    fn append(&mut self, value: &'arena Expression<'arena>) -> Option<()> {
+        // An appended position after a name cannot be unpacked into a call.
+        if !self.named.is_empty() {
+            return None;
+        }
+        let next = self.max_index.unwrap_or(-1).checked_add(1)?;
+        self.indices.insert(next, self.positions.len());
+        self.positions.push(value);
+        self.max_index = Some(next);
+        Some(())
+    }
+}
+
 fn integer_key(expression: &Expression<'_>) -> Option<i64> {
     match expression.unparenthesized() {
         Expression::Literal(Literal::Integer(integer)) => i64::try_from(integer.value?).ok(),
@@ -260,6 +299,29 @@ fn integer_key(expression: &Expression<'_>) -> Option<i64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+// Effects run in source order, including expressions later overwritten.
+fn visit_array_values<'arena>(
+    value: &Expression<'arena>,
+    visit: &mut impl FnMut(&Expression<'arena>),
+) {
+    let elements = match value.unparenthesized() {
+        Expression::Array(array) => &array.elements,
+        Expression::LegacyArray(array) => &array.elements,
+        _ => return visit(value),
+    };
+    for element in elements {
+        match element {
+            ArrayElement::KeyValue(pair) => {
+                visit(pair.key);
+                visit(pair.value);
+            }
+            ArrayElement::Value(item) => visit(item.value),
+            ArrayElement::Variadic(item) => visit_array_values(item.value, visit),
+            ArrayElement::Missing(_) => {}
+        }
     }
 }
 
@@ -459,26 +521,7 @@ impl EventOrigins {
                 Argument::Named(arg) => arg.value,
                 Argument::Positional(arg) => arg.value,
             };
-            // An unpacked array captures each element before evaluating the next.
-            let elements = match value.unparenthesized() {
-                Expression::Array(array) => &array.elements,
-                Expression::LegacyArray(array) => &array.elements,
-                _ => {
-                    record_effects(value);
-                    continue;
-                }
-            };
-            for element in elements {
-                match element {
-                    ArrayElement::KeyValue(pair) => {
-                        record_effects(pair.key);
-                        record_effects(pair.value);
-                    }
-                    ArrayElement::Value(item) => record_effects(item.value),
-                    ArrayElement::Variadic(item) => record_effects(item.value),
-                    ArrayElement::Missing(_) => {}
-                }
-            }
+            visit_array_values(value, &mut record_effects);
         }
         let forwarded = |value: &Expression<'_>| {
             let name = variable(value)?;

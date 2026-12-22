@@ -578,12 +578,15 @@ final class Notice {
         ),
     )
     .unwrap();
-    let platform_totals = ["8.0.0", "8.1.0"].map(|version| {
+    let set_platform = |version: &str| {
         fs::write(
             project.0.join("composer.json"),
             format!(r#"{{"config":{{"platform":{{"php":"{version}"}}}}}}"#),
         )
         .unwrap();
+    };
+    let platform_totals = ["8.0.0", "8.1.0"].map(|version| {
+        set_platform(version);
         origin_total()
     });
     assert_eq!((unpacked, reassigned, platform_totals), (4, 1, [4, 1]));
@@ -643,6 +646,25 @@ function emit(Publisher $publisher, string $key): void {
         (captured_before_write, captured_after_write, origin_total()),
         (4, 1, 1)
     );
+    fs::write(&caller_path, callers).unwrap();
+    let nested_totals = ["8.0.0", "8.1.0"].map(|version| {
+        set_platform(version);
+        constructor("...[...[$type, $verb], $unused]");
+        let positional = origin_total();
+        constructor("...[...['category' => $type, 'action' => $verb], 'unused' => $unused]");
+        (positional, origin_total())
+    });
+    assert_eq!(nested_totals, [(4, 1), (4, 4)]);
+    fs::write(
+        &event_path,
+        event_source.replace("string $unused)", "string $unused, string ...$extra)"),
+    )
+    .unwrap();
+    constructor(
+        "...[...['category' => $type, 'action' => $verb, 'unused' => $unused, null => 'old'], '' => 'new']",
+    );
+    assert_eq!(origin_total(), 4);
+    fs::write(&event_path, &event_source).unwrap();
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
@@ -657,6 +679,12 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     $publisher->publish(...['verb' => 'changed'], ...['Item', 'ok']);
     $publisher->publish(...['type' => 'Item'], ...['ok'], verb: 'changed');
     $publisher->publish(...[0.0 => 'changed', 1 => 'Item', 2 => 'ok']);
+    $publisher->publish(...[...array(...[9 => 'changed', 4 => 'Item']), 'ok']);
+    $publisher->publish(...['verb' => 'old', ...['type' => 'Item', 'verb' => 'changed'], 'required' => 'ok']);
+    $publisher->publish(...[...['changed', 'Other'], 1 => 'Item', ...['ok']]);
+    $publisher->publish(...[...['verb' => 'changed', 'type' => 'Item'], 'verb' => 'other', 'required' => 'ok']);
+    $publisher->publish(...['verb' => 'changed', ...['Item', 'ok']]);
+    $publisher->publish(...['changed', 'Item', ...$extra]);
     $publisher->publish(...['verb' => 'old', $unknown => 'value'], verb: 'changed', type: 'Item', required: 'ok');
     $publisher->publish(...$extra, ...['other'], verb: 'changed', type: 'Item', required: 'ok', unused: '');
     $publisher->publish(...['changed', 'Item', 1 => 'Other', 'ok']);
@@ -671,16 +699,26 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
 "#;
     fs::write(&caller_path, named_calls).unwrap();
     for (arguments, total) in [
-        ("$type, $verb, $unused", 11),
-        ("unused: $unused, action: $verb, category: $type", 11),
-        ("$type, unused: $unused, action: $verb", 11),
-        ("...[$type, $verb, $unused]", 11),
+        ("$type, $verb, $unused", 14),
+        ("unused: $unused, action: $verb, category: $type", 14),
+        ("$type, unused: $unused, action: $verb", 14),
+        ("...[$type, $verb, $unused]", 14),
+        ("...[...[$type, ...[$verb]], $unused]", 14),
+        (
+            "...['category' => $unused, ...['category' => $type, 'action' => $verb], 'unused' => $unused]",
+            14,
+        ),
+        ("...[...[$type, $verb, ($type = 'Other')]]", 14),
+        (
+            "...[...['unused' => ($type = 'Other'), 'category' => $type, 'action' => $verb]]",
+            1,
+        ),
         (
             "...['action' => $verb, 'category' => $type, 'unused' => $unused]",
-            11,
+            14,
         ),
-        ("$type, ...array($verb), unused: $unused", 11),
-        ("...[$type, $verb, 'unused' => $unused]", 11),
+        ("$type, ...array($verb), unused: $unused", 14),
+        ("...[$type, $verb, 'unused' => $unused]", 14),
         (
             "...['category' => $type, 'action' => $verb, 'category' => $unused, 'unused' => $unused]",
             1,
@@ -706,8 +744,8 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
             .collect();
         assert_eq!(
             lines,
-            if total == 11 {
-                (5..=14).collect::<Vec<_>>()
+            if total == 14 {
+                (5..=17).collect::<Vec<_>>()
             } else {
                 vec![]
             },
