@@ -80,20 +80,20 @@ enum CallArgument<T> {
 fn variable_arguments(
     expression: &Expression<'_>,
     artifacts: &AnalysisArtifacts,
-) -> Option<Vec<CallArgument<String>>> {
+) -> Option<UnpackedArray<String>> {
     let ty = artifacts.get_expression_type(expression.unparenthesized())?;
     if ty.possibly_undefined() {
         return None;
     }
     if ty.is_empty_array() {
-        return Some(Vec::new());
+        return Some(UnpackedArray::default());
     }
     let string = |ty: &TUnion| {
         str::from_utf8(ty.get_single_literal_string_value()?)
             .ok()
             .map(str::to_owned)
     };
-    let mut arguments = Vec::new();
+    let mut arguments = UnpackedArray::default();
     match ty.get_single_array()? {
         TArray::List(list) => {
             let elements = list.known_elements.as_ref()?;
@@ -104,7 +104,7 @@ fn variable_arguments(
                 if index != position || *optional || value.possibly_undefined() {
                     return None;
                 }
-                arguments.push(CallArgument::Positional(string(value)));
+                arguments.append(string(value))?;
             }
         }
         TArray::Keyed(array) if array.parameters.is_none() => {
@@ -113,16 +113,14 @@ fn variable_arguments(
                 if *optional || value.possibly_undefined() {
                     return None;
                 }
-                arguments.push(match key {
+                match key {
                     ArrayKey::String(name) => {
-                        CallArgument::Named(name.as_bytes().to_vec(), string(value))
+                        arguments.insert_name(name.as_bytes().to_vec(), string(value))
                     }
                     // Mago's keyed map does not preserve PHP insertion order.
-                    ArrayKey::Integer(_) if items.len() == 1 => {
-                        CallArgument::Positional(string(value))
-                    }
+                    ArrayKey::Integer(_) if items.len() == 1 => arguments.append(string(value))?,
                     _ => return None,
-                });
+                }
             }
         }
         _ => return None,
@@ -136,7 +134,7 @@ impl<T: Default> CallShape<T> {
         version: PHPVersion,
         artifacts: &AnalysisArtifacts,
         value: impl Fn(&Expression<'arena>) -> Option<T>,
-        spread: impl Fn(&Expression<'arena>) -> Option<Vec<CallArgument<T>>>,
+        spread: impl Fn(&Expression<'arena>) -> Option<UnpackedArray<T>>,
     ) -> Self {
         let mut shape = Self::default();
         let mut explicit_name = false;
@@ -156,19 +154,17 @@ impl<T: Default> CallShape<T> {
                     shape.invalid |= explicit_name;
                     if argument.ellipsis.is_some() {
                         unpacked = true;
-                        if variable(argument.value).is_some() {
-                            if let Some(items) = spread(argument.value) {
-                                shape.invalid |= version < PHPVersion::PHP80
-                                    && items
-                                        .iter()
-                                        .any(|item| matches!(item, CallArgument::Named(..)));
-                                shape.arguments.extend(items);
-                            } else {
-                                shape.arguments.push(CallArgument::UnknownSpread);
-                            }
-                        } else {
-                            shape.unpack(argument.value, version, artifacts, &value);
-                        }
+                        let Some(array) = UnpackedArray::read(
+                            argument.value,
+                            version,
+                            artifacts,
+                            &value,
+                            &spread,
+                        ) else {
+                            shape.invalid = true;
+                            return shape;
+                        };
+                        shape.unpack(array, version);
                     } else {
                         shape.invalid |= unpacked;
                     }
@@ -178,22 +174,12 @@ impl<T: Default> CallShape<T> {
         shape
     }
 
-    fn unpack<'arena>(
-        &mut self,
-        expression: &Expression<'arena>,
-        version: PHPVersion,
-        artifacts: &AnalysisArtifacts,
-        value: &impl Fn(&Expression<'arena>) -> Option<T>,
-    ) {
-        let Some(array) = LiteralArray::read(expression, version, artifacts) else {
-            self.invalid = true;
-            return;
-        };
+    fn unpack(&mut self, array: UnpackedArray<T>, version: PHPVersion) {
         if array.uncertain {
             self.arguments.push(CallArgument::UnknownSpread);
         }
         self.invalid |= !array.named.is_empty() && version < PHPVersion::PHP80;
-        let known = |item| if array.uncertain { None } else { value(item) };
+        let known = |item| if array.uncertain { None } else { item };
         for item in array.positions {
             self.arguments.push(CallArgument::Positional(known(item)));
         }
@@ -256,24 +242,31 @@ impl<T: Default> CallShape<T> {
     }
 }
 
-// Keep expressions until all overwrites are resolved. Each nested array has
-// its own integer keys, which are discarded when appending to its parent.
+// Literal and Mago-inferred arrays share PHP's merge rules. Integer keys
+// are discarded when appending to a parent, while string keys overwrite.
 #[derive(Default)]
-struct LiteralArray<'arena> {
-    positions: Vec<&'arena Expression<'arena>>,
-    named: BTreeMap<Vec<u8>, &'arena Expression<'arena>>,
+struct UnpackedArray<T> {
+    positions: Vec<Option<T>>,
+    named: BTreeMap<Vec<u8>, Option<T>>,
     indices: BTreeMap<i64, usize>,
     max_index: Option<i64>,
     uncertain: bool,
     unknown_before_name: bool,
 }
 
-impl<'arena> LiteralArray<'arena> {
-    fn read(
+impl<T: Default> UnpackedArray<T> {
+    fn read<'arena>(
         expression: &Expression<'arena>,
         version: PHPVersion,
         artifacts: &AnalysisArtifacts,
+        value: &impl Fn(&Expression<'arena>) -> Option<T>,
+        spread: &impl Fn(&Expression<'arena>) -> Option<Self>,
     ) -> Option<Self> {
+        if variable(expression).is_some()
+            && let Some(array) = spread(expression)
+        {
+            return Some(array);
+        }
         let mut array = Self::default();
         let elements = match expression.unparenthesized() {
             Expression::Array(array) => &array.elements,
@@ -285,13 +278,13 @@ impl<'arena> LiteralArray<'arena> {
         };
         for element in elements {
             match element {
-                ArrayElement::Value(item) => array.append(item.value)?,
+                ArrayElement::Value(item) => array.append(value(item.value))?,
                 ArrayElement::KeyValue(pair) => {
                     if matches!(
                         pair.key.unparenthesized(),
                         Expression::Literal(Literal::Null(_))
                     ) {
-                        array.insert_name(Vec::new(), pair.value);
+                        array.insert_name(Vec::new(), value(pair.value));
                         continue;
                     }
                     let index = if let Some(key) = literal(pair.key) {
@@ -300,7 +293,7 @@ impl<'arena> LiteralArray<'arena> {
                         {
                             index
                         } else {
-                            array.insert_name(key.into_bytes(), pair.value);
+                            array.insert_name(key.into_bytes(), value(pair.value));
                             continue;
                         }
                     } else if let Some(index) = integer_key(pair.key) {
@@ -317,11 +310,11 @@ impl<'arena> LiteralArray<'arena> {
                         match ty.get_single_array_key() {
                             Some(ArrayKey::Integer(index)) => index,
                             Some(ArrayKey::String(name)) => {
-                                array.insert_name(name.as_bytes().to_vec(), pair.value);
+                                array.insert_name(name.as_bytes().to_vec(), value(pair.value));
                                 continue;
                             }
                             None if ty.is_null() => {
-                                array.insert_name(Vec::new(), pair.value);
+                                array.insert_name(Vec::new(), value(pair.value));
                                 continue;
                             }
                             None if ty.is_true() => 1,
@@ -338,13 +331,13 @@ impl<'arena> LiteralArray<'arena> {
                         }
                     };
                     if let Some(&slot) = array.indices.get(&index) {
-                        array.positions[slot] = pair.value;
+                        array.positions[slot] = value(pair.value);
                     } else {
                         if !array.named.is_empty() && !array.unknown_before_name {
                             return None;
                         }
                         array.indices.insert(index, array.positions.len());
-                        array.positions.push(pair.value);
+                        array.positions.push(value(pair.value));
                         if index >= 0 || version >= PHPVersion::PHP83 {
                             array.max_index =
                                 Some(array.max_index.map_or(index, |max| max.max(index)));
@@ -355,7 +348,7 @@ impl<'arena> LiteralArray<'arena> {
                     if version < PHPVersion::PHP74 {
                         return None;
                     }
-                    let nested = Self::read(item.value, version, artifacts)?;
+                    let nested = Self::read(item.value, version, artifacts, value, spread)?;
                     if !nested.named.is_empty() && version < PHPVersion::PHP81 {
                         return None;
                     }
@@ -374,14 +367,14 @@ impl<'arena> LiteralArray<'arena> {
         Some(array)
     }
 
-    fn insert_name(&mut self, key: Vec<u8>, value: &'arena Expression<'arena>) {
+    fn insert_name(&mut self, key: Vec<u8>, value: Option<T>) {
         if self.named.is_empty() {
             self.unknown_before_name = self.uncertain;
         }
         self.named.insert(key, value);
     }
 
-    fn append(&mut self, value: &'arena Expression<'arena>) -> Option<()> {
+    fn append(&mut self, value: Option<T>) -> Option<()> {
         // An appended position after a name cannot be unpacked into a call.
         if !self.named.is_empty() {
             return None;

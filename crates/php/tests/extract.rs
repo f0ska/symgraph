@@ -708,6 +708,16 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     $empty = [];
     $publisher->publish(...$head, ...$empty);
     $publisher->publish(...$empty, ...$head, required: 'ok');
+    $publisher->publish(...[...$head, 'ok']);
+    $publisher->publish(...[...$args]);
+    $publisher->publish(...['type' => 'Other', ...$args]);
+    $publisher->publish(...[...$args, 'type' => 'Other']);
+    $publisher->publish(...array(...[...$head], ...$empty, 'ok'));
+    $publisher->publish(...[...$head, 1 => 'Other', 'ok']);
+    $publisher->publish(...[...$head, ...$extra, 'ok']);
+    $publisher->publish(...[...$args, 'ok']);
+    $old = ['type' => 'Other'];
+    $publisher->publish(...['changed', ...$old, 'type' => 'Item', 'required' => 'ok']);
 }
 "#;
     fs::write(&caller_path, variable_calls).unwrap();
@@ -730,10 +740,10 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
         (answer.total, lines)
     };
     let (_, lines) = event_sites(variable_calls);
-    assert_eq!(lines, [5, 7, 9, 22]);
+    assert_eq!(lines, [5, 7, 9, 22, 23, 24, 25, 27, 32]);
     set_platform("8.0.0");
     let (_, lines) = event_sites(variable_calls);
-    assert_eq!(lines, [5, 7]);
+    assert_eq!(lines, [5, 7, 23, 27]);
     set_platform("8.1.0");
     let named_calls = r#"<?php
 namespace Demo;
