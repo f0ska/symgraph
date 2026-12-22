@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mago_codex::metadata::CodebaseMetadata;
+use mago_analyzer::artifacts::AnalysisArtifacts;
+use mago_codex::{metadata::CodebaseMetadata, ttype::atomic::array::key::ArrayKey};
 use mago_names::ResolvedNames;
 use mago_php_version::PHPVersion;
 use mago_span::HasSpan;
@@ -72,6 +73,7 @@ impl<T: Default> CallShape<T> {
     fn from_arguments<'arena>(
         arguments: &ArgumentList<'arena>,
         version: PHPVersion,
+        artifacts: &AnalysisArtifacts,
         value: impl Fn(&Expression<'arena>) -> Option<T>,
     ) -> Self {
         let mut shape = Self::default();
@@ -92,7 +94,7 @@ impl<T: Default> CallShape<T> {
                     shape.invalid |= explicit_name;
                     if argument.ellipsis.is_some() {
                         unpacked = true;
-                        shape.unpack(argument.value, version, &value);
+                        shape.unpack(argument.value, version, artifacts, &value);
                     } else {
                         shape.invalid |= unpacked;
                     }
@@ -106,9 +108,10 @@ impl<T: Default> CallShape<T> {
         &mut self,
         expression: &Expression<'arena>,
         version: PHPVersion,
+        artifacts: &AnalysisArtifacts,
         value: &impl Fn(&Expression<'arena>) -> Option<T>,
     ) {
-        let Some(array) = LiteralArray::read(expression, version) else {
+        let Some(array) = LiteralArray::read(expression, version, artifacts) else {
             self.invalid = true;
             return;
         };
@@ -192,7 +195,11 @@ struct LiteralArray<'arena> {
 }
 
 impl<'arena> LiteralArray<'arena> {
-    fn read(expression: &Expression<'arena>, version: PHPVersion) -> Option<Self> {
+    fn read(
+        expression: &Expression<'arena>,
+        version: PHPVersion,
+        artifacts: &AnalysisArtifacts,
+    ) -> Option<Self> {
         let mut array = Self::default();
         let elements = match expression.unparenthesized() {
             Expression::Array(array) => &array.elements,
@@ -225,8 +232,36 @@ impl<'arena> LiteralArray<'arena> {
                     } else if let Some(index) = integer_key(pair.key) {
                         index
                     } else {
-                        array.uncertain = true;
-                        continue;
+                        // Mago stores the expression type before PHP coerces array keys.
+                        let Some(ty) = artifacts
+                            .get_expression_type(pair.key.unparenthesized())
+                            .filter(|ty| !ty.possibly_undefined())
+                        else {
+                            array.uncertain = true;
+                            continue;
+                        };
+                        match ty.get_single_array_key() {
+                            Some(ArrayKey::Integer(index)) => index,
+                            Some(ArrayKey::String(name)) => {
+                                array.insert_name(name.as_bytes().to_vec(), pair.value);
+                                continue;
+                            }
+                            None if ty.is_null() => {
+                                array.insert_name(Vec::new(), pair.value);
+                                continue;
+                            }
+                            None if ty.is_true() => 1,
+                            None if ty.is_false() => 0,
+                            None if let Some(index) =
+                                ty.get_single_literal_float_value().and_then(float_key) =>
+                            {
+                                index
+                            }
+                            _ => {
+                                array.uncertain = true;
+                                continue;
+                            }
+                        }
                     };
                     if let Some(&slot) = array.indices.get(&index) {
                         array.positions[slot] = pair.value;
@@ -246,7 +281,7 @@ impl<'arena> LiteralArray<'arena> {
                     if version < PHPVersion::PHP74 {
                         return None;
                     }
-                    let nested = Self::read(item.value, version)?;
+                    let nested = Self::read(item.value, version, artifacts)?;
                     if !nested.named.is_empty() && version < PHPVersion::PHP81 {
                         return None;
                     }
@@ -285,12 +320,14 @@ impl<'arena> LiteralArray<'arena> {
     }
 }
 
+fn float_key(value: f64) -> Option<i64> {
+    (value.abs() < i64::MAX as f64).then_some(value as i64)
+}
+
 fn integer_key(expression: &Expression<'_>) -> Option<i64> {
     match expression.unparenthesized() {
         Expression::Literal(Literal::Integer(integer)) => i64::try_from(integer.value?).ok(),
-        Expression::Literal(Literal::Float(float)) if float.value.0.abs() < i64::MAX as f64 => {
-            Some(float.value.0 as i64)
-        }
+        Expression::Literal(Literal::Float(float)) => float_key(float.value.0),
         Expression::Literal(Literal::True(_)) => Some(1),
         Expression::Literal(Literal::False(_)) => Some(0),
         Expression::UnaryPrefix(op) => match op.operator {
@@ -371,13 +408,14 @@ impl EventOrigins {
         &mut self,
         path: &str,
         call: &Call<'arena>,
+        artifacts: &AnalysisArtifacts,
         string_value: impl Fn(&Expression<'arena>) -> Option<String>,
     ) {
         let args = call.get_argument_list();
         if !matches!(call, Call::Function(_)) && positional(args).count() != args.arguments.len() {
             self.non_positional_calls.insert(
                 locator(path, call.span()),
-                CallShape::from_arguments(args, self.version, string_value),
+                CallShape::from_arguments(args, self.version, artifacts, string_value),
             );
         }
     }
@@ -386,6 +424,7 @@ impl EventOrigins {
         &mut self,
         identity: &Identity,
         method: &Method<'_>,
+        artifacts: &AnalysisArtifacts,
         names: &ResolvedNames<'_>,
         metadata: &CodebaseMetadata,
         path: &str,
@@ -534,7 +573,8 @@ impl EventOrigins {
             position(name)
         };
         let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
-        let constructor_shape = CallShape::from_arguments(arguments, self.version, forwarded);
+        let constructor_shape =
+            CallShape::from_arguments(arguments, self.version, artifacts, forwarded);
 
         let mut dispatches = Vec::new();
         for statement in statements {

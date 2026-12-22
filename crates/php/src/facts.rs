@@ -493,7 +493,8 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 .and_then(|bytes| str::from_utf8(bytes).ok())
                 .map(str::to_owned)
         };
-        self.origins.record_call(self.path, call, string_value);
+        self.origins
+            .record_call(self.path, call, artifacts, string_value);
         // The invocation is recorded first, before any derived dispatch edge.
         self.evidence.occurrences[occurrence_index].call_arguments = call
             .get_argument_list()
@@ -509,14 +510,20 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             .collect();
     }
 
-    fn walk_in_method(&mut self, method: &'ast Method<'arena>, _: &mut &AnalysisArtifacts) {
+    fn walk_in_method(&mut self, method: &'ast Method<'arena>, artifacts: &mut &AnalysisArtifacts) {
         if let Some((_, _, identity)) = self
             .scopes
             .iter()
             .find(|(_, name, identity)| *name == method.name.span && identity.kind == Kind::Method)
         {
-            self.origins
-                .record_method(identity, method, self.names, self.metadata, self.path);
+            self.origins.record_method(
+                identity,
+                method,
+                artifacts,
+                self.names,
+                self.metadata,
+                self.path,
+            );
         }
     }
 

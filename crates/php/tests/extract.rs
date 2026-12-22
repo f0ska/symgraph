@@ -368,6 +368,8 @@ class ConcreteDispatcher implements EventDispatcherInterface {
     public function dispatch(object $event, ?string $eventName = null): object { return $event; }
 }
 final class Publisher {
+    private const CATEGORY = 'category';
+    private const EMPTY_KEY = null;
     public function __construct(
         private ConcreteDispatcher $dispatcher,
         private readonly EventDispatcherInterface $configured,
@@ -664,11 +666,32 @@ function emit(Publisher $publisher, string $key): void {
         "...[...['category' => $type, 'action' => $verb, 'unused' => $unused, null => 'old'], '' => 'new']",
     );
     assert_eq!(origin_total(), 4);
+    constructor(
+        "...['category' => $type, 'action' => $verb, 'unused' => $unused, self::EMPTY_KEY => 'old', '' => 'new']",
+    );
+    let null_key = origin_total();
     fs::write(&event_path, &event_source).unwrap();
+    constructor("$type, $verb, $unused");
+    fs::write(
+        &caller_path,
+        r#"<?php
+namespace Demo;
+function emit(Publisher $publisher): void {
+    $flag = true;
+    $offset = 1.0;
+    $publisher->publish(...['changed', 'Other', $flag => 'Item', 'ok']);
+    $publisher->publish(...['changed', 'Other', $offset => 'Item', 'ok']);
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!((null_key, origin_total()), (4, 3));
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
     $known = 'Item';
+    $key = 'type';
+    $index = 1;
     $publisher->publish(required: $unknown, type: $known, verb: 'changed');
     $publisher->publish('changed', required: $unknown, type: 'Item');
     $publisher->publish('changed', 'Item', ...[], required: 'ok');
@@ -682,6 +705,11 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     $publisher->publish(...[...array(...[9 => 'changed', 4 => 'Item']), 'ok']);
     $publisher->publish(...['verb' => 'old', ...['type' => 'Item', 'verb' => 'changed'], 'required' => 'ok']);
     $publisher->publish(...[...['changed', 'Other'], 1 => 'Item', ...['ok']]);
+    $publisher->publish(...[$key => 'Item', 'verb' => 'changed', 'required' => $unknown]);
+    $publisher->publish(...['changed', 'Other', $index => 'Item', 'ok']);
+    $publisher->publish(...['changed', ...[('ty' . 'pe') => 'Item', 'required' => 'ok']]);
+    $publisher->publish(...['changed', 'Item', 'ok', ($unknown ? 'type' : 'unused') => 'Other']);
+    $publisher->publish(...['changed', 'Item', 'ok', $key => 'Other']);
     $publisher->publish(...[...['verb' => 'changed', 'type' => 'Item'], 'verb' => 'other', 'required' => 'ok']);
     $publisher->publish(...['verb' => 'changed', ...['Item', 'ok']]);
     $publisher->publish(...['changed', 'Item', ...$extra]);
@@ -699,26 +727,34 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
 "#;
     fs::write(&caller_path, named_calls).unwrap();
     for (arguments, total) in [
-        ("$type, $verb, $unused", 14),
-        ("unused: $unused, action: $verb, category: $type", 14),
-        ("$type, unused: $unused, action: $verb", 14),
-        ("...[$type, $verb, $unused]", 14),
-        ("...[...[$type, ...[$verb]], $unused]", 14),
+        ("$type, $verb, $unused", 17),
+        ("unused: $unused, action: $verb, category: $type", 17),
+        ("$type, unused: $unused, action: $verb", 17),
+        ("...[$type, $verb, $unused]", 17),
+        (
+            "...[...[self::CATEGORY => $type, ('act' . 'ion') => $verb], 'unused' => $unused]",
+            17,
+        ),
+        (
+            "...['category' => $type, 'action' => $verb, 'unused' => $unused, self::CATEGORY => $unused]",
+            1,
+        ),
+        ("...[...[$type, ...[$verb]], $unused]", 17),
         (
             "...['category' => $unused, ...['category' => $type, 'action' => $verb], 'unused' => $unused]",
-            14,
+            17,
         ),
-        ("...[...[$type, $verb, ($type = 'Other')]]", 14),
+        ("...[...[$type, $verb, ($type = 'Other')]]", 17),
         (
             "...[...['unused' => ($type = 'Other'), 'category' => $type, 'action' => $verb]]",
             1,
         ),
         (
             "...['action' => $verb, 'category' => $type, 'unused' => $unused]",
-            14,
+            17,
         ),
-        ("$type, ...array($verb), unused: $unused", 14),
-        ("...[$type, $verb, 'unused' => $unused]", 14),
+        ("$type, ...array($verb), unused: $unused", 17),
+        ("...[$type, $verb, 'unused' => $unused]", 17),
         (
             "...['category' => $type, 'action' => $verb, 'category' => $unused, 'unused' => $unused]",
             1,
@@ -744,8 +780,8 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
             .collect();
         assert_eq!(
             lines,
-            if total == 14 {
-                (5..=17).collect::<Vec<_>>()
+            if total == 17 {
+                (7..=22).collect::<Vec<_>>()
             } else {
                 vec![]
             },
