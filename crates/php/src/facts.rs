@@ -482,7 +482,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             ),
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         }
-        self.origins.record_call(self.path, call);
+        let string_value = |expression: &Expression<'_>| {
+            let value = match expression.unparenthesized() {
+                Expression::Literal(Literal::String(literal)) => literal.value,
+                _ => artifacts
+                    .get_expression_type(expression.unparenthesized())
+                    .and_then(|ty| ty.get_single_literal_string_value()),
+            };
+            value
+                .and_then(|bytes| str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+        };
+        self.origins.record_call(self.path, call, string_value);
         // The invocation is recorded first, before any derived dispatch edge.
         self.evidence.occurrences[occurrence_index].call_arguments = call
             .get_argument_list()
@@ -494,17 +505,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 }
                 _ => None,
             })
-            .map(|expression| {
-                let value = match expression.unparenthesized() {
-                    Expression::Literal(Literal::String(literal)) => literal.value,
-                    _ => artifacts
-                        .get_expression_type(expression.unparenthesized())
-                        .and_then(|ty| ty.get_single_literal_string_value()),
-                };
-                value
-                    .and_then(|bytes| str::from_utf8(bytes).ok())
-                    .map(str::to_owned)
-            })
+            .map(string_value)
             .collect();
     }
 

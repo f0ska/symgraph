@@ -27,12 +27,12 @@ final class WiredDispatch
 
     public function throughWrapper(): void
     {
-        $this->dispatchNamed('named');
+        $this->dispatchNamed(name: 'named');
     }
 
     private function dispatchNamed(string $name): void
     {
-        $event = new Event($name);
+        $event = new Event(name: $name);
         $this->separate->dispatch($event, $event->key());
         $this->default->dispatch($event, $event->key());
     }

@@ -554,6 +554,123 @@ final class Notice {
             .unwrap()
             .total
     };
+    let caller_path = project.0.join("src/app.php");
+    let constructor = |arguments: &str| {
+        fs::write(
+            &publisher_path,
+            publisher_source.replace(
+                "new Notice($type, $verb, $unused)",
+                &format!("new Notice({arguments})"),
+            ),
+        )
+        .unwrap();
+    };
+    constructor("$type, $verb, ...[], unused: $unused");
+    let unpacked = origin_total();
+    constructor("unused: ($type = 'Other'), category: $type, action: $verb");
+    let reassigned = origin_total();
+    constructor("category: $type, action: $verb");
+    fs::write(
+        &event_path,
+        event_source.replace(
+            "string $category, string $action, string $unused",
+            "string $unused = '', string $category, string $action",
+        ),
+    )
+    .unwrap();
+    let platform_totals = ["8.0.0", "8.1.0"].map(|version| {
+        fs::write(
+            project.0.join("composer.json"),
+            format!(r#"{{"config":{{"platform":{{"php":"{version}"}}}}}}"#),
+        )
+        .unwrap();
+        origin_total()
+    });
+    assert_eq!((unpacked, reassigned, platform_totals), (4, 1, [4, 1]));
+    constructor("$unused . 'suffix', $type, $verb");
+    let concatenated = origin_total();
+    fs::write(&event_path, &event_source).unwrap();
+    constructor("$type, $verb, $unused");
+    fs::write(
+        &caller_path,
+        r#"<?php
+namespace Demo;
+function emit(Publisher $publisher): void {
+    $publisher->publish(...['verb' => 'other', 'required' => 'ok'], verb: 'changed', type: 'Item');
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!((concatenated, origin_total()), (4, 1));
+    fs::write(&caller_path, callers).unwrap();
+    fs::write(
+        project.0.join("src/renamer.php"),
+        r#"<?php
+namespace Demo;
+class Renamer {
+    public string $label = 'ok';
+    public function __construct(string &$value) { $value = 'Other'; }
+}
+"#,
+    )
+    .unwrap();
+    let spread_and_mutation = [
+        "...['unused' => 'old', 'unused' => 'ok'], category: $type, action: $verb",
+        "...[0 => 'Other'], category: $type, action: $verb, unused: $unused",
+        "unused: (new class($type) extends Renamer {})->label, category: $type, action: $verb",
+    ]
+    .map(|arguments| {
+        constructor(arguments);
+        origin_total()
+    });
+    assert_eq!(spread_and_mutation, [4, 1, 1]);
+    let named_calls = r#"<?php
+namespace Demo;
+function emit(Publisher $publisher, string $unknown): void {
+    $known = 'Item';
+    $publisher->publish(required: $unknown, type: $known, verb: 'changed');
+    $publisher->publish('changed', required: $unknown, type: 'Item');
+    $publisher->publish('changed', 'Item', ...[], required: 'ok');
+    $publisher->publish(type: 'Item', verb: 'changed');
+    $publisher->publish(required: 'ok', type: $unknown, verb: 'changed');
+    $publisher->publish('changed', 'Item', required: 'ok', typo: 'bad');
+    $publisher->publish('changed', type: 'Item', verb: 'other', required: 'ok');
+}
+"#;
+    fs::write(&caller_path, named_calls).unwrap();
+    for (arguments, total) in [
+        ("$type, $verb, $unused", 4),
+        ("unused: $unused, action: $verb, category: $type", 4),
+        ("$type, unused: $unused, action: $verb", 4),
+        ("category: $type, action: $verb", 1),
+        ("category: $type, Action: $verb, unused: $unused", 1),
+    ] {
+        constructor(arguments);
+        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let answer = graph
+            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .unwrap();
+        assert_eq!(answer.total, total, "{arguments}");
+        let lines: Vec<_> = answer
+            .occurrences
+            .iter()
+            .filter(|o| o.source.name == "Demo\\emit")
+            .map(|o| {
+                let Locator::Php { start, .. } = o.locator else {
+                    panic!("expected PHP call")
+                };
+                named_calls[..*start as usize].lines().count()
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            if total == 4 { vec![5, 6, 7] } else { vec![] },
+            "{arguments}"
+        );
+    }
+    fs::write(&caller_path, callers).unwrap();
+    fs::write(&publisher_path, &publisher_source).unwrap();
+
     fs::write(
         &event_path,
         event_source.replace(

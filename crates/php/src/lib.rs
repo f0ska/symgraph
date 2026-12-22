@@ -105,7 +105,7 @@ pub fn extract_with_wiring(
 
     let mut evidence = Evidence::default();
     let scopes = facts::declarations(&metadata, &paths, &mut evidence);
-    let mut origins = event_origins::EventOrigins::default();
+    let mut origins = event_origins::EventOrigins::new(version);
     let plugins = PluginRegistry::with_library_providers();
     let bindings = di::Bindings::new(&metadata, wiring, clone_overrides);
     for file in application {

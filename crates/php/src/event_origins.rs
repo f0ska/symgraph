@@ -1,20 +1,21 @@
-//! Build-local summaries for event names computed from a wrapper's positional arguments.
+//! Build-local summaries for event names computed from a wrapper's arguments.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_codex::metadata::CodebaseMetadata;
 use mago_names::ResolvedNames;
+use mago_php_version::PHPVersion;
 use mago_span::HasSpan;
 use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
 use crate::{facts::dispatch_arguments, locator};
 
-#[derive(Default)]
 pub(crate) struct EventOrigins {
+    version: PHPVersion,
     methods: BTreeMap<String, MethodSummary>,
     wrappers: Vec<Vec<Wrapper>>,
-    non_positional_calls: BTreeMap<Locator, CallShape>,
+    non_positional_calls: BTreeMap<Locator, CallShape<String>>,
 }
 
 #[derive(Default)]
@@ -23,7 +24,7 @@ struct MethodSummary {
     key: Option<KeyExpression>,
     constructor_slots: BTreeMap<Vec<u8>, usize>,
     effects: PropertyEffects,
-    required: Vec<(usize, Vec<u8>)>,
+    signature: Signature,
 }
 
 struct KeyExpression {
@@ -42,46 +43,210 @@ struct Wrapper {
     event_class: String,
     key_method: String,
     constructor_arguments: Vec<Option<usize>>,
-    constructor_shape: CallShape,
+    constructor_shape: CallShape<usize>,
 }
 
+#[derive(Default)]
+struct Signature {
+    names: Vec<Vec<u8>>,
+    required: Vec<usize>,
+    variadic: bool,
+}
+
+// Named values are build-local. The graph's callers filter still sees only the
+// positional prefix, independent of which candidate method is being examined.
 #[derive(Clone, Default)]
-struct CallShape {
-    named: BTreeSet<Vec<u8>>,
+struct CallShape<T> {
+    named: BTreeMap<Vec<u8>, Option<T>>,
     unpacked: bool,
+    named_after_unpack: bool,
+    unknown_unpack: bool,
+    unpacked_positions: usize,
+    invalid: bool,
 }
 
-impl CallShape {
-    fn from_arguments(arguments: &ArgumentList<'_>) -> Self {
+impl<T: Default> CallShape<T> {
+    fn from_arguments<'arena>(
+        arguments: &ArgumentList<'arena>,
+        value: impl Fn(&Expression<'arena>) -> Option<T>,
+    ) -> Self {
         let mut shape = Self::default();
+        let mut explicit_name = false;
         for argument in &arguments.arguments {
             match argument {
                 Argument::Named(argument) => {
-                    let mut name = Vec::with_capacity(argument.name.value.len() + 1);
-                    name.push(b'$');
-                    name.extend_from_slice(argument.name.value);
-                    shape.named.insert(name);
+                    explicit_name = true;
+                    shape.named_after_unpack |= shape.unpacked;
+                    let previous = shape
+                        .named
+                        .insert(argument.name.value.to_vec(), value(argument.value));
+                    shape.invalid |= previous.is_some();
                 }
-                Argument::Positional(argument) => shape.unpacked |= argument.ellipsis.is_some(),
+                Argument::Positional(argument) => {
+                    shape.invalid |= explicit_name;
+                    if argument.ellipsis.is_some() {
+                        shape.unpacked = true;
+                        shape.unpack(argument.value);
+                    } else {
+                        shape.invalid |= shape.unpacked;
+                    }
+                }
             }
         }
         shape
     }
 
-    fn supplies(&self, positional: usize, required: &[(usize, Vec<u8>)]) -> bool {
-        self.unpacked
-            || required
-                .iter()
-                .all(|(index, name)| *index < positional || self.named.contains(name))
+    // Literal array keys can prove a collision even when the unpacked
+    // values themselves are outside the forwarding model.
+    fn unpack(&mut self, expression: &Expression<'_>) {
+        let elements = match expression.unparenthesized() {
+            Expression::Array(array) => &array.elements,
+            Expression::LegacyArray(array) => &array.elements,
+            _ => {
+                self.unknown_unpack = true;
+                return;
+            }
+        };
+        // Repeated keys overwrite within an array, but collide across arguments.
+        let mut names = BTreeSet::new();
+        let mut indices = BTreeSet::new();
+        let mut next = 0;
+        for element in elements {
+            let index = match element {
+                ArrayElement::Value(_) => Some(next),
+                ArrayElement::KeyValue(pair) if let Some(key) = literal(pair.key) => {
+                    if let Ok(index) = key.parse::<i64>()
+                        && index.to_string() == key
+                    {
+                        Some(index)
+                    } else {
+                        let name = key.into_bytes();
+                        if names.insert(name.clone()) {
+                            self.invalid |= self.named.insert(name, None).is_some();
+                        }
+                        continue;
+                    }
+                }
+                ArrayElement::KeyValue(pair)
+                    if let Expression::Literal(Literal::Integer(integer)) =
+                        pair.key.unparenthesized() =>
+                {
+                    integer.value.and_then(|value| i64::try_from(value).ok())
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                if indices.insert(index) {
+                    self.invalid |= !self.named.is_empty();
+                    self.unpacked_positions += 1;
+                    next = next.max(index.saturating_add(1));
+                }
+            } else {
+                self.unknown_unpack = true;
+            }
+        }
+    }
+
+    fn bind<'a>(
+        &'a self,
+        positional: &'a [Option<T>],
+        signature: &Signature,
+        version: PHPVersion,
+    ) -> Option<Vec<Option<&'a T>>> {
+        if self.invalid
+            || (!self.named.is_empty()
+                && (version < PHPVersion::PHP80
+                    || (self.named_after_unpack && version < PHPVersion::PHP81)))
+        {
+            return None;
+        }
+        let mut slots: Vec<_> = positional.iter().map(Option::as_ref).collect();
+        let prefix = positional.len() + self.unpacked_positions;
+        // An unknown expression still supplies a required argument.
+        if !self.unknown_unpack
+            && signature.required.iter().any(|&index| {
+                index >= prefix
+                    && !signature
+                        .names
+                        .get(index)
+                        .is_some_and(|name| self.named.contains_key(name))
+            })
+        {
+            return None;
+        }
+        for (name, value) in &self.named {
+            let Some(index) = signature.names.iter().position(|param| param == name) else {
+                if signature.variadic {
+                    continue;
+                }
+                return None;
+            };
+            if index < prefix {
+                return None;
+            }
+            if index >= slots.len() {
+                slots.resize(index + 1, None);
+            }
+            slots[index] = value.as_ref();
+        }
+        Some(slots)
+    }
+}
+
+#[derive(Default)]
+struct ArgumentEffects {
+    variables: BTreeSet<Vec<u8>>,
+    may_write: bool,
+    dynamic: bool,
+}
+
+impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ArgumentEffects {
+    fn walk_in_expression(&mut self, expression: &'ast Expression<'arena>, _: &mut ()) {
+        match expression {
+            Expression::Variable(Variable::Direct(var)) => {
+                self.variables.insert(var.name.to_vec());
+            }
+            Expression::Variable(_) | Expression::Construct(_) => self.dynamic = true,
+            _ => {}
+        }
+        self.may_write |= match expression {
+            Expression::UnaryPrefix(op) => matches!(
+                op.operator,
+                UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)
+            ),
+            Expression::Assignment(_)
+            | Expression::UnaryPostfix(_)
+            | Expression::Call(_)
+            | Expression::Instantiation(_)
+            | Expression::AnonymousClass(_)
+            | Expression::Construct(_) => true,
+            _ => false,
+        };
     }
 }
 
 impl EventOrigins {
-    pub(crate) fn record_call(&mut self, path: &str, call: &Call<'_>) {
+    pub(crate) fn new(version: PHPVersion) -> Self {
+        Self {
+            version,
+            methods: BTreeMap::new(),
+            wrappers: Vec::new(),
+            non_positional_calls: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn record_call<'arena>(
+        &mut self,
+        path: &str,
+        call: &Call<'arena>,
+        string_value: impl Fn(&Expression<'arena>) -> Option<String>,
+    ) {
         let args = call.get_argument_list();
         if !matches!(call, Call::Function(_)) && positional(args).count() != args.arguments.len() {
-            self.non_positional_calls
-                .insert(locator(path, call.span()), CallShape::from_arguments(args));
+            self.non_positional_calls.insert(
+                locator(path, call.span()),
+                CallShape::from_arguments(args, string_value),
+            );
         }
     }
 
@@ -97,19 +262,42 @@ impl EventOrigins {
             return;
         };
         let parameters: Vec<_> = method.parameter_list.parameters.iter().collect();
-        let position = |name| {
+        let position = |name: &[u8]| {
             parameters.iter().position(|param| {
                 param.variable.name == name && param.ampersand.is_none() && param.ellipsis.is_none()
             })
         };
 
         let mut summary = MethodSummary {
-            required: parameters
-                .iter()
-                .enumerate()
-                .filter(|(_, param)| param.default_value.is_none() && param.ellipsis.is_none())
-                .map(|(index, param)| (index, param.variable.name.to_vec()))
-                .collect(),
+            signature: Signature {
+                names: parameters
+                    .iter()
+                    .take_while(|p| p.ellipsis.is_none())
+                    .map(|p| {
+                        p.variable
+                            .name
+                            .strip_prefix(b"$")
+                            .unwrap_or(p.variable.name)
+                            .to_vec()
+                    })
+                    .collect(),
+                required: {
+                    let mut required: Vec<_> = parameters
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.default_value.is_none() && p.ellipsis.is_none())
+                        .map(|(index, _)| index)
+                        .collect();
+                    // PHP 8.0 allows named calls to skip defaults before required parameters.
+                    if self.version >= PHPVersion::PHP81
+                        && let Some(&last) = required.last()
+                    {
+                        required = (0..=last).collect();
+                    }
+                    required
+                },
+                variadic: parameters.last().is_some_and(|p| p.ellipsis.is_some()),
+            },
             ..MethodSummary::default()
         };
         if parameters.is_empty()
@@ -176,9 +364,43 @@ impl EventOrigins {
         let Some(arguments) = &new.argument_list else {
             return;
         };
-        let constructor_arguments: Vec<_> = positional(arguments)
-            .map(|value| variable(value).and_then(position))
-            .collect();
+        // Only invalidate later reads of parameters that an earlier
+        // argument could have written, regardless of named binding order.
+        let mut writes = BTreeMap::new();
+        let mut dynamic_write = None;
+        for argument in &arguments.arguments {
+            let value = match argument {
+                Argument::Named(arg) => arg.value,
+                Argument::Positional(arg) => arg.value,
+            };
+            if variable(value).is_some() {
+                continue;
+            }
+            let mut effects = ArgumentEffects::default();
+            effects.walk_expression(value, &mut ());
+            if effects.may_write {
+                let offset = value.span().start.offset;
+                if effects.dynamic {
+                    dynamic_write = Some(offset);
+                    break;
+                }
+                for name in effects.variables {
+                    writes.entry(name).or_insert(offset);
+                }
+            }
+        }
+        let forwarded = |value: &Expression<'_>| {
+            let name = variable(value)?;
+            let offset = value.span().start.offset;
+            if dynamic_write.is_some_and(|start| start < offset)
+                || writes.get(name).is_some_and(|&start| start < offset)
+            {
+                return None;
+            }
+            position(name)
+        };
+        let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
+        let constructor_shape = CallShape::from_arguments(arguments, forwarded);
 
         let mut dispatches = Vec::new();
         for statement in statements {
@@ -195,7 +417,7 @@ impl EventOrigins {
                     .to_ascii_lowercase(),
                 key_method,
                 constructor_arguments: constructor_arguments.clone(),
-                constructor_shape: CallShape::from_arguments(arguments),
+                constructor_shape: constructor_shape.clone(),
             });
         }
         if !dispatches.is_empty() {
@@ -243,21 +465,22 @@ impl EventOrigins {
                 else {
                     continue;
                 };
-                let required = &self.methods[&target.identity.name.to_ascii_lowercase()].required;
+                let signature = &self.methods[&target.identity.name.to_ascii_lowercase()].signature;
                 let shape = self
                     .non_positional_calls
                     .get(&call.locator)
                     .unwrap_or(&positional_only);
-                if !shape.supplies(call.call_arguments.len(), required) {
+                let Some(arguments) = shape.bind(&call.call_arguments, signature, self.version)
+                else {
                     continue;
-                }
+                };
                 for (wrapper, key, details) in wrappers {
                     let Some(parts) = key
                         .parts
                         .iter()
                         .map(|part| match part {
                             BoundPart::Literal(string) => Some(*string),
-                            BoundPart::Slot(index) => call.call_arguments.get(*index)?.as_deref(),
+                            BoundPart::Slot(index) => arguments.get(*index)?.map(String::as_str),
                         })
                         .collect::<Option<Vec<_>>>()
                     else {
@@ -308,12 +531,11 @@ impl EventOrigins {
     fn bind_key<'a>(&'a self, wrapper: &Wrapper) -> Option<BoundKey<'a>> {
         let class = &wrapper.event_class;
         let constructor = self.methods.get(&format!("{class}::__construct"))?;
-        if !wrapper
-            .constructor_shape
-            .supplies(wrapper.constructor_arguments.len(), &constructor.required)
-        {
-            return None;
-        }
+        let arguments = wrapper.constructor_shape.bind(
+            &wrapper.constructor_arguments,
+            &constructor.signature,
+            self.version,
+        )?;
         let key = self
             .methods
             .get(&format!("{class}::{}", wrapper.key_method))?
@@ -341,9 +563,7 @@ impl EventOrigins {
                         return None;
                     }
                     let ctor_slot = *constructor.constructor_slots.get(prop)?;
-                    Some(BoundPart::Slot(
-                        (*wrapper.constructor_arguments.get(ctor_slot)?)?,
-                    ))
+                    Some(BoundPart::Slot(arguments.get(ctor_slot)?.copied()?))
                 }
             })
             .collect::<Option<_>>()?;
