@@ -11,8 +11,9 @@ use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
 use crate::{
-    event_origins::EventOrigins, locator, method_references::MethodReferences,
-    syntax::dispatch_arguments,
+    event_origins::{DispatchArguments, DispatchSignature, EventOrigins, dispatch_arguments},
+    locator,
+    method_references::MethodReferences,
 };
 
 pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
@@ -283,35 +284,14 @@ impl FileFacts<'_, '_> {
                 di_supported: false,
             });
             is_dispatch |= instance_call.is_some() && dispatcher_contract(self.metadata, reference);
-            if let Some((object, _, _)) = instance_call
-                && !reference.static_access
-                && !exact_construction(object)
-                && !self
-                    .metadata
-                    .get_class_like(reference.receiver_class.as_ref())
-                    .is_some_and(|class| class.flags.is_final())
-            {
-                let receiver = reference.receiver_class;
-                let selector = reference.method.get_method_name();
-                for child in self.metadata.get_all_descendants(receiver.as_ref()) {
-                    if let Some(declaring) = self
-                        .metadata
-                        .get_declaring_method_class(child.as_ref(), selector.as_ref())
-                    {
-                        let method = MethodIdentifier::new(declaring, selector);
-                        if method != reference.method
-                            && !self
-                                .metadata
-                                .method_is_abstract(child.as_ref(), selector.as_ref())
-                        {
-                            targets.push(Target {
-                                identity: method_identity(self.metadata, method),
-                                resolution: Resolution::Possible,
-                                role: Some(Role::Candidate),
-                                di_supported: false,
-                            });
-                        }
-                    }
+            if let Some((object, _, _)) = instance_call {
+                for method in method_overrides(self.metadata, reference, object) {
+                    targets.push(Target {
+                        identity: method_identity(self.metadata, method),
+                        resolution: Resolution::Possible,
+                        role: Some(Role::Candidate),
+                        di_supported: false,
+                    });
                 }
             }
         }
@@ -322,35 +302,48 @@ impl FileFacts<'_, '_> {
             Some(Kind::Method),
             None,
         );
-        if is_dispatch && let Some((_, args, artifacts)) = instance_call {
-            self.dispatch(span, args, artifacts);
+        if is_dispatch && let Some((object, args, artifacts)) = instance_call {
+            let binding = dispatch_arguments(args, self.origins.version(), artifacts, || {
+                dispatch_signature(self.metadata, references, object, self.origins.version())
+            });
+            self.dispatch(span, binding, artifacts);
         }
     }
 
-    fn dispatch(&mut self, span: Span, args: &ArgumentList<'_>, artifacts: &AnalysisArtifacts) {
-        let (event, name, unpacked) = dispatch_arguments(args);
+    fn dispatch(
+        &mut self,
+        span: Span,
+        binding: Option<DispatchArguments<'_>>,
+        artifacts: &AnalysisArtifacts,
+    ) {
+        let (event, name) = binding.unwrap_or_default();
+        let expression_type = |expression: &Expression<'_>| {
+            artifacts
+                .get_expression_type(expression)
+                .or_else(|| artifacts.get_expression_type(expression.unparenthesized()))
+        };
         let explicit_name = name.filter(|name| {
             !matches!(
                 name.unparenthesized(),
                 Expression::Literal(Literal::Null(_))
-            ) && !artifacts
-                .get_expression_type(name)
-                .is_some_and(|ty| ty.is_null())
+            ) && !expression_type(name).is_some_and(|ty| ty.is_null() && !ty.possibly_undefined())
         });
-        let names = match (unpacked, explicit_name) {
-            (true, _) => Vec::new(),
-            (false, None) => event
+        let names: Vec<_> = match explicit_name {
+            None => event
                 .into_iter()
                 .flat_map(|event| {
                     self.editor
                         .expression_classes
                         .iter()
-                        .filter(move |row| row.span == event.span().to_offset_tuple())
+                        .filter(move |row| {
+                            row.span == event.span().to_offset_tuple()
+                                || row.span == event.unparenthesized().span().to_offset_tuple()
+                        })
                         .flat_map(|row| row.classes.iter().map(ToString::to_string))
                 })
                 .collect(),
-            (false, Some(name)) => {
-                let inferred = artifacts.get_expression_type(name);
+            Some(name) => {
+                let inferred = expression_type(name);
                 let class_name = inferred.and_then(|ty| ty.get_single_class_string_value());
                 let literal = match name.unparenthesized() {
                     Expression::Literal(Literal::String(string)) => string.value,
@@ -392,6 +385,81 @@ pub(crate) fn function_candidates<'arena>(
     let name = names.resolve(identifier).unwrap_or(raw);
     let fallback = (!names.is_imported(identifier) && !raw.contains(&b'\\')).then_some(raw);
     std::iter::once(name).chain(fallback)
+}
+
+fn method_overrides(
+    metadata: &CodebaseMetadata,
+    reference: &MethodReference,
+    object: &Expression<'_>,
+) -> Vec<MethodIdentifier> {
+    let receiver = reference.receiver_class;
+    if reference.static_access
+        || exact_construction(object)
+        || metadata
+            .get_class_like(receiver.as_ref())
+            .is_some_and(|class| class.flags.is_final())
+    {
+        return Vec::new();
+    }
+    let selector = reference.method.get_method_name();
+    metadata
+        .get_all_descendants(receiver.as_ref())
+        .into_iter()
+        .filter_map(|child| {
+            let declaring =
+                metadata.get_declaring_method_class(child.as_ref(), selector.as_ref())?;
+            let method = MethodIdentifier::new(declaring, selector);
+            (method != reference.method
+                && !metadata.method_is_abstract(child.as_ref(), selector.as_ref()))
+            .then_some(method)
+        })
+        .collect()
+}
+
+pub(super) fn dispatch_signature(
+    metadata: &CodebaseMetadata,
+    references: &[&MethodReference],
+    object: &Expression<'_>,
+    version: mago_php_version::PHPVersion,
+) -> Option<Vec<DispatchSignature>> {
+    if references.is_empty() {
+        return None;
+    }
+    let mut signatures = Vec::new();
+    for reference in references {
+        if reference.magic || reference.uncertain || reference.declaration.is_none() {
+            return None;
+        }
+        for method in
+            std::iter::once(reference.method).chain(method_overrides(metadata, reference, object))
+        {
+            let parameters = &metadata.get_method_by_id(&method)?.parameters;
+            let fixed: Vec<_> = parameters
+                .iter()
+                .take_while(|parameter| !parameter.flags.is_variadic())
+                .collect();
+            let names = fixed
+                .iter()
+                .map(|parameter| Some(parameter.name.0.as_ref().strip_prefix(b"$")?.to_vec()))
+                .collect::<Option<_>>()?;
+            signatures.push(DispatchSignature {
+                names,
+                event_optional: fixed
+                    .first()
+                    .is_some_and(|parameter| parameter.flags.has_default())
+                    && (version < mago_php_version::PHPVersion::PHP81
+                        || fixed.iter().all(|parameter| parameter.flags.has_default())),
+                name_defaults_to_null: fixed.get(1).is_some_and(|parameter| {
+                    parameter.flags.has_default()
+                        && parameter
+                            .default_type
+                            .as_ref()
+                            .is_some_and(|default| default.type_union.is_null())
+                }),
+            });
+        }
+    }
+    Some(signatures)
 }
 
 fn exact_construction(mut receiver: &Expression<'_>) -> bool {
@@ -479,7 +547,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 method,
                 artifacts,
                 self.names,
-                self.metadata,
+                (self.metadata, self.methods),
                 self.path,
             );
         }

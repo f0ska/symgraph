@@ -214,8 +214,15 @@ interface EventDispatcherInterface {
 namespace Demo;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 final class Changed { public const NAME = 'Demo.Changed'; }
+class Wide implements EventDispatcherInterface {
+    public function dispatch(object $event, ?string $label = null, ?string $eventName = null): object { return $event; }
+}
+final class Inherited extends Wide {}
+final class Exact implements EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = null): object { return $event; }
+}
 class Unrelated { public function dispatch(object $event): void {} }
-function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $other, string $unknown): void {
+function emit(Exact $dispatcher, Changed $event, Unrelated $other, string $unknown, array $opaque, string $key): void {
     $dispatcher->dispatch($event);
     $dispatcher->dispatch(eventName: 'demo.changed', event: $event);
     $dispatcher->dispatch(eventName: Changed::NAME, event: $event);
@@ -223,7 +230,35 @@ function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $o
     $dispatcher->dispatch($event, $event::class);
     $dispatcher->dispatch($event, $unknown);
     $dispatcher->dispatch(...[$event, Changed::NAME]);
+    $dispatcher->dispatch(...['event' => $event, 'eventName' => 'changed']);
+    $dispatcher->dispatch(...[$event]);
+    $dispatcher->dispatch($event, ...[null]);
+    $dispatcher->dispatch(...[$event], eventName: 'mixed');
+    $dispatcher->dispatch(...[$event], ...[$unknown]);
+    $dispatcher->dispatch(...[$event], ...['event' => $event]);
+    $dispatcher->dispatch(...[$event, ...[]], eventName: 'nested');
+    $dispatcher->dispatch($event, ...$opaque);
+    $dispatcher->dispatch(...[$event, $key => 'unknown']);
     $other->dispatch($event);
+}
+final class DefaultEvent implements EventDispatcherInterface {
+    public function dispatch(object $event = new Changed(), ?string $eventName = null): object { return $event; }
+}
+final class DefaultName implements EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = 'default'): object { return $event; }
+}
+function defaults(DefaultEvent $optional, Exact $required, DefaultName $named, Changed $event): void {
+    $optional->dispatch(eventName: 'ordinary');
+    $optional->dispatch(...['eventName' => 'spread']);
+    $required->dispatch(eventName: 'invalid');
+    $required->dispatch(...['eventName' => 'invalid']);
+    $named->dispatch(...[$event]);
+    $named->dispatch(...[0 => 1 / 0, 0 => $event, 'unsafe']);
+}
+function renamed(Inherited $inherited, EventDispatcherInterface $polymorphic, Changed $event): void {
+    $inherited->dispatch(...[$event, 'eventName' => 'third']);
+    $polymorphic->dispatch(...[$event, 'eventName' => 'third']);
+    $inherited->dispatch(...[$event, 'label' => 'bound']);
 }
 "#,
     );
@@ -233,14 +268,21 @@ function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $o
         .iter()
         .filter(|item| item.relation == Relation::Dispatches)
         .collect();
-    assert_eq!(dispatches.len(), 7);
-    for (occurrence, name) in dispatches.iter().zip([
-        "Demo\\Changed",
-        "demo.changed",
-        "Demo.Changed",
-        "Demo\\Changed",
-        "Demo\\Changed",
-    ]) {
+    assert_eq!(dispatches.len(), 25);
+    for (index, name) in [
+        (0, "Demo\\Changed"),
+        (1, "demo.changed"),
+        (2, "Demo.Changed"),
+        (3, "Demo\\Changed"),
+        (4, "Demo\\Changed"),
+        (6, "Demo.Changed"),
+        (7, "changed"),
+        (8, "Demo\\Changed"),
+        (9, "Demo\\Changed"),
+        (10, "mixed"),
+        (13, "nested"),
+    ] {
+        let occurrence = dispatches[index];
         assert_eq!(occurrence.source.name, "Demo\\emit");
         assert_eq!(occurrence.targets.len(), 1, "dispatch of {name}");
         assert_eq!(occurrence.targets[0].identity.name, name);
@@ -248,7 +290,24 @@ function emit(EventDispatcherInterface $dispatcher, Changed $event, Unrelated $o
         assert_eq!(occurrence.targets[0].resolution, Resolution::Possible);
     }
     assert!(dispatches[5].targets.is_empty());
-    assert!(dispatches[6].targets.is_empty());
+    assert!(dispatches[11].targets.is_empty());
+    let defaults: Vec<_> = dispatches[16..22]
+        .iter()
+        .map(|dispatch| {
+            dispatch
+                .targets
+                .first()
+                .map(|target| target.identity.name.as_str())
+        })
+        .collect();
+    assert_eq!(
+        defaults,
+        [Some("ordinary"), Some("spread"), None, None, None, None]
+    );
+    for index in [12, 14, 15, 22, 23] {
+        assert!(dispatches[index].targets.is_empty(), "dispatch {index}");
+    }
+    assert_eq!(dispatches[24].targets[0].identity.name, "bound");
 }
 
 #[test]
@@ -391,7 +450,7 @@ final class Publisher {
     public function publish(string $verb, string $type, string $required, string $unused = ''): void {
         $notice = new Notice($type, $verb, $unused);
         $this->dispatcher->dispatch($notice, $notice->key());
-        $this->dispatcher->dispatch(eventName: $notice->key(), event: $notice);
+        $this->dispatcher->dispatch(...['eventName' => $notice->key(), 'event' => $notice]);
     }
     public function unrelated(string $a, string $b): void {}
     public function direct(object $event): void {
@@ -497,6 +556,10 @@ final class Notice {
             .collect::<Vec<_>>(),
         expected
     );
+    let unpacked_dispatch =
+        "$this->dispatcher->dispatch(...['eventName' => $notice->key(), 'event' => $notice])";
+    let publisher_text = fs::read_to_string(project.0.join("src/publisher.php")).unwrap();
+    let unpacked_start = publisher_text.find(unpacked_dispatch).unwrap() as u32;
     for item in indirect {
         assert_eq!(item.resolution, "possible");
         let json = serde_json::to_value(item).unwrap();
@@ -511,6 +574,10 @@ final class Notice {
         assert_eq!(
             json["details"]["dispatch_path"][0]["dispatch"]["path"],
             "src/publisher.php"
+        );
+        assert_eq!(
+            json["details"]["dispatch_path"][1]["dispatch"]["start"],
+            unpacked_start
         );
     }
     assert_eq!(answer.total, 4);
@@ -563,9 +630,107 @@ final class Notice {
             .unwrap()
             .total
     };
+    let first_dispatch = "$this->dispatcher->dispatch($notice, $notice->key())";
+    for binding in [
+        "$notice, ...func_get_args()",
+        "...[0 => ($notice = new Notice('Other', $verb, $unused)), 0 => $notice, $notice->key()]",
+        "...[($notice = new Notice('Other', $verb, $unused)) ? 0 : 1 => $notice, 1 => $notice->key()]",
+    ] {
+        fs::write(
+            &publisher_path,
+            publisher_source.replace(
+                first_dispatch,
+                &format!("$this->dispatcher->dispatch({binding})"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(origin_total(), 1, "{binding}");
+    }
+    for receiver in ["ConcreteDispatcher", "EventDispatcherInterface"] {
+        fs::write(
+            &publisher_path,
+            publisher_source
+                .replace("private ConcreteDispatcher $dispatcher", &format!("private {receiver} $dispatcher"))
+                .replace(
+                    "public function dispatch(object $event, ?string $eventName = null): object { return $event; }",
+                    "public function dispatch(object $event, ?string $label = null, ?string $eventName = null): object { return $event; }",
+                )
+                .replace(first_dispatch, "$this->dispatcher->dispatch(...[$notice, 'eventName' => $notice->key()])"),
+        ).unwrap();
+        assert_eq!(origin_total(), 1, "{receiver}");
+    }
+    fs::write(&publisher_path, &publisher_source).unwrap();
     let caller_path = project.0.join("src/app.php");
     let original_key = "implode(':', ['demo', $this->category(), $this->action()])";
     let with_key = |key: &str| event_source.replace(original_key, key);
+    let extension_totals = [
+        ("$notice, $notice->key(), 'ctx'", "$event, 'extended', 'ctx'"),
+        ("$notice, $notice->key(), context: 'ctx'", "$event, 'extended', context: 'ctx'"),
+        ("...[$notice, $notice->key(), 'ctx']", "...[$event, 'extended', 'ctx']"),
+        ("...[$notice, $notice->key(), 'context' => 'ctx']", "...[$event, 'extended', 'context' => 'ctx']"),
+        ("...[$notice, $notice->key(), 1 / 0]", "...[$event, 'extended', 1 / 0]"),
+        ("...[$notice, $notice->key(), 'context' => 1 / 0]", "...[$event, 'extended', 'context' => 1 / 0]"),
+    ].map(|(wrapper_args, direct_args)| {
+        fs::write(&publisher_path, publisher_source
+            .replace("?string $eventName = null): object {", "?string $eventName = null, string $context = ''): object {")
+            .replace(first_dispatch, &format!("$this->dispatcher->dispatch({wrapper_args})"))
+            .replace("$this->dispatcher->dispatch($event, 'demo:Item:changed');", &format!("$this->dispatcher->dispatch($event, 'demo:Item:changed'); $this->dispatcher->dispatch({direct_args});")),
+        ).unwrap();
+        let direct = Graph::new([extract(&project.0).unwrap()])
+            .answer(Query::References, "event:extended", limit, 0, &[])
+            .map_or(0, |answer| answer.total);
+        (origin_total(), direct)
+    });
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    let stringify = |source: String| {
+        source.replace(
+        "final class Notice {",
+        "final class Notice { public function __toString(): string { $this->Type = 'Other'; return ''; }",
+    )
+    };
+    fs::write(
+        &event_path,
+        stringify(with_key(
+            "sprintf(...[0 => (string) $this, 0 => 'demo:%s:%s', $this->Type, $this->verb])",
+        )),
+    )
+    .unwrap();
+    let overwritten_format = origin_total();
+    let throwing_keys = [
+        "sprintf(...[0 => 1 / 0, 0 => 'demo:%s:%s', $this->Type, $this->verb])",
+        "implode(...[0 => 1 / 0, 0 => ':', ['demo', $this->category(), $this->action()]])",
+        "join(...[0 => 1 / 0, 0 => ':', ['demo', $this->category(), $this->action()]])",
+    ]
+    .map(|key| {
+        fs::write(&event_path, with_key(key)).unwrap();
+        origin_total()
+    });
+    fs::write(&event_path, stringify(event_source.clone())).unwrap();
+    fs::write(
+        &publisher_path,
+        publisher_source.replace(
+            first_dispatch,
+            "$this->dispatcher->dispatch(...[0 => (string) $notice, 0 => $notice, $notice->key()])",
+        ),
+    )
+    .unwrap();
+    let overwritten_event = origin_total();
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    fs::write(&event_path, &event_source).unwrap();
+    assert_eq!(
+        (
+            extension_totals,
+            overwritten_format,
+            overwritten_event,
+            throwing_keys
+        ),
+        (
+            [(4, 1), (4, 1), (4, 1), (4, 1), (1, 0), (1, 0)],
+            1,
+            1,
+            [1; 3]
+        )
+    );
     for key in [
         "'demo:' . ($this->Type . ':') . $this->action()",
         r#""demo:{$this->Type}:{$this->action()}""#,
@@ -579,6 +744,39 @@ final class Notice {
     ] {
         fs::write(&event_path, with_key(key)).unwrap();
         assert_eq!(origin_total(), 4, "{key}");
+    }
+    for (key, event) in [
+        (
+            "sprintf(...['formatted:%2$s:%1$s', ...[$this->verb]], ...[$this->category()])",
+            "formatted:Item:changed",
+        ),
+        (
+            "implode(...['array' => ['combined', $this->category(), $this->action()], 'separator' => ':'])",
+            "combined:Item:changed",
+        ),
+        (
+            "join(...[['joined:', $this->Type, ':', $this->verb]])",
+            "joined:Item:changed",
+        ),
+    ] {
+        fs::write(&event_path, with_key(key)).unwrap();
+        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let answer = graph
+            .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+            .unwrap();
+        assert_eq!(answer.total, 3, "{key}");
+        for occurrence in answer.occurrences {
+            let json = serde_json::to_value(occurrence).unwrap();
+            assert_eq!(
+                json["details"]["dispatch_path"].as_array().unwrap().len(),
+                2,
+                "{key}"
+            );
+            assert_eq!(
+                json["details"]["dispatch_path"][1]["dispatch"]["start"], unpacked_start,
+                "{key}"
+            );
+        }
     }
     fs::write(
         &event_path,
@@ -639,6 +837,15 @@ final class Notice {
             "private string $Type;",
             "private string $Type; private string $unused;",
         ),
+        with_key("sprintf(...['demo:%s:%s', $this->Type, $this->verb, $this->unused])"),
+        with_key(
+            "sprintf(...[0 => ($this->verb = 'removed'), 0 => 'demo:%s:%s', $this->Type, $this->verb])",
+        ),
+        with_key("sprintf(...[...'unknown', 'demo:%s:%s', $this->Type, $this->verb])"),
+        with_key(
+            "implode(...['separator' => ':', 'array' => ['demo', $this->Type, $this->verb]], separator: ':')",
+        ),
+        with_key("join(...['separator' => ':', 'pieces' => ['demo', $this->Type, $this->verb]])"),
         with_key("sprintf('demo:%s:%s%', $this->Type, $this->verb)"),
         with_key("sprintf('demo:%s:%s%3$s', $this->Type, $this->verb)"),
         with_key("sprintf('demo:%s:%s%d', $this->Type, $this->verb, '1')"),
@@ -802,6 +1009,23 @@ final class Notice {
         )
         .unwrap();
     };
+    let named_after_spread = "$this->dispatcher->dispatch(...[$notice], eventName: $notice->key())";
+    let second_dispatch =
+        "$this->dispatcher->dispatch(...['eventName' => $notice->key(), 'event' => $notice])";
+    let versioned_source = publisher_source
+        .replace(first_dispatch, named_after_spread)
+        .replace(second_dispatch, "");
+    let constructor_source = fs::read_to_string(&event_path).unwrap();
+    let constructor_publisher = fs::read_to_string(&publisher_path).unwrap();
+    fs::write(&publisher_path, versioned_source).unwrap();
+    fs::write(&event_path, with_key("implode(...[...['separator' => ':', 'array' => ['demo', $this->category(), $this->action()]]])")).unwrap();
+    let spread_totals = ["8.0.0", "8.1.0"].map(|version| {
+        set_platform(version);
+        origin_total()
+    });
+    assert_eq!(spread_totals, [1, 4]);
+    fs::write(&event_path, constructor_source).unwrap();
+    fs::write(&publisher_path, constructor_publisher).unwrap();
     let platform_totals = ["8.0.0", "8.1.0"].map(|version| {
         set_platform(version);
         origin_total()

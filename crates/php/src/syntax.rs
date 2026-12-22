@@ -47,36 +47,3 @@ pub(crate) fn assignment_statement<'ast, 'arena>(
     };
     simple_assignment(statement.expression)
 }
-
-pub(crate) fn positional_prefix<'a, 'arena>(
-    arguments: &'a ArgumentList<'arena>,
-) -> impl Iterator<Item = &'arena Expression<'arena>> + 'a {
-    arguments
-        .arguments
-        .iter()
-        .take_while(|argument| argument.is_positional() && !argument.is_unpacked())
-        .map(Argument::value)
-}
-
-pub(crate) fn dispatch_arguments<'arena>(
-    args: &ArgumentList<'arena>,
-) -> (
-    Option<&'arena Expression<'arena>>,
-    Option<&'arena Expression<'arena>>,
-    bool,
-) {
-    let mut event = None;
-    let mut name = None;
-    let mut unpacked = false;
-    for (index, argument) in args.arguments.iter().enumerate() {
-        match argument {
-            _ if argument.is_unpacked() => unpacked = true,
-            Argument::Positional(arg) if index == 0 => event = Some(arg.value),
-            Argument::Positional(arg) if index == 1 => name = Some(arg.value),
-            Argument::Named(arg) if arg.name.value == b"event" => event = Some(arg.value),
-            Argument::Named(arg) if arg.name.value == b"eventName" => name = Some(arg.value),
-            _ => {}
-        }
-    }
-    (event, name, unpacked)
-}
