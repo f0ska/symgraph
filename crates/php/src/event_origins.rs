@@ -57,38 +57,44 @@ struct Signature {
 // positional prefix, independent of which candidate method is being examined.
 #[derive(Clone, Default)]
 struct CallShape<T> {
-    named: BTreeMap<Vec<u8>, Option<T>>,
-    unpacked: bool,
-    named_after_unpack: bool,
-    unknown_unpack: bool,
-    unpacked_positions: usize,
+    arguments: Vec<CallArgument<T>>,
     invalid: bool,
+}
+
+#[derive(Clone)]
+enum CallArgument<T> {
+    Positional(Option<T>),
+    Named(Vec<u8>, Option<T>),
+    UnknownSpread,
 }
 
 impl<T: Default> CallShape<T> {
     fn from_arguments<'arena>(
         arguments: &ArgumentList<'arena>,
+        version: PHPVersion,
         value: impl Fn(&Expression<'arena>) -> Option<T>,
     ) -> Self {
         let mut shape = Self::default();
         let mut explicit_name = false;
+        let mut unpacked = false;
         for argument in &arguments.arguments {
             match argument {
                 Argument::Named(argument) => {
                     explicit_name = true;
-                    shape.named_after_unpack |= shape.unpacked;
-                    let previous = shape
-                        .named
-                        .insert(argument.name.value.to_vec(), value(argument.value));
-                    shape.invalid |= previous.is_some();
+                    shape.invalid |=
+                        version < PHPVersion::PHP80 || (unpacked && version < PHPVersion::PHP81);
+                    shape.arguments.push(CallArgument::Named(
+                        argument.name.value.to_vec(),
+                        value(argument.value),
+                    ));
                 }
                 Argument::Positional(argument) => {
                     shape.invalid |= explicit_name;
                     if argument.ellipsis.is_some() {
-                        shape.unpacked = true;
-                        shape.unpack(argument.value);
+                        unpacked = true;
+                        shape.unpack(argument.value, version, &value);
                     } else {
-                        shape.invalid |= shape.unpacked;
+                        shape.invalid |= unpacked;
                     }
                 }
             }
@@ -96,54 +102,93 @@ impl<T: Default> CallShape<T> {
         shape
     }
 
-    // Literal array keys can prove a collision even when the unpacked
-    // values themselves are outside the forwarding model.
-    fn unpack(&mut self, expression: &Expression<'_>) {
+    fn unpack<'arena>(
+        &mut self,
+        expression: &Expression<'arena>,
+        version: PHPVersion,
+        value: &impl Fn(&Expression<'arena>) -> Option<T>,
+    ) {
         let elements = match expression.unparenthesized() {
             Expression::Array(array) => &array.elements,
             Expression::LegacyArray(array) => &array.elements,
             _ => {
-                self.unknown_unpack = true;
+                self.arguments.push(CallArgument::UnknownSpread);
                 return;
             }
         };
-        // Repeated keys overwrite within an array, but collide across arguments.
-        let mut names = BTreeSet::new();
-        let mut indices = BTreeSet::new();
-        let mut next = 0;
+        // PHP replaces repeated keys in place before unpacking. Integer keys
+        // contribute positional arguments in insertion order, not key order.
+        let mut uncertain = false;
+        let mut unknown_before_name = false;
+        let mut named = BTreeMap::new();
+        let mut positions = Vec::new();
+        let mut indices = BTreeMap::new();
+        let mut max_index: Option<i64> = None;
         for element in elements {
-            let index = match element {
-                ArrayElement::Value(_) => Some(next),
-                ArrayElement::KeyValue(pair) if let Some(key) = literal(pair.key) => {
-                    if let Ok(index) = key.parse::<i64>()
-                        && index.to_string() == key
-                    {
-                        Some(index)
-                    } else {
-                        let name = key.into_bytes();
-                        if names.insert(name.clone()) {
-                            self.invalid |= self.named.insert(name, None).is_some();
+            let (index, item) = match element {
+                ArrayElement::Value(item) => {
+                    let Some(next) = max_index.unwrap_or(-1).checked_add(1) else {
+                        self.invalid = true;
+                        return;
+                    };
+                    (next, item.value)
+                }
+                ArrayElement::KeyValue(pair) => {
+                    if let Some(key) = literal(pair.key) {
+                        if let Ok(index) = key.parse::<i64>()
+                            && index.to_string() == key
+                        {
+                            (index, pair.value)
+                        } else {
+                            if named.is_empty() {
+                                unknown_before_name = uncertain;
+                            }
+                            named.insert(key.into_bytes(), pair.value);
+                            continue;
                         }
+                    } else if let Some(index) = integer_key(pair.key) {
+                        (index, pair.value)
+                    } else {
+                        // A computed key could overwrite any earlier value.
+                        uncertain = true;
                         continue;
                     }
                 }
-                ArrayElement::KeyValue(pair)
-                    if let Expression::Literal(Literal::Integer(integer)) =
-                        pair.key.unparenthesized() =>
-                {
-                    integer.value.and_then(|value| i64::try_from(value).ok())
+                _ => {
+                    uncertain = true;
+                    continue;
                 }
-                _ => None,
             };
-            if let Some(index) = index {
-                if indices.insert(index) {
-                    self.invalid |= !self.named.is_empty();
-                    self.unpacked_positions += 1;
-                    next = next.max(index.saturating_add(1));
-                }
+            if let Some(&slot) = indices.get(&index) {
+                positions[slot] = item;
             } else {
-                self.unknown_unpack = true;
+                // Only a key preceding the first name could have inserted
+                // this index early enough for a later overwrite to be legal.
+                self.invalid |= !named.is_empty()
+                    && (!unknown_before_name || matches!(element, ArrayElement::Value(_)));
+                indices.insert(index, positions.len());
+                positions.push(item);
+                if index >= 0 || version >= PHPVersion::PHP83 {
+                    max_index = Some(max_index.map_or(index, |max| max.max(index)));
+                }
             }
+        }
+        if uncertain {
+            self.arguments.push(CallArgument::UnknownSpread);
+        }
+        self.invalid |= !named.is_empty() && version < PHPVersion::PHP80;
+        for item in positions {
+            self.arguments.push(CallArgument::Positional(if uncertain {
+                None
+            } else {
+                value(item)
+            }));
+        }
+        for (name, item) in named {
+            self.arguments.push(CallArgument::Named(
+                name,
+                if uncertain { None } else { value(item) },
+            ));
         }
     }
 
@@ -151,45 +196,70 @@ impl<T: Default> CallShape<T> {
         &'a self,
         positional: &'a [Option<T>],
         signature: &Signature,
-        version: PHPVersion,
     ) -> Option<Vec<Option<&'a T>>> {
-        if self.invalid
-            || (!self.named.is_empty()
-                && (version < PHPVersion::PHP80
-                    || (self.named_after_unpack && version < PHPVersion::PHP81)))
-        {
+        if self.invalid {
             return None;
         }
         let mut slots: Vec<_> = positional.iter().map(Option::as_ref).collect();
-        let prefix = positional.len() + self.unpacked_positions;
+        let mut next = slots.len();
+        let mut supplied = BTreeSet::new();
+        let mut variadic_names = BTreeSet::new();
+        let mut uncertain = false;
+        for argument in &self.arguments {
+            let (index, value) = match argument {
+                CallArgument::UnknownSpread => {
+                    uncertain = true;
+                    continue;
+                }
+                CallArgument::Positional(value) => {
+                    (next, if uncertain { None } else { value.as_ref() })
+                }
+                CallArgument::Named(name, value) => {
+                    let Some(index) = signature.names.iter().position(|param| param == name) else {
+                        if signature.variadic && variadic_names.insert(name) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    (index, value.as_ref())
+                }
+            };
+            // A new spread appends after the highest fixed slot already bound.
+            // Earlier gaps can still be supplied by name.
+            if index < positional.len() || !supplied.insert(index) {
+                return None;
+            }
+            next = next.max(index + 1);
+            slots.resize(next, None);
+            slots[index] = value;
+        }
         // An unknown expression still supplies a required argument.
-        if !self.unknown_unpack
-            && signature.required.iter().any(|&index| {
-                index >= prefix
-                    && !signature
-                        .names
-                        .get(index)
-                        .is_some_and(|name| self.named.contains_key(name))
-            })
+        if !uncertain
+            && signature
+                .required
+                .iter()
+                .any(|index| *index >= positional.len() && !supplied.contains(index))
         {
             return None;
         }
-        for (name, value) in &self.named {
-            let Some(index) = signature.names.iter().position(|param| param == name) else {
-                if signature.variadic {
-                    continue;
-                }
-                return None;
-            };
-            if index < prefix {
-                return None;
-            }
-            if index >= slots.len() {
-                slots.resize(index + 1, None);
-            }
-            slots[index] = value.as_ref();
-        }
         Some(slots)
+    }
+}
+
+fn integer_key(expression: &Expression<'_>) -> Option<i64> {
+    match expression.unparenthesized() {
+        Expression::Literal(Literal::Integer(integer)) => i64::try_from(integer.value?).ok(),
+        Expression::Literal(Literal::Float(float)) if float.value.0.abs() < i64::MAX as f64 => {
+            Some(float.value.0 as i64)
+        }
+        Expression::Literal(Literal::True(_)) => Some(1),
+        Expression::Literal(Literal::False(_)) => Some(0),
+        Expression::UnaryPrefix(op) => match op.operator {
+            UnaryPrefixOperator::Negation(_) => integer_key(op.operand)?.checked_neg(),
+            UnaryPrefixOperator::Plus(_) => integer_key(op.operand),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -245,7 +315,7 @@ impl EventOrigins {
         if !matches!(call, Call::Function(_)) && positional(args).count() != args.arguments.len() {
             self.non_positional_calls.insert(
                 locator(path, call.span()),
-                CallShape::from_arguments(args, string_value),
+                CallShape::from_arguments(args, self.version, string_value),
             );
         }
     }
@@ -368,24 +438,45 @@ impl EventOrigins {
         // argument could have written, regardless of named binding order.
         let mut writes = BTreeMap::new();
         let mut dynamic_write = None;
-        for argument in &arguments.arguments {
-            let value = match argument {
-                Argument::Named(arg) => arg.value,
-                Argument::Positional(arg) => arg.value,
-            };
+        let mut record_effects = |value: &Expression<'_>| {
             if variable(value).is_some() {
-                continue;
+                return;
             }
             let mut effects = ArgumentEffects::default();
             effects.walk_expression(value, &mut ());
             if effects.may_write {
                 let offset = value.span().start.offset;
                 if effects.dynamic {
-                    dynamic_write = Some(offset);
-                    break;
+                    dynamic_write.get_or_insert(offset);
                 }
                 for name in effects.variables {
                     writes.entry(name).or_insert(offset);
+                }
+            }
+        };
+        for argument in &arguments.arguments {
+            let value = match argument {
+                Argument::Named(arg) => arg.value,
+                Argument::Positional(arg) => arg.value,
+            };
+            // An unpacked array captures each element before evaluating the next.
+            let elements = match value.unparenthesized() {
+                Expression::Array(array) => &array.elements,
+                Expression::LegacyArray(array) => &array.elements,
+                _ => {
+                    record_effects(value);
+                    continue;
+                }
+            };
+            for element in elements {
+                match element {
+                    ArrayElement::KeyValue(pair) => {
+                        record_effects(pair.key);
+                        record_effects(pair.value);
+                    }
+                    ArrayElement::Value(item) => record_effects(item.value),
+                    ArrayElement::Variadic(item) => record_effects(item.value),
+                    ArrayElement::Missing(_) => {}
                 }
             }
         }
@@ -400,7 +491,7 @@ impl EventOrigins {
             position(name)
         };
         let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
-        let constructor_shape = CallShape::from_arguments(arguments, forwarded);
+        let constructor_shape = CallShape::from_arguments(arguments, self.version, forwarded);
 
         let mut dispatches = Vec::new();
         for statement in statements {
@@ -470,8 +561,7 @@ impl EventOrigins {
                     .non_positional_calls
                     .get(&call.locator)
                     .unwrap_or(&positional_only);
-                let Some(arguments) = shape.bind(&call.call_arguments, signature, self.version)
-                else {
+                let Some(arguments) = shape.bind(&call.call_arguments, signature) else {
                     continue;
                 };
                 for (wrapper, key, details) in wrappers {
@@ -531,11 +621,9 @@ impl EventOrigins {
     fn bind_key<'a>(&'a self, wrapper: &Wrapper) -> Option<BoundKey<'a>> {
         let class = &wrapper.event_class;
         let constructor = self.methods.get(&format!("{class}::__construct"))?;
-        let arguments = wrapper.constructor_shape.bind(
-            &wrapper.constructor_arguments,
-            &constructor.signature,
-            self.version,
-        )?;
+        let arguments = wrapper
+            .constructor_shape
+            .bind(&wrapper.constructor_arguments, &constructor.signature)?;
         let key = self
             .methods
             .get(&format!("{class}::{}", wrapper.key_method))?

@@ -624,13 +624,45 @@ class Renamer {
         origin_total()
     });
     assert_eq!(spread_and_mutation, [4, 1, 1]);
+    constructor("...[$type, $verb, ($type = 'Other')]");
+    let captured_before_write = origin_total();
+    constructor("...['unused' => ($type = 'Other'), 'category' => $type, 'action' => $verb]");
+    let captured_after_write = origin_total();
+    constructor("$type, $verb, $unused");
+    fs::write(
+        &caller_path,
+        r#"<?php
+namespace Demo;
+function emit(Publisher $publisher, string $key): void {
+    $publisher->publish('changed', 'Item', ...['unused' => 'ok', $key => 'ignored', 5 => 'z']);
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (captured_before_write, captured_after_write, origin_total()),
+        (4, 1, 1)
+    );
     let named_calls = r#"<?php
 namespace Demo;
-function emit(Publisher $publisher, string $unknown): void {
+function emit(Publisher $publisher, string $unknown, array $extra): void {
     $known = 'Item';
     $publisher->publish(required: $unknown, type: $known, verb: 'changed');
     $publisher->publish('changed', required: $unknown, type: 'Item');
     $publisher->publish('changed', 'Item', ...[], required: 'ok');
+    $publisher->publish(...['changed', 'Item', $unknown]);
+    $publisher->publish(...['type' => $known, 'required' => $unknown, 'verb' => 'changed']);
+    $publisher->publish('changed', ...array('type' => 'old', 'type' => 'Item'), required: 'ok');
+    $publisher->publish(...[7 => 'old', 2 => 'Item', '7' => 'changed'], ...['ok']);
+    $publisher->publish(...['verb' => 'changed'], ...['Item', 'ok']);
+    $publisher->publish(...['type' => 'Item'], ...['ok'], verb: 'changed');
+    $publisher->publish(...[0.0 => 'changed', 1 => 'Item', 2 => 'ok']);
+    $publisher->publish(...['verb' => 'old', $unknown => 'value'], verb: 'changed', type: 'Item', required: 'ok');
+    $publisher->publish(...$extra, ...['other'], verb: 'changed', type: 'Item', required: 'ok', unused: '');
+    $publisher->publish(...['changed', 'Item', 1 => 'Other', 'ok']);
+    $publisher->publish(...['verb' => 'changed', 'Item', 'required' => 'ok']);
+    $publisher->publish(...['changed', 'Item', $unknown => 'Other', 'ok']);
+    $publisher->publish(...getArgs(), ...['changed', 'Item', 'ok']);
     $publisher->publish(type: 'Item', verb: 'changed');
     $publisher->publish(required: 'ok', type: $unknown, verb: 'changed');
     $publisher->publish('changed', 'Item', required: 'ok', typo: 'bad');
@@ -639,9 +671,20 @@ function emit(Publisher $publisher, string $unknown): void {
 "#;
     fs::write(&caller_path, named_calls).unwrap();
     for (arguments, total) in [
-        ("$type, $verb, $unused", 4),
-        ("unused: $unused, action: $verb, category: $type", 4),
-        ("$type, unused: $unused, action: $verb", 4),
+        ("$type, $verb, $unused", 11),
+        ("unused: $unused, action: $verb, category: $type", 11),
+        ("$type, unused: $unused, action: $verb", 11),
+        ("...[$type, $verb, $unused]", 11),
+        (
+            "...['action' => $verb, 'category' => $type, 'unused' => $unused]",
+            11,
+        ),
+        ("$type, ...array($verb), unused: $unused", 11),
+        ("...[$type, $verb, 'unused' => $unused]", 11),
+        (
+            "...['category' => $type, 'action' => $verb, 'category' => $unused, 'unused' => $unused]",
+            1,
+        ),
         ("category: $type, action: $verb", 1),
         ("category: $type, Action: $verb, unused: $unused", 1),
     ] {
@@ -650,7 +693,6 @@ function emit(Publisher $publisher, string $unknown): void {
         let answer = graph
             .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
-        assert_eq!(answer.total, total, "{arguments}");
         let lines: Vec<_> = answer
             .occurrences
             .iter()
@@ -664,9 +706,14 @@ function emit(Publisher $publisher, string $unknown): void {
             .collect();
         assert_eq!(
             lines,
-            if total == 4 { vec![5, 6, 7] } else { vec![] },
+            if total == 11 {
+                (5..=14).collect::<Vec<_>>()
+            } else {
+                vec![]
+            },
             "{arguments}"
         );
+        assert_eq!(answer.total, total, "{arguments}");
     }
     fs::write(&caller_path, callers).unwrap();
     fs::write(&publisher_path, &publisher_source).unwrap();
