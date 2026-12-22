@@ -1,14 +1,42 @@
-# Deferred work
+# SymGraph backlog
 
-Graph coverage remains the current priority. These items are future investigations.
+Graph coverage is the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
 
-## Performance
+## Next in priority order
+
+1. [ ] **Composer application roots** — Discover application code from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
+2. [ ] **Messenger stamps** — Account for visible transport overrides and received-message stamps when identifying possible senders and handlers.
+3. [ ] **Routing** — Link loaded route names and defaults to controller callables.
+4. [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
+5. [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
+6. [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
+7. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
+8. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
+
+## Implemented
+
+The [prototype specification](prototype.md) describes the supported queries and coverage limits.
+
+- [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
+- [x] **Symfony DI** — Resolve service definitions, aliases and dependencies from container exports.
+- [x] **EventDispatcher** — Link dispatches to listener registrations by event and dispatcher.
+- [x] **Event origins** — Trace possible dispatch origins through one PHP wrapper method.
+- [x] **Messenger** — Connect message dispatches to bus-specific handler registrations and configured sender routes.
+- [x] **Messenger wrappers** — Trace possible origins through one PHP method that constructs or forwards a message.
+- [x] **Messenger envelopes** — Recover payloads from generic types and visible envelope operations.
+- [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
+- [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
+- [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
+
+## Deferred investigations
+
+### Performance
 
 - [ ] Measure how much memory the published graph retains separately from temporary PHP analysis allocations.
 - [ ] Compare in-process indexing with a short-lived child process that builds and transfers the graph. Measure indexing time, transfer overhead, combined peak memory and idle daemon memory on the same inputs.
 - [ ] Measure concurrent project usage before deciding whether a shared daemon or a memory limit is warranted.
 
-## Correctness and deprecations
+### Correctness and deprecations
 
 Prioritize upgrade risks. Combine PHP and Twig analysis with Symfony configuration and graph evidence. Exclude formatting, style checks and team conventions.
 
