@@ -269,7 +269,11 @@ impl<T: Default> UnpackedArray<T> {
     ) -> Option<Self> {
         if matches!(
             expression.unparenthesized(),
-            Expression::Variable(Variable::Direct(_)) | Expression::Call(_)
+            Expression::Variable(Variable::Direct(_))
+                | Expression::Call(_)
+                | Expression::Access(
+                    Access::Property(_) | Access::NullSafeProperty(_) | Access::StaticProperty(_)
+                )
         ) && let Some(array) = spread(expression)
         {
             return Some(array);

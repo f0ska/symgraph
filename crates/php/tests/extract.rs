@@ -752,6 +752,11 @@ final class Arguments {
     public function named(): array { return ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok']; }
     /** @return list{'changed', 'Item', 'ok'} */
     public static function ordered(): array { return ['changed', 'Item', 'ok']; }
+    /** @var array{type: 'Item', verb: 'changed', required: string} */
+    public array $named = ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok'];
+    /** @var list{'changed', 'Item', 'ok'} */
+    public static array $ordered = ['changed', 'Item', 'ok'];
+    public array $unknown = ['changed', 'Item', 'ok'];
 }
 /** @return array{type: 'Item', verb: 'changed', required: 'ok'} */
 function namedArgs(): array { return ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok']; }
@@ -768,6 +773,12 @@ function emit(Publisher $publisher, Arguments $args): void {
     $publisher->publish(...optionalArgs());
     $ordered = Arguments::ordered();
     $publisher->publish(...$ordered);
+    $publisher->publish(...$args->named);
+    $publisher->publish(...Arguments::$ordered);
+    $publisher->publish(...[...$args->named, 'required' => 'other']);
+    $publisher->publish(...[...Arguments::$ordered, 1 => 'Other']);
+    $publisher->publish(...$args->unknown);
+    $publisher->publish(...$args->named, type: 'Other');
 }
 /** @return list{'changed', 'Item', 'ok', ...<string>} */
 function openArgs(): array { return ['changed', 'Item', 'ok']; }
@@ -776,7 +787,7 @@ function optionalArgs(): array { return ['type' => 'Item', 'verb' => 'changed'];
 "#;
     fs::write(&caller_path, returned_arrays).unwrap();
     let (_, lines) = event_sites(returned_arrays);
-    assert_eq!(lines, [13, 14, 15, 16, 23]);
+    assert_eq!(lines, [18, 19, 20, 21, 28, 29, 30, 31]);
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
