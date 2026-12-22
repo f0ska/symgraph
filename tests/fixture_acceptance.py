@@ -56,9 +56,19 @@ class Acceptance(unittest.TestCase):
         message = r"message:Fixture\Job"
         incoming = self.facts("references", message, "dispatches_message")
         self.assertCountEqual(
-            [fact["details"]["bus"] for fact in incoming], ["command.bus", "query.bus"],
+            [fact["details"]["bus"] for fact in incoming], ["command.bus", "command.bus", "query.bus"],
         )
-        dispatches = {fact["details"]["bus"]: fact for fact in incoming}
+        dispatches = {fact["details"]["bus"]: fact for fact in incoming
+                      if "dispatch_path" not in fact["details"]}
+        wrapper, = [fact for fact in incoming if "dispatch_path" in fact["details"]]
+        self.assertEqual(self.source_text(wrapper), "$this->dispatchCommand(message: new Job())")
+        path, = wrapper["details"]["dispatch_path"]
+        self.assertEqual(path["wrapper"]["name"], r"Fixture\Publisher::dispatchCommand")
+        self.assertEqual(self.source_text({"locator": path["dispatch"]}), "$this->commandBus->dispatch($copy)")
+        self.assertEqual(
+            self.facts("dependencies", r"Fixture\Publisher::throughCommand", "dispatches_message"),
+            [],
+        )
         route, = self.facts("dependencies", message, "routed_to")
         self.assertEqual(names(route), {"messenger.transport.async"})
         self.assertEqual(route["details"]["transport"], "async")
@@ -100,9 +110,15 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(self.facts("references", handler, "handled_by"), [registration])
 
                 origins = self.query("origins", handler)
-                self.assertEqual(origins["total"], 1)
-                self.assertEqual(origins["occurrences"], [dispatch])
+                expected = [dispatch, wrapper] if bus == "command.bus" else [dispatch]
+                self.assertEqual(origins["total"], len(expected))
+                self.assertCountEqual(origins["occurrences"], expected)
                 self.assertEqual(origins["registrations"], [registration])
+                if bus == "command.bus":
+                    page = self.query("origins", handler, "--limit", "1", "--offset", "1")
+                    self.assertEqual(page["total"], 2)
+                    self.assertEqual(page["occurrences"], origins["occurrences"][1:])
+                    self.assertEqual(page["registrations"], [registration])
                 self.assertEqual(self.query("callers", handler)["total"], 0)
 
     def test_linked_event_queries(self):

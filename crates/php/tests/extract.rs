@@ -2754,3 +2754,276 @@ namespace Demo {
         }
     }
 }
+
+#[test]
+fn messenger_wrapper_paths_bind_each_method_and_preserve_direct_evidence() {
+    let source = r#"<?php
+namespace Symfony\Component\Messenger {
+    final class Envelope {}
+    interface MessageBusInterface {
+        public function dispatch(object $message, array $stamps = []): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\{MessageBusInterface, Envelope};
+    final class Job {}
+    final class OtherJob {}
+    final class Text implements \Stringable {
+        public function __toString(): string { return 'text'; }
+    }
+    interface Wrapper {
+        public function forward(object $message): Envelope;
+    }
+    final class Publisher implements Wrapper {
+        public function __construct(private MessageBusInterface $bus) {}
+        public function forward(object $payload): Envelope {
+            $copy = $payload;
+            $result = $this->bus?->dispatch(...['message' => $copy]);
+            return $this->bus->dispatch($payload);
+        }
+        public function fixed(): void {
+            $message = new Job();
+            $this->bus->dispatch($message);
+            if (true) { $this->bus->dispatch(new OtherJob()); }
+        }
+        public function inline(): Envelope {
+            return $this->bus->dispatch(new OtherJob());
+        }
+        public function invalidated(object $message): void {
+            $this->bus->dispatch(stamps: [($message = new OtherJob())], message: $message);
+            $this->bus->dispatch($message);
+        }
+        public function coerced(Job|string $message): void {
+            $this->bus->dispatch($message);
+        }
+        public function deferred(): iterable {
+            $this->bus->dispatch(new OtherJob());
+            yield 1;
+        }
+        public function twice(): void { $this->fixed(); }
+    }
+    final class Namesake {
+        public function dispatch(object $message): void {}
+        public function wrapper(): void { $this->dispatch(new OtherJob()); }
+    }
+}
+"#;
+    let project = Project::new(source);
+    let invocations = r#"<?php
+namespace Demo;
+function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job|OtherJob $choice): void {
+    $possible->forward(...['payload' => $choice]);
+    $possible->forward(message: new Job());
+    $publisher->fixed();
+    $publisher->inline();
+    $publisher->invalidated(new Job());
+    $publisher->coerced(new Text());
+    $publisher->deferred();
+    $publisher->twice();
+    $namesake->wrapper();
+}
+"#;
+    fs::write(project.0.join("src/invocations.php"), invocations).unwrap();
+    let evidence = extract(&project.0).unwrap();
+    let message_sites: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| site.relation == Relation::DispatchesMessage)
+        .collect();
+    let derived: Vec<_> = message_sites
+        .iter()
+        .copied()
+        .filter(|site| !site.details.dispatch_path.is_empty())
+        .collect();
+    let outer: Vec<_> = derived
+        .iter()
+        .copied()
+        .filter(|site| site.source.name == "Demo\\invoke")
+        .collect();
+    assert_eq!(outer.len(), 3, "{outer:?}");
+    let text = |locator: &Locator| match locator {
+        Locator::Php { path, start, end } => {
+            let contents = match path.as_str() {
+                "src/app.php" => source,
+                "src/invocations.php" => invocations,
+                _ => panic!("unexpected path: {path}"),
+            };
+            &contents[*start as usize..*end as usize]
+        }
+        _ => panic!("expected PHP locator"),
+    };
+    assert_eq!(
+        outer
+            .iter()
+            .map(|site| text(&site.locator))
+            .collect::<Vec<_>>(),
+        [
+            "$possible->forward(...['payload' => $choice])",
+            "$publisher->fixed()",
+            "$publisher->inline()"
+        ]
+    );
+    assert!(derived.iter().all(|site| site.details.bus.is_none()));
+    let forwarded = outer
+        .iter()
+        .find(|site| site.details.dispatch_path.len() == 2)
+        .unwrap();
+    assert_eq!(
+        forwarded
+            .targets
+            .iter()
+            .map(|target| target.identity.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Demo\\Job", "Demo\\OtherJob"]
+    );
+    assert!(
+        forwarded
+            .details
+            .dispatch_path
+            .iter()
+            .all(|path| path.wrapper.name == "Demo\\Publisher::forward")
+    );
+    assert_eq!(
+        forwarded
+            .details
+            .dispatch_path
+            .iter()
+            .map(|path| text(&path.dispatch))
+            .collect::<Vec<_>>(),
+        [
+            "$this->bus?->dispatch(...['message' => $copy])",
+            "$this->bus->dispatch($payload)"
+        ]
+    );
+    assert!(message_sites.iter().any(|site| {
+        site.source.name == "Demo\\Publisher::forward"
+            && site.targets.is_empty()
+            && site.details.dispatch_path.is_empty()
+    }));
+    assert!(
+        derived
+            .iter()
+            .any(|site| site.source.name == "Demo\\Publisher::twice")
+    );
+}
+
+#[test]
+fn messenger_wrapper_stops_at_invalid_dispatch_binding() {
+    let project = Project::new(
+        r#"<?php
+namespace Symfony\Component\Messenger {
+    final class Envelope {}
+    interface MessageBusInterface {
+        public function dispatch(object $message): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\MessageBusInterface;
+    final class Job {}
+    final class OtherJob {}
+    final class Publisher {
+        public function __construct(private MessageBusInterface $bus) {}
+        public function publish(): void {
+            $this->bus->dispatch(new Job());
+            $this->bus->dispatch(unknown: new Job());
+            $this->bus->dispatch(new OtherJob());
+        }
+    }
+    function invoke(Publisher $publisher): void { $publisher->publish(); }
+}
+"#,
+    );
+    let evidence = extract(&project.0).unwrap();
+    let targets: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage && site.source.name == "Demo\\invoke"
+        })
+        .flat_map(|site| {
+            site.targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+        })
+        .collect();
+    assert_eq!(targets, ["Demo\\Job"]);
+}
+
+#[test]
+fn messenger_wrapper_respects_private_method_binding() {
+    let project = Project::new(
+        r#"<?php
+namespace Symfony\Component\Messenger {
+    final class Envelope {}
+    interface MessageBusInterface {
+        public function dispatch(object $message): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\MessageBusInterface;
+    final class Job {}
+    final class OtherJob {}
+    class Base {
+        public function __construct(protected MessageBusInterface $bus) {}
+        public function run(): void { $this->send(); }
+        private function send(): void { $this->bus->dispatch(new Job()); }
+    }
+    class Child extends Base {
+        private function send(): void { $this->bus->dispatch(new OtherJob()); }
+    }
+}
+"#,
+    );
+    let evidence = extract(&project.0).unwrap();
+    let targets: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage && site.source.name == "Demo\\Base::run"
+        })
+        .flat_map(|site| {
+            site.targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+        })
+        .collect();
+    assert_eq!(targets, ["Demo\\Job"]);
+}
+
+#[test]
+fn messenger_wrapper_checks_constructed_message_entry_arguments() {
+    let project = Project::new(
+        r#"<?php
+namespace Symfony\Component\Messenger {
+    final class Envelope {}
+    interface MessageBusInterface {
+        public function dispatch(object $message): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\MessageBusInterface;
+    final class Job {}
+    final class Unrelated {}
+    final class Guard {}
+    final class Publisher {
+        public function __construct(private MessageBusInterface $bus) {}
+        public function publish(Guard $guard): void { $this->bus->dispatch(new Job()); }
+    }
+    function invalid(Publisher $publisher): void { $publisher->publish(new Unrelated()); }
+    function valid(Publisher $publisher): void { $publisher->publish(new Guard()); }
+    function possible(Publisher $publisher, object $guard): void { $publisher->publish($guard); }
+}
+"#,
+    );
+    let evidence = extract(&project.0).unwrap();
+    let mut sources: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage && !site.details.dispatch_path.is_empty()
+        })
+        .map(|site| site.source.name.as_str())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(sources, ["Demo\\possible", "Demo\\valid"]);
+}

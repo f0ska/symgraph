@@ -172,7 +172,7 @@ pub fn extract_with_wiring(
         }
     }
 
-    origins.extend(&mut evidence);
+    origins.extend(&mut evidence, &metadata);
 
     coverage
         .counts

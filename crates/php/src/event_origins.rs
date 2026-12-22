@@ -1,4 +1,8 @@
-//! Build-local summaries for event names computed from a wrapper's arguments.
+//! Build-local wrapper origins and PHP argument binding.
+
+mod messenger;
+
+use messenger::MessengerOrigins;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +40,7 @@ pub(crate) struct EventOrigins {
     version: PHPVersion,
     methods: BTreeMap<String, MethodSummary>,
     wrappers: Vec<Vec<Wrapper>>,
+    messenger: MessengerOrigins,
     non_positional_calls: BTreeMap<Locator, CallShape<String>>,
 }
 
@@ -974,6 +979,7 @@ impl EventOrigins {
             version,
             methods: BTreeMap::new(),
             wrappers: Vec::new(),
+            messenger: MessengerOrigins::default(),
             non_positional_calls: BTreeMap::new(),
         }
     }
@@ -983,8 +989,25 @@ impl EventOrigins {
         path: &str,
         call: &Call<'arena>,
         artifacts: &AnalysisArtifacts,
+        (names, metadata, excluded_overrides): (
+            &ResolvedNames<'arena>,
+            &CodebaseMetadata,
+            BTreeSet<Identity>,
+        ),
         string_value: impl Fn(&Expression<'arena>) -> Option<String>,
     ) -> Vec<Option<String>> {
+        if !matches!(call, Call::Function(_)) {
+            self.messenger.record_call(
+                path,
+                call,
+                self.version,
+                ArgumentTypes {
+                    artifacts,
+                    scope: Some((b"", names, metadata)),
+                },
+                excluded_overrides,
+            );
+        }
         let (positional, shape) = CallShape::decompose(
             call.get_argument_list(),
             string_value,
@@ -1034,6 +1057,16 @@ impl EventOrigins {
         let method_metadata = types
             .scope
             .and_then(|(owner, _, metadata)| metadata.get_method(owner, method.name.value));
+        if method_metadata.is_some_and(|method| !method.flags.has_yield()) {
+            self.messenger.record_method(
+                identity,
+                method,
+                path,
+                self.version,
+                types,
+                (metadata, methods),
+            );
+        }
         let mut summary = MethodSummary {
             defaults: parameters
                 .iter()
@@ -1387,7 +1420,8 @@ impl EventOrigins {
         }
     }
 
-    pub(crate) fn extend(self, evidence: &mut Evidence) {
+    pub(crate) fn extend(self, evidence: &mut Evidence, metadata: &CodebaseMetadata) {
+        self.messenger.extend(evidence, &self.methods, metadata);
         let dispatches: BTreeMap<_, _> = evidence
             .occurrences
             .iter()

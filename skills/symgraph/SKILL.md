@@ -47,14 +47,15 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring, 
 ### How do I trace a Messenger handler?
 
 1. Run `references` on the handler to find its `handled_by` registrations.
-2. Run `origins` on the handler to find direct `dispatches_message` sites with the same exact message key and confirmed `details.bus`.
+2. Run `origins` on the handler to find direct and one-wrapper `dispatches_message` sites with the same exact message key and confirmed `details.bus`.
 3. Run `dependencies` on the message to find `routed_to` evidence for the sender service.
 
+- Read `details.dispatch_path` for the wrapper method and inner dispatch locator.
 - Read `details.handler_service`, `details.priority`, `details.position` and optional `details.from_transport` as registration evidence.
 - Read `details.transport` as the configured sender name on `routed_to`.
 - Read `details.attribute_fallback` as a declaration subject to override by an explicit sender map.
 - Verify runtime delivery separately.
-- Inspect code and configuration separately for polymorphic or wildcard matching, wrapper paths, envelope payloads, stamps and middleware.
+- Inspect code and configuration separately for polymorphic or wildcard matching, deeper wrapper paths, envelope payloads, stamps and middleware.
 
 ### How do I narrow callers by argument?
 

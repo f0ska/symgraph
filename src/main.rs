@@ -24,7 +24,7 @@ Select the local Symfony application directory and its trusted Console command.
 
 Use the same selection for queries, rebuild and daemon stop.
 
-  symgraph references <subject>     Find uses, registrations and possible event origins
+  symgraph references <subject>     Find uses, registrations and possible dispatch origins
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
   symgraph origins <callable>       Find dispatches for registered listeners and message handlers
@@ -32,7 +32,7 @@ Use the same selection for queries, rebuild and daemon stop.
 Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
 The 'event:<key>' subject selects the default dispatcher.
 Each indexed additional dispatcher costs one extra Console export per build.
-Message references show direct dispatches across buses.
+Message references show direct dispatches and possible origins through one PHP wrapper across buses.
 Message dependencies show configured handlers and sender routes.
 Messenger origins require an exact message key and a confirmed matching bus.
 Messenger facts describe dispatch sites and configuration. Runtime delivery requires separate evidence.

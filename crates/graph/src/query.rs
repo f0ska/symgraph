@@ -392,7 +392,8 @@ impl Graph {
             .filter(|occurrence| {
                 if !occurrence.details.dispatch_path.is_empty()
                     && !(query == Query::Origins
-                        || (query == Query::References && subject.kind == Kind::Event))
+                        || (query == Query::References
+                            && matches!(subject.kind, Kind::Event | Kind::Message)))
                 {
                     return false;
                 }
