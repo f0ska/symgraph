@@ -1,6 +1,10 @@
 mod wiring;
 
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Command,
+};
 
 use serde_json::Value;
 use symgraph_graph::{
@@ -29,14 +33,14 @@ const EVENTS: Export = Export {
 };
 
 #[derive(Clone, Copy)]
-struct Export {
+struct Export<'a> {
     command: &'static str,
-    label: &'static str,
+    label: &'a str,
     producer: Producer,
-    options: &'static [&'static str],
+    options: &'a [&'a str],
 }
 
-impl Export {
+impl Export<'_> {
     fn read(self, root: &Path, command: &[String]) -> Result<Value, SourceFailure> {
         let (program, arguments) = command
             .split_first()
@@ -90,7 +94,7 @@ pub fn extract_with_wiring(
     let mut evidence = Evidence::default();
     let ordinary = CONTAINER.read(root, command)?;
     let hidden = HIDDEN_CONTAINER.read(root, command)?;
-    let wiring = read_containers(&ordinary, &hidden, &mut evidence)?;
+    let (wiring, selectors) = read_containers(&ordinary, &hidden, &mut evidence)?;
     let events = if wiring.default_dispatcher.is_some() {
         Export {
             options: &["--dispatcher=event_dispatcher"],
@@ -99,18 +103,33 @@ pub fn extract_with_wiring(
     } else {
         EVENTS
     };
-    read_events(&events.read(root, command)?, &mut evidence)?;
+    read_events(&events.read(root, command)?, &mut evidence, events, None)?;
+    for (dispatcher, selector) in selectors {
+        let option = format!("--dispatcher={selector}");
+        let label = format!("{} {option}", EVENTS.label);
+        let export = Export {
+            label: &label,
+            options: &[&option],
+            ..EVENTS
+        };
+        read_events(
+            &export.read(root, command)?,
+            &mut evidence,
+            export,
+            Some(&dispatcher),
+        )?;
+    }
     Ok((evidence, wiring))
 }
 
 struct Collector<'a> {
-    export: Export,
+    export: Export<'a>,
     evidence: &'a mut Evidence,
     coverage: Coverage,
 }
 
 impl<'a> Collector<'a> {
-    fn new(export: Export, scope: &str, evidence: &'a mut Evidence) -> Self {
+    fn new(export: Export<'a>, scope: &str, evidence: &'a mut Evidence) -> Self {
         Self {
             export,
             evidence,
@@ -129,11 +148,15 @@ impl<'a> Collector<'a> {
 
     fn node(&mut self, kind: Kind, name: &str) -> Identity {
         let identity = Identity::new(kind, name);
+        self.declare(&identity);
+        identity
+    }
+
+    fn declare(&mut self, identity: &Identity) {
         self.evidence.declarations.push(Declaration {
             identity: identity.clone(),
             locator: None,
         });
-        identity
     }
 
     fn gap(
@@ -284,7 +307,7 @@ fn read_containers(
     ordinary: &Value,
     hidden: &Value,
     evidence: &mut Evidence,
-) -> Result<symgraph_graph::ConstructorWiring, SourceFailure> {
+) -> Result<(symgraph_graph::ConstructorWiring, BTreeMap<String, String>), SourceFailure> {
     let mut ordinary = ContainerRecords::parse(ordinary, CONTAINER)?;
     let mut hidden = ContainerRecords::parse(hidden, HIDDEN_CONTAINER)?;
     ordinary.exclude_duplicates(&hidden.ids(), false);
@@ -518,20 +541,30 @@ fn visit_argument(
     }
 }
 
-fn read_events(value: &Value, evidence: &mut Evidence) -> Result<(), SourceFailure> {
+fn read_events(
+    value: &Value,
+    evidence: &mut Evidence,
+    export: Export<'_>,
+    dispatcher: Option<&str>,
+) -> Result<(), SourceFailure> {
     let events =
-        entries(value).ok_or_else(|| EVENTS.failure("unsupported event dispatcher JSON schema"))?;
+        entries(value).ok_or_else(|| export.failure("unsupported event dispatcher JSON schema"))?;
     // A non-empty JSON array is valid only for Symfony's sequential integer event names.
     if !events.is_empty() && events.iter().all(|(_, value)| !value.is_array()) {
-        return Err(EVENTS.failure("unsupported event dispatcher JSON schema"));
+        return Err(export.failure("unsupported event dispatcher JSON schema"));
     }
     if value.is_array() && events.iter().any(|(_, value)| !value.is_array()) {
-        return Err(EVENTS.failure("unsupported event dispatcher JSON schema"));
+        return Err(export.failure("unsupported event dispatcher JSON schema"));
     }
-    let mut facts = Collector::new(EVENTS, "default dev dispatcher", evidence);
+    let mut facts = Collector::new(
+        export,
+        dispatcher.unwrap_or("default dev dispatcher"),
+        evidence,
+    );
     for (key, registrations) in events {
         facts.count("events");
-        let source = facts.node(Kind::Event, &key);
+        let source = Identity::event(key.clone(), dispatcher);
+        facts.declare(&source);
         let path = pointer("", &key);
         let Some(registrations) = registrations.as_array() else {
             facts.gap(

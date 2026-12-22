@@ -218,8 +218,7 @@ impl EventOrigins {
         });
         for wrapper in verified_prefixes {
             let dispatch = dispatches[&wrapper.dispatch];
-            if !dispatch.details.separate_dispatcher
-                && dispatch.targets.is_empty()
+            if dispatch.targets.is_empty()
                 && let Some(key) = self.bind_key(wrapper)
             {
                 by_method
@@ -268,7 +267,13 @@ impl EventOrigins {
                         .entry((
                             call.locator.clone(),
                             call.source.clone(),
-                            parts.join(key.delimiter),
+                            Identity::event(
+                                parts.join(key.delimiter),
+                                details
+                                    .dispatcher
+                                    .as_deref()
+                                    .filter(|_| details.separate_dispatcher),
+                            ),
                         ))
                         .or_default()
                         .insert(DispatchPath {
@@ -279,29 +284,25 @@ impl EventOrigins {
                 }
             }
         }
-        evidence
-            .occurrences
-            .extend(
-                sites
-                    .into_iter()
-                    .map(|((locator, source, name), paths)| Occurrence {
-                        relation: Relation::Dispatches,
-                        targets: vec![Target {
-                            identity: Identity::new(Kind::Event, name),
-                            resolution: Resolution::Possible,
-                            role: None,
-                            di_supported: false,
-                        }],
-                        source,
-                        locator,
-                        producer: Producer::Php,
-                        details: Details {
-                            dispatch_path: paths.into_iter().collect(),
-                            ..Details::default()
-                        },
-                        call_arguments: Vec::new(),
-                    }),
-            );
+        evidence.occurrences.extend(sites.into_iter().map(
+            |((locator, source, identity), paths)| Occurrence {
+                relation: Relation::Dispatches,
+                targets: vec![Target {
+                    identity,
+                    resolution: Resolution::Possible,
+                    role: None,
+                    di_supported: false,
+                }],
+                source,
+                locator,
+                producer: Producer::Php,
+                details: Details {
+                    dispatch_path: paths.into_iter().collect(),
+                    ..Details::default()
+                },
+                call_arguments: Vec::new(),
+            },
+        ));
     }
 
     fn bind_key<'a>(&'a self, wrapper: &Wrapper) -> Option<BoundKey<'a>> {

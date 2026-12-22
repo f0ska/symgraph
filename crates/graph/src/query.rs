@@ -12,7 +12,7 @@ struct GapScope {
     owner: Option<Key>,
     target_kind: Option<Kind>,
     possible_targets: Option<BTreeSet<Key>>,
-    separate_dispatcher: bool,
+    dispatcher: Option<String>,
 }
 
 fn key(identity: &Identity) -> Key {
@@ -22,15 +22,7 @@ fn key(identity: &Identity) -> Key {
         }
         _ => identity.name.clone(),
     };
-    (identity.kind.clone(), name, None)
-}
-
-fn target_key(details: &Details, identity: &Identity) -> Key {
-    let mut key = key(identity);
-    if details.separate_dispatcher {
-        key.2.clone_from(&details.dispatcher);
-    }
-    key
+    (identity.kind.clone(), name, identity.dispatcher.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -141,12 +133,10 @@ impl Graph {
         for occurrence in &occurrences {
             for (identity, identity_key) in
                 std::iter::once((&occurrence.source, key(&occurrence.source))).chain(
-                    occurrence.targets.iter().map(|target| {
-                        (
-                            &target.identity,
-                            target_key(&occurrence.details, &target.identity),
-                        )
-                    }),
+                    occurrence
+                        .targets
+                        .iter()
+                        .map(|target| (&target.identity, key(&target.identity))),
                 )
             {
                 let already_declared = declared.contains(&identity_key);
@@ -164,9 +154,7 @@ impl Graph {
         for occurrence in &mut occurrences {
             occurrence.source = identities[&key(&occurrence.source)].identity.clone();
             for target in &mut occurrence.targets {
-                target.identity = identities[&target_key(&occurrence.details, &target.identity)]
-                    .identity
-                    .clone();
+                target.identity = identities[&key(&target.identity)].identity.clone();
             }
             occurrence.targets.sort();
             occurrence.targets.dedup();
@@ -191,7 +179,7 @@ impl Graph {
         }
         coverage.sort_by_key(|source| source.producer);
         // Only direct unresolved dispatches emit coverage gaps at their own call sites.
-        let separate_dispatch_sites: BTreeSet<_> = occurrences
+        let separate_dispatch_sites: BTreeMap<_, _> = occurrences
             .iter()
             .filter(|occurrence| {
                 occurrence.producer == Producer::Php
@@ -200,18 +188,24 @@ impl Graph {
                     && occurrence.details.dispatch_path.is_empty()
                     && occurrence.details.separate_dispatcher
             })
-            .map(|occurrence| &occurrence.locator)
+            .filter_map(|occurrence| {
+                Some((&occurrence.locator, occurrence.details.dispatcher.as_ref()?))
+            })
             .collect();
         let gap_scopes = coverage
             .iter()
             .flat_map(|source| {
                 source.gaps.iter().map(|gap| GapScope {
-                    separate_dispatcher: source.producer == Producer::Php
+                    dispatcher: if source.producer == Producer::Php
                         && gap.relation == Some(Relation::Dispatches)
-                        && gap
-                            .locator
+                    {
+                        gap.locator
                             .as_ref()
-                            .is_some_and(|locator| separate_dispatch_sites.contains(locator)),
+                            .and_then(|locator| separate_dispatch_sites.get(locator))
+                            .map(|id| (*id).clone())
+                    } else {
+                        None
+                    },
                     producer: source.producer,
                     relation: gap.relation,
                     owner: gap.owner.as_ref().map(key),
@@ -255,7 +249,7 @@ impl Graph {
     }
 
     fn target_declaration(&self, occurrence: &Occurrence, target: &Target) -> &Declaration {
-        let identity = target_key(&occurrence.details, &target.identity);
+        let identity = key(&target.identity);
         if occurrence.relation == Relation::ListenedBy
             && let Some(declaration) = self.inherited_methods.get(&identity)
         {
@@ -335,9 +329,6 @@ impl Graph {
             .occurrences
             .iter()
             .filter(|occurrence| {
-                if occurrence.details.separate_dispatcher && query != Query::Dependencies {
-                    return false;
-                }
                 if !occurrence.details.dispatch_path.is_empty()
                     && !(query == Query::Origins
                         || (query == Query::References && subject.kind == Kind::Event))
@@ -441,7 +432,6 @@ impl Graph {
                         .as_ref()
                         .is_none_or(|targets| targets.contains(&subject_key))
             })
-            .filter(|scope| query == Query::Dependencies || !scope.separate_dispatcher)
             .filter(|scope| match query {
                 Query::Dependencies => {
                     scope
@@ -489,6 +479,8 @@ impl Graph {
                         }
                         None | Some(Relation::Dispatches) => {
                             !event_keys.is_empty()
+                                && (scope.relation != Some(Relation::Dispatches)
+                                    || event_keys.iter().any(|event| event.2 == scope.dispatcher))
                                 && scope
                                     .target_kind
                                     .as_ref()
@@ -503,10 +495,12 @@ impl Graph {
                     Producer::Container => false,
                 },
                 Query::References => {
-                    scope
-                        .target_kind
-                        .as_ref()
-                        .is_none_or(|kind| kind == &subject.kind)
+                    (scope.relation != Some(Relation::Dispatches)
+                        || subject.dispatcher == scope.dispatcher)
+                        && scope
+                            .target_kind
+                            .as_ref()
+                            .is_none_or(|kind| kind == &subject.kind)
                         && scope.relation.map_or(
                             scope.producer == Producer::Php
                                 && matches!(

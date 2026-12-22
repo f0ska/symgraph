@@ -11,7 +11,9 @@ enum Service<'a> {
     Opaque,
 }
 
-pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiring {
+pub(super) fn collect(
+    containers: [&ContainerRecords<'_>; 2],
+) -> (ConstructorWiring, BTreeMap<String, String>) {
     let mut ids = BTreeMap::new();
     for records in containers {
         for (id, service) in records
@@ -31,8 +33,9 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
                 .or_insert(service);
         }
     }
-    let default = default_dispatcher(&ids);
-    let separate_dispatchers = default
+    let locator = dispatcher_locator(&ids);
+    let default = locator.and_then(|entries| default_dispatcher(&ids, entries));
+    let separate_dispatchers: BTreeSet<_> = default
         .filter(|(_, record)| stock_dispatcher(record))
         .into_iter()
         .flat_map(|(default_id, _)| {
@@ -44,6 +47,22 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
             })
         })
         .collect();
+    let mut selectors = BTreeMap::<_, String>::new();
+    for (selector, reference) in locator.into_iter().flatten() {
+        if !selector.is_empty()
+            && let Some((id, _)) = reference_id(reference).and_then(|id| resolve(id, &ids))
+            && separate_dispatchers.contains(id)
+        {
+            selectors
+                .entry(id.to_owned())
+                .and_modify(|current| {
+                    if selector < current {
+                        current.clone_from(selector);
+                    }
+                })
+                .or_insert_with(|| selector.clone());
+        }
+    }
     let mut bindings = Vec::new();
     for records in containers {
         for (id, record) in &records.definitions {
@@ -76,11 +95,14 @@ pub(super) fn collect(containers: [&ContainerRecords<'_>; 2]) -> ConstructorWiri
             opaque(record.as_str(), &mut bindings);
         }
     }
-    ConstructorWiring {
-        bindings,
-        default_dispatcher: default.map(|(id, _)| id.to_owned()),
-        separate_dispatchers,
-    }
+    (
+        ConstructorWiring {
+            bindings,
+            default_dispatcher: default.map(|(id, _)| id.to_owned()),
+            separate_dispatchers,
+        },
+        selectors,
+    )
 }
 
 fn ordinary(record: &Value) -> bool {
@@ -181,7 +203,7 @@ fn positional_argument(definition: &Value, slot: usize) -> Option<&Value> {
     definition.get("arguments")?.as_array()?.get(slot)
 }
 
-fn default_dispatcher<'a>(ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
+fn dispatcher_locator<'a>(ids: &Services<'a>) -> Option<&'a serde_json::Map<String, Value>> {
     let (_, loader) = resolve("console.command_loader", ids)?;
     let (_, command) = resolve("console.command.event_dispatcher_debug", ids)?;
     if field(loader, "class")
@@ -206,10 +228,14 @@ fn default_dispatcher<'a>(ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
     {
         return None;
     }
-    let (located, record) = resolve(
-        reference_id(positional_argument(locator, 0)?.get("event_dispatcher")?)?,
-        ids,
-    )?;
+    positional_argument(locator, 0)?.as_object()
+}
+
+fn default_dispatcher<'a>(
+    ids: &Services<'a>,
+    entries: &serde_json::Map<String, Value>,
+) -> Option<(&'a str, &'a Value)> {
+    let (located, record) = resolve(reference_id(entries.get("event_dispatcher")?)?, ids)?;
     let (default, _) = resolve("event_dispatcher", ids)?;
     (default == located && dispatcher_definition(record)).then_some((default, record))
 }

@@ -75,7 +75,14 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(closure["locator"]["path"], "/fixture.named/1")
         self.assertEqual(closure["resolution"], "unresolved")
         self.assertEqual(names(closure), set())
-        self.assertEqual(self.facts("references", HANDLER, "listened_by"), [listener])
+        registrations = self.facts("references", HANDLER, "listened_by")
+        default_listener, separate_listener = registrations
+        self.assertEqual(default_listener, listener)
+        separate_id = {"kind": "event", "name": "fixture.named", "dispatcher": "fixture.separate_dispatcher"}
+        self.assertEqual(separate_listener["source"], separate_id)
+        self.assertEqual(separate_listener["details"]["priority"], 37)
+        self.assertEqual(separate_listener["locator"]["command"],
+                         "debug:event-dispatcher --dispatcher=fixture.separate_dispatcher")
         dispatches = self.facts("references", "event:" + listener["source"]["name"], "dispatches")
         direct, indirect = [fact for fact in dispatches if fact["source"]["name"].startswith(r"Fixture\Processor::")]
         self.assertEqual(self.source_text(direct), "$dispatcher->dispatch(new Event(), 'fixture.named')")
@@ -104,14 +111,21 @@ class Acceptance(unittest.TestCase):
         conflict, = self.facts("dependencies", r"Fixture\ConflictingDispatch::dispatch", "dispatches")
         self.assertNotIn("dispatcher", conflict.get("details", {}))
         declaring_method = r"Fixture\BaseListener::onEvent"
-        self.assertEqual(self.facts("references", declaring_method, "listened_by"), [listener])
+        self.assertEqual(self.facts("references", declaring_method, "listened_by"), registrations)
         for callable_name in (HANDLER, declaring_method):
             with self.subTest(callable_name=callable_name):
                 result = self.query("origins", callable_name)
                 self.assertEqual(result["subject"]["name"], callable_name)
-                self.assertCountEqual(result["occurrences"], dispatches)
-                self.assertEqual(result["registrations"], [listener])
-                self.assertEqual(result["total"], 4)
+                separate = [fact for fact in result["occurrences"]
+                            if fact["targets"][0]["identity"] == separate_id]
+                separate_direct, separate_wrapper = separate
+                self.assertEqual(separate_direct["source"]["name"], r"Fixture\WiredDispatch::direct")
+                self.assertEqual(separate_wrapper["source"]["name"], r"Fixture\WiredDispatch::throughWrapper")
+                path, = separate_wrapper["details"]["dispatch_path"]
+                self.assertEqual(path["dispatcher"], separate_id["dispatcher"])
+                self.assertCountEqual(result["occurrences"], [*dispatches, *separate])
+                self.assertEqual(result["registrations"], registrations)
+                self.assertEqual(result["total"], 6)
         self.assertEqual(self.query("callers", declaring_method)["total"], 0)
         self.assertEqual(self.query("callers", HANDLER)["total"], 0)
 
@@ -122,7 +136,7 @@ class Acceptance(unittest.TestCase):
              "--no-interaction", "--no-ansi"],
             cwd=FIXTURE, env=environment, check=True, capture_output=True,
         )
-        self.assertNotIn("fixture.named", json.loads(implicit.stdout))
+        self.assertEqual([row["priority"] for row in json.loads(implicit.stdout)["fixture.named"]], [37])
         result = subprocess.run(
             [self.binary, "--standalone", "dependencies", EVENT],
             cwd=FIXTURE, env=environment, check=True, capture_output=True,
@@ -328,15 +342,17 @@ class Acceptance(unittest.TestCase):
 
     def test_console_source_failures(self):
         sources = (
-            ("debug:container", False),
-            ("debug:container", True),
-            ("debug:event-dispatcher", False),
+            ("debug:container", (), ("--show-hidden",)),
+            ("debug:container", ("--show-hidden",), ()),
+            ("debug:event-dispatcher", ("--dispatcher=event_dispatcher",), ("--dispatcher=fixture.separate_dispatcher",)),
+            ("debug:event-dispatcher", ("--dispatcher=fixture.separate_dispatcher",), ()),
         )
-        for command, hidden in sources:
-            php_flag = "true" if hidden else "false"
+        for command, required, forbidden in sources:
+            condition = "".join(f" && in_array('{flag}', $argv, true)" for flag in required)
+            condition += "".join(f" && !in_array('{flag}', $argv, true)" for flag in forbidden)
             for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
                 with (
-                    self.subTest(command=command, hidden=hidden, status=status, payload=payload),
+                    self.subTest(command=command, required=required, status=status, payload=payload),
                     TemporaryDirectory() as directory,
                 ):
                     root = Path(directory)
@@ -346,7 +362,7 @@ class Acceptance(unittest.TestCase):
                     (root / "bin" / "original").symlink_to(FIXTURE / "bin" / "console")
                     (root / "bin" / "console").write_text(
                         "<?php\n"
-                        f"if ($argv[1] === '{command}' && in_array('--show-hidden', $argv, true) === {php_flag}) {{\n"
+                        f"if ($argv[1] === '{command}'{condition}) {{\n"
                         f"    fwrite(STDERR, '{MARKER}');\n"
                         f"    echo '{payload}';\n"
                         f"    exit({status});\n"

@@ -18,6 +18,8 @@ pub enum Kind {
 pub struct Identity {
     pub kind: Kind,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcher: Option<String>,
 }
 
 impl Identity {
@@ -28,7 +30,18 @@ impl Identity {
         } else {
             name
         };
-        Self { kind, name }
+        Self {
+            kind,
+            name,
+            dispatcher: None,
+        }
+    }
+
+    pub fn event(name: impl Into<String>, dispatcher: Option<&str>) -> Self {
+        Self {
+            dispatcher: dispatcher.map(str::to_owned),
+            ..Self::new(Kind::Event, name)
+        }
     }
 }
 

@@ -521,6 +521,43 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
     assert!(empty.occurrences.is_empty());
     assert!(empty.registrations.is_empty());
 
+    let scoped_alpha = Identity::event("alpha", Some("other"));
+    let mut cross_scope = evidence(
+        gap(Relation::Dispatches, &[]),
+        gap(Relation::ListenedBy, &[&another]),
+    );
+    cross_scope.occurrences.extend([
+        registration(&scoped_alpha, &another, 0),
+        dispatch(60, &[&scoped_alpha]),
+    ]);
+    let unresolved = cross_scope
+        .occurrences
+        .iter_mut()
+        .find(|row| row.locator == site(40))
+        .unwrap();
+    unresolved.details.dispatcher = Some("other".to_owned());
+    unresolved.details.separate_dispatcher = true;
+    cross_scope.coverage[0].gaps[0].locator = Some(site(40));
+    cross_scope.coverage[0].gaps[0].possible_targets = None;
+    let scoped = Graph::new([cross_scope]);
+    let separate = scoped
+        .answer(Query::Origins, &another.name, limit(1), 1, &[])
+        .unwrap();
+    assert_eq!(separate.total, 2);
+    assert_eq!(separate.occurrences[0].locator, &site(60));
+    assert_eq!(separate.registrations.len(), 1);
+    assert_eq!(separate.registrations[0].source, &scoped_alpha);
+    assert_eq!(
+        separate.occurrences[0].targets[0].target.identity,
+        scoped_alpha
+    );
+    assert!(separate.incomplete_sources.contains(&Producer::Php));
+    let default = scoped
+        .answer(Query::Origins, &listener.name, limit(1), 0, &[])
+        .unwrap();
+    assert_eq!(default.total, 2);
+    assert!(!default.incomplete_sources.contains(&Producer::Php));
+
     for additional_gap in [false, true] {
         let mut scoped_gap = gap(Relation::Dispatches, &[]);
         scoped_gap.locator = Some(site(40));

@@ -55,4 +55,11 @@ return static function (ContainerConfigurator $container): void {
     $services->set('.fixture.conflicting_dispatch', ConflictingDispatch::class)
         ->args([service('fixture.separate_dispatcher')])->public();
     $services->set('fixture.listener', Listener::class)->tag('kernel.event_subscriber')->public();
+    $services->set('fixture.separate_listener', Listener::class)
+        ->tag('kernel.event_listener', [
+            'event' => 'fixture.named',
+            'method' => 'onEvent',
+            'priority' => 37,
+            'dispatcher' => 'fixture.separate_dispatcher',
+        ])->public();
 };

@@ -83,7 +83,7 @@ fn events_keep_callable_kinds_and_unresolved_registrations_in_order() {
         ]
     });
     let mut evidence = Evidence::default();
-    read_events(&value, &mut evidence).unwrap();
+    read_events(&value, &mut evidence, EVENTS, None).unwrap();
     let expected = [
         Some((Kind::Method, "Example\\Handler::handle", 10)),
         Some((Kind::Method, "Example\\Invokable::__invoke", -5)),
@@ -123,7 +123,13 @@ fn unsupported_exports_fail_with_their_source() {
     )
     .unwrap_err();
     assert_eq!(failure.producer, Producer::Container);
-    let failure = read_events(&json!({"error": "private marker"}), &mut evidence).unwrap_err();
+    let failure = read_events(
+        &json!({"error": "private marker"}),
+        &mut evidence,
+        EVENTS,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(failure.producer, Producer::EventDispatcher);
     assert!(!failure.reason.contains("private marker"));
 }
@@ -364,6 +370,8 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
             ]
         }),
         &mut evidence,
+        EVENTS,
+        None,
     )
     .unwrap();
     let graph = Graph::new([evidence]);
@@ -449,7 +457,7 @@ fn constructor_slots_use_unambiguous_positional_references() {
         "services": []
     });
 
-    let wiring = read_containers(&ordinary, &hidden, &mut Evidence::default()).unwrap();
+    let (wiring, _) = read_containers(&ordinary, &hidden, &mut Evidence::default()).unwrap();
     let entries: std::collections::BTreeMap<_, _> = wiring
         .bindings
         .iter()
@@ -533,15 +541,25 @@ fn dispatcher_wiring_requires_default_command_locator_agreement() {
         (None, None),
         (Some(".competing"), None),
     ] {
-        let mut definitions = json!({".default": dispatcher, ".competing": dispatcher});
+        let mut definitions =
+            json!({".default": dispatcher, ".competing": dispatcher, ".unlisted": dispatcher});
         if let Some(located) = located {
             definitions[".locator"] = definition(
                 r"Symfony\Component\DependencyInjection\ServiceLocator",
-                json!([{"event_dispatcher": reference(located)}]),
+                json!([{
+                    "event_dispatcher": reference(located),
+                    "z-duplicate": reference(".competing"),
+                    "a-alias": reference(".competing_alias"),
+                    "": reference(".unlisted"),
+                    "scalar": ".unlisted",
+                    "malformed": {"type": "service", "id": ".unlisted", "extra": true},
+                    "missing": reference(".external"),
+                }]),
             );
         }
-        let hidden = json!({"definitions": definitions, "aliases": [], "services": []});
-        let wiring = read_containers(&visible, &hidden, &mut Evidence::default()).unwrap();
+        let hidden = json!({"definitions": definitions, "aliases": {".competing_alias": {"service": ".competing"}}, "services": []});
+        let (wiring, selectors) =
+            read_containers(&visible, &hidden, &mut Evidence::default()).unwrap();
         assert_eq!(
             wiring.default_dispatcher.as_deref(),
             expected,
@@ -550,6 +568,17 @@ fn dispatcher_wiring_requires_default_command_locator_agreement() {
         assert_eq!(
             wiring.separate_dispatchers.contains(".competing"),
             expected.is_some()
+        );
+        assert_eq!(
+            wiring.separate_dispatchers.contains(".unlisted"),
+            expected.is_some()
+        );
+        assert_eq!(
+            selectors,
+            expected
+                .map(|_| (".competing".to_owned(), "a-alias".to_owned()))
+                .into_iter()
+                .collect(),
         );
         let consumer = wiring
             .bindings

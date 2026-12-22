@@ -122,6 +122,11 @@ impl Sites<'_> {
                 {
                     occurrence.details.dispatcher = Some(id.to_owned());
                     occurrence.details.separate_dispatcher = separate;
+                    if separate {
+                        for target in &mut occurrence.targets {
+                            target.identity.dispatcher = Some(id.to_owned());
+                        }
+                    }
                 }
                 continue;
             }
