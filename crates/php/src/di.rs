@@ -10,7 +10,10 @@ use mago_codex::{metadata::CodebaseMetadata, ttype::get_named_object};
 use mago_names::ResolvedNames;
 use mago_span::HasSpan;
 use mago_syntax::{cst::*, walker::MutWalker};
-use symgraph_graph::{ConstructorBinding, ConstructorWiring, Locator, Relation, Resolution, Role};
+use symgraph_graph::{
+    ConstructorBinding, ConstructorSlot, ConstructorWiring, Locator, Relation, Resolution, Role,
+    ScalarKind,
+};
 
 type Offsets = (u32, u32);
 
@@ -250,7 +253,9 @@ impl<'a> Bindings<'a> {
                 return None;
             }
             for binding in bindings {
-                let slot = binding.slots.as_ref()?.get(slot)?.as_ref()?;
+                let ConstructorSlot::Service(slot) = binding.slots.as_ref()?.get(slot)? else {
+                    return None;
+                };
                 let target = self
                     .metadata
                     .get_class_like(&class_name(&slot.class).to_ascii_lowercase())?;
@@ -489,7 +494,7 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
             fields: BTreeMap::new(),
         };
         let mut candidates = BTreeMap::new();
-        let supplied = self
+        let supplied: Vec<_> = self
             .bindings
             .metadata
             .get_class_like(owner)
@@ -499,9 +504,8 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
             })
             .filter_map(|name| self.bindings.bindings.get(name.as_ref()))
             .flatten()
-            .filter_map(|binding| binding.slots.as_ref().map(Vec::len))
-            .max()
-            .unwrap_or_default();
+            .filter_map(|binding| binding.slots.as_deref())
+            .collect();
         let overridable = !class.modifiers.iter().any(Modifier::is_final)
             && self
                 .bindings
@@ -544,17 +548,27 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
         for (slot, parameter) in constructor.parameter_list.parameters.iter().enumerate() {
             // Promotion runs before the body. An overridable setter can initialize
             // the explicit field and call methods even if construction later fails.
-            let hint = match &parameter.hint {
-                Some(Hint::Nullable(inner)) => Some(inner.hint),
-                hint => hint.as_ref(),
-            };
-            // Console keeps service references but erases scalar argument types.
             // Weak coercion can call application code before the body runs.
-            if (slot < supplied
-                && matches!(
-                    hint,
-                    Some(Hint::String(_) | Hint::Integer(_) | Hint::Union(_))
-                ))
+            let incompatible = parameter.hint.as_ref().is_some_and(|hint| {
+                let base = match hint {
+                    Hint::Nullable(inner) => inner.hint,
+                    hint => hint,
+                };
+                if !matches!(base, Hint::String(_) | Hint::Integer(_) | Hint::Union(_)) {
+                    return false;
+                }
+                supplied.iter().any(|slots| {
+                    let arguments = if parameter.ellipsis.is_some() {
+                        slots.get(slot..)
+                    } else {
+                        slots.get(slot..slot + 1)
+                    };
+                    arguments.into_iter().flatten().any(|argument| {
+                        !matches!(argument, ConstructorSlot::Scalar(kind) if accepts_scalar(hint, *kind))
+                    })
+                })
+            });
+            if incompatible
                 || parameter.hooks.is_some()
                 || parameter.default_value.as_ref().is_some_and(|default| {
                     !simple_default(class, default.value, parameter.hint.as_ref())
@@ -591,6 +605,20 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
                 properties.insert(name, binding);
             }
         }
+    }
+}
+
+fn accepts_scalar(hint: &Hint<'_>, kind: ScalarKind) -> bool {
+    match hint {
+        Hint::Nullable(inner) => kind == ScalarKind::Null || accepts_scalar(inner.hint, kind),
+        Hint::Union(union) => accepts_scalar(union.left, kind) || accepts_scalar(union.right, kind),
+        Hint::Parenthesized(inner) => accepts_scalar(inner.hint, kind),
+        Hint::String(_) => kind == ScalarKind::String,
+        Hint::Integer(_) => kind == ScalarKind::Integer,
+        Hint::Float(_) => matches!(kind, ScalarKind::Float | ScalarKind::Integer),
+        Hint::Bool(_) => kind == ScalarKind::Boolean,
+        Hint::Null(_) => kind == ScalarKind::Null,
+        _ => false,
     }
 }
 

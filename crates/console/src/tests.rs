@@ -394,7 +394,8 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
 }
 
 #[test]
-fn constructor_slots_use_unambiguous_positional_references() {
+fn constructor_slots_preserve_positional_evidence() {
+    use symgraph_graph::{ConstructorSlot, ScalarKind};
     let definition = |class: &str, arguments| {
         json!({
             "class": class,
@@ -425,7 +426,10 @@ fn constructor_slots_use_unambiguous_positional_references() {
                 reference("alias"), reference("Impl"), reference("impl"), reference("cycle"),
                 reference("ambiguous"), "Impl", [reference("Impl")],
                 {"type": "lazy_proxy", "id": "Impl"}, {"type": "service", "id": false},
-                reference("invalid"), reference("instance"), reference("product")
+                reference("invalid"), reference("instance"), reference("product"),
+                -42, 1.5, true, null, "42", "", "Color::Blue", r"Example\Color::Blue",
+                "prefix-%env(int:LIMIT)%-suffix",
+                "prefix-env_0123456789abcdef_INT_LIMIT_00112233445566778899aabbccddeeff-suffix"
             ])),
             "named": definition("NamedArguments", json!({"0": reference("Impl")})),
             "instance_holder": definition("InstanceHolder", json!([
@@ -464,20 +468,38 @@ fn constructor_slots_use_unambiguous_positional_references() {
         .map(|binding| (binding.class.as_str(), binding.slots.as_deref()))
         .collect();
     let slots = entries["Consumer"].unwrap();
+    for (slot, class) in slots
+        .iter()
+        .zip(["Preferred", "RightCase", "WrongVisibility"])
+    {
+        assert!(matches!(slot, ConstructorSlot::Service(target) if target.class == class));
+    }
+    use ScalarKind::{Boolean, Float, Integer, Null, String};
     assert_eq!(
-        slots
+        slots[3..]
             .iter()
-            .map(|target| target.as_ref().map(|target| target.class.as_str()))
+            .map(|slot| match slot {
+                ConstructorSlot::Scalar(kind) => Some(*kind),
+                ConstructorSlot::Unknown => None,
+                ConstructorSlot::Service(target) => panic!("unexpected target: {target:?}"),
+            })
             .collect::<Vec<_>>(),
         [
-            Some("Preferred"),
-            Some("RightCase"),
-            Some("WrongVisibility"),
+            None,
+            None,
+            Some(String),
             None,
             None,
             None,
             None,
             None,
+            None,
+            Some(Integer),
+            Some(Float),
+            Some(Boolean),
+            Some(Null),
+            Some(String),
+            Some(String),
             None,
             None,
             None,
@@ -586,7 +608,11 @@ fn dispatcher_wiring_requires_default_command_locator_agreement() {
             .find(|binding| binding.class == "Consumer")
             .unwrap();
         let slots = consumer.slots.as_ref().unwrap();
-        assert_eq!(slots[0].as_ref().unwrap().id, ".default");
-        assert_eq!(slots[1].as_ref().unwrap().id, ".competing");
+        assert_eq!(slots.len(), 2);
+        for (slot, id) in slots.iter().zip([".default", ".competing"]) {
+            assert!(
+                matches!(slot, symgraph_graph::ConstructorSlot::Service(target) if target.id == id)
+            );
+        }
     }
 }

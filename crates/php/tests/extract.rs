@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use symgraph_graph::{ConstructorSlot, ConstructorTarget, ScalarKind};
 use symgraph_graph::{Kind, Locator, Relation, Resolution, Role};
 use symgraph_php::extract;
 
@@ -412,8 +413,8 @@ final class Notice {
         bindings: vec![ConstructorBinding {
             class: "Demo\\Publisher".to_owned(),
             slots: Some(vec![
-                None,
-                Some(constructor_target("Demo\\ConcreteDispatcher")),
+                ConstructorSlot::Unknown,
+                constructor_target("Demo\\ConcreteDispatcher"),
             ]),
         }],
         default_dispatcher: Some("default".to_owned()),
@@ -594,8 +595,8 @@ final class Notice {
         bindings: vec![ConstructorBinding {
             class: "Demo\\Publisher".to_owned(),
             slots: Some(vec![
-                None,
-                Some(constructor_target("Demo\\ConcreteDispatcher")),
+                ConstructorSlot::Unknown,
+                constructor_target("Demo\\ConcreteDispatcher"),
             ]),
         }],
         ..Default::default()
@@ -717,6 +718,62 @@ class ScalarConsumer {
     public function __construct(Operation $input, int $count) { $this->service = $input; }
     public function run(): void { $this->service->run(); }
 }
+class IntegerConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int $count) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class FractionConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int $count) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class UnknownStringConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, string $label) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class StringArgumentConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, string $label) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class NullableScalarConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, ?string $label) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class UnionConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, float|string|bool|null $value) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class BooleanUnionConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, float|string|bool|null $value) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class LiteralUnionConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, string|true $value) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class VariadicConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int|string ...$labels) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class VariadicMismatchConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int|string ...$labels) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class MixedBindingsConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int $count) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class MixedBindingsChild extends MixedBindingsConsumer {}
 class CoercedDefaultConsumer {
     private const LIMIT = 1.5;
     private readonly Operation $service;
@@ -921,11 +978,11 @@ trait InnerCloneTrait {
     ] {
         let slots = || {
             Some(vec![
-                Some(constructor_target("demo\\INHERITED")),
-                Some(constructor_target("Demo\\Configured")),
+                constructor_target("demo\\INHERITED"),
+                constructor_target("Demo\\Configured"),
             ])
         };
-        let bindings = [
+        let mut bindings: Vec<_> = [
             "\\DEMO\\Consumer",
             "Demo\\ExplicitConsumer",
             "Demo\\MixedConsumer",
@@ -957,20 +1014,53 @@ trait InnerCloneTrait {
         .map(|class| ConstructorBinding {
             class: class.to_owned(),
             slots: if matches!(class, "Demo\\ReleaseConsumer" | "Demo\\ScalarConsumer") {
-                Some(vec![Some(constructor_target("Demo\\Inherited")), None])
+                Some(vec![
+                    constructor_target("Demo\\Inherited"),
+                    ConstructorSlot::Unknown,
+                ])
             } else if matches!(
                 class,
                 "Demo\\DefaultConsumer" | "Demo\\ExternalConsumer" | "Demo\\CoercedDefaultConsumer"
             ) {
-                Some(vec![Some(constructor_target("Demo\\Inherited"))])
+                Some(vec![constructor_target("Demo\\Inherited")])
             } else {
                 slots()
             },
-        });
+        })
+        .collect();
+        use ConstructorSlot::{Scalar, Unknown};
+        use ScalarKind::{Boolean, Float, Integer, Null, String as StringKind};
+        for (class, arguments) in [
+            ("Demo\\IntegerConsumer", vec![Scalar(Integer)]),
+            ("Demo\\FractionConsumer", vec![Scalar(Float)]),
+            ("Demo\\UnknownStringConsumer", vec![Unknown]),
+            ("Demo\\StringArgumentConsumer", vec![Scalar(StringKind)]),
+            ("Demo\\NullableScalarConsumer", vec![Scalar(Null)]),
+            ("Demo\\UnionConsumer", vec![Scalar(Integer)]),
+            ("Demo\\BooleanUnionConsumer", vec![Scalar(Boolean)]),
+            ("Demo\\LiteralUnionConsumer", vec![Scalar(Boolean)]),
+            (
+                "Demo\\VariadicConsumer",
+                vec![Scalar(Integer), Scalar(StringKind)],
+            ),
+            (
+                "Demo\\VariadicMismatchConsumer",
+                vec![Scalar(StringKind), Scalar(Float)],
+            ),
+            ("Demo\\MixedBindingsConsumer", vec![Scalar(Integer)]),
+            (r"Demo\MixedBindingsChild", vec![Scalar(Float)]),
+        ] {
+            let mut slots = vec![constructor_target(r"Demo\Configured")];
+            slots.extend(arguments);
+            bindings.push(ConstructorBinding {
+                class: class.to_owned(),
+                slots: Some(slots),
+            });
+        }
         let mut actual = extract_with_wiring(
             &project.0,
             &ConstructorWiring {
-                bindings: bindings.collect(),
+                bindings,
                 ..Default::default()
             },
         )
@@ -994,6 +1084,12 @@ trait InnerCloneTrait {
             ("Demo\\CopiedConsumer::direct", "Demo\\Configured::run"),
             ("Demo\\ExplicitConsumer::local", "Demo\\Configured::run"),
             ("Demo\\MixedConsumer::direct", "Demo\\Configured::run"),
+            ("Demo\\IntegerConsumer::run", "Demo\\Configured::run"),
+            ("Demo\\StringArgumentConsumer::run", "Demo\\Configured::run"),
+            ("Demo\\NullableScalarConsumer::run", "Demo\\Configured::run"),
+            ("Demo\\UnionConsumer::run", "Demo\\Configured::run"),
+            ("Demo\\BooleanUnionConsumer::run", "Demo\\Configured::run"),
+            ("Demo\\VariadicConsumer::run", "Demo\\Configured::run"),
         ]);
         marked.sort();
         expected.sort();
@@ -1033,7 +1129,7 @@ class Consumer {
     let wiring = ConstructorWiring {
         bindings: vec![ConstructorBinding {
             class: "Demo\\Consumer".to_owned(),
-            slots: Some(vec![Some(constructor_target("Demo\\Configured"))]),
+            slots: Some(vec![constructor_target("Demo\\Configured")]),
         }],
         ..Default::default()
     };
@@ -1073,9 +1169,9 @@ class_alias(Child::class, 'Demo\ChildAlias');
     );
     let binding = |class: &str, implementation: &str| ConstructorBinding {
         class: class.to_owned(),
-        slots: Some(vec![Some(symgraph_graph::ConstructorTarget {
+        slots: Some(vec![ConstructorSlot::Service(ConstructorTarget {
             id: class.to_owned(),
-            ..constructor_target(implementation)
+            ..target(implementation)
         })]),
     };
     for (alias, implementation, supported) in [
@@ -1100,8 +1196,12 @@ class_alias(Child::class, 'Demo\ChildAlias');
     }
 }
 
-fn constructor_target(class: &str) -> symgraph_graph::ConstructorTarget {
-    symgraph_graph::ConstructorTarget {
+fn constructor_target(class: &str) -> ConstructorSlot {
+    ConstructorSlot::Service(target(class))
+}
+
+fn target(class: &str) -> ConstructorTarget {
+    ConstructorTarget {
         id: class.to_owned(),
         class: class.to_owned(),
         ordinary: true,

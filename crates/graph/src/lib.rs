@@ -182,7 +182,7 @@ pub struct InheritedMethod {
     pub declaration: Identity,
 }
 
-/// Visible container bindings, with unknown constructor arguments left unset.
+/// Visible container constructor bindings.
 #[derive(Debug, Default)]
 pub struct ConstructorWiring {
     pub bindings: Vec<ConstructorBinding>,
@@ -193,7 +193,24 @@ pub struct ConstructorWiring {
 #[derive(Debug)]
 pub struct ConstructorBinding {
     pub class: String,
-    pub slots: Option<Vec<Option<ConstructorTarget>>>,
+    /// Opaque bindings have no positional evidence.
+    pub slots: Option<Vec<ConstructorSlot>>,
+}
+
+#[derive(Debug)]
+pub enum ConstructorSlot {
+    Service(ConstructorTarget),
+    Scalar(ScalarKind),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarKind {
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Null,
 }
 
 #[derive(Debug)]

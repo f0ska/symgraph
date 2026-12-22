@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use symgraph_graph::{ConstructorBinding, ConstructorTarget, ConstructorWiring};
+use symgraph_graph::{
+    ConstructorBinding, ConstructorSlot, ConstructorTarget, ConstructorWiring, ScalarKind,
+};
 
-use super::{ContainerRecords, field, php_name};
+use super::{ContainerRecords, field, php_identifier, php_name};
 
 enum Service<'a> {
     Definition(&'a Value),
@@ -75,7 +77,7 @@ pub(super) fn collect(
                             arguments
                                 .iter()
                                 .map(|argument| {
-                                    constructor_target(argument, &ids, default.map(|(id, _)| id))
+                                    constructor_slot(argument, &ids, default.map(|(id, _)| id))
                                 })
                                 .collect()
                         }),
@@ -178,6 +180,57 @@ fn resolve<'a>(id: &str, ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
             Service::Opaque => return None,
         }
     }
+}
+
+fn constructor_slot(
+    argument: &Value,
+    ids: &Services<'_>,
+    default: Option<&str>,
+) -> ConstructorSlot {
+    let kind = match argument {
+        Value::String(value) if !ambiguous_string(value) => ScalarKind::String,
+        Value::Number(value) if value.is_i64() => ScalarKind::Integer,
+        Value::Number(value) if value.is_f64() => ScalarKind::Float,
+        Value::Bool(_) => ScalarKind::Boolean,
+        Value::Null => ScalarKind::Null,
+        _ => {
+            return constructor_target(argument, ids, default)
+                .map_or(ConstructorSlot::Unknown, ConstructorSlot::Service);
+        }
+    };
+    ConstructorSlot::Scalar(kind)
+}
+
+fn ambiguous_string(value: &str) -> bool {
+    value
+        .split_once("::")
+        .is_some_and(|(class, case)| php_name(class) && php_identifier(case))
+        || value.split("%env(").skip(1).any(|tail| tail.contains(")%"))
+        || value
+            .match_indices("env_")
+            .any(|(index, marker)| internal_env_placeholder(&value[index + marker.len()..]))
+}
+
+fn internal_env_placeholder(tail: &str) -> bool {
+    let Some((prefix, rest)) = tail.split_once('_') else {
+        return false;
+    };
+    if prefix.len() != 16 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    // The transformed environment name contains only word characters and can
+    // contain underscores, so check each underscore as a possible separator.
+    let name_and_hash = rest
+        .as_bytes()
+        .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+        .next()
+        .unwrap_or_default();
+    name_and_hash.iter().enumerate().any(|(index, byte)| {
+        *byte == b'_'
+            && name_and_hash
+                .get(index + 1..index + 33)
+                .is_some_and(|hash| hash.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 fn constructor_target(

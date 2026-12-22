@@ -49,7 +49,7 @@ return static function (ContainerConfigurator $container): void {
         ->tag('event_dispatcher.dispatcher', ['name' => 'fixture.separate_dispatcher'])
         ->public();
     $services->set('fixture.wired_dispatch', WiredDispatch::class)
-        ->args([service('fixture.default_dispatcher'), service('fixture.separate_dispatcher')])->public();
+        ->args([service('fixture.default_dispatcher'), service('fixture.separate_dispatcher'), '42', 10])->public();
     $services->set('fixture.conflicting_dispatch', ConflictingDispatch::class)
         ->args([service('event_dispatcher')])->public();
     $services->set('.fixture.conflicting_dispatch', ConflictingDispatch::class)

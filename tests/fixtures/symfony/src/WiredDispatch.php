@@ -11,6 +11,8 @@ final class WiredDispatch
     public function __construct(
         private readonly EventDispatcherInterface $default,
         EventDispatcherInterface $secondary,
+        string $label,
+        int $limit,
     ) {
         $this->separate = $secondary;
     }
