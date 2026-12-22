@@ -267,22 +267,19 @@ impl<T: Default> UnpackedArray<T> {
         value: &impl Fn(&Expression<'arena>) -> Option<T>,
         spread: &impl Fn(&Expression<'arena>) -> Option<Self>,
     ) -> Option<Self> {
-        if matches!(
-            expression.unparenthesized(),
-            Expression::Variable(Variable::Direct(_)) | Expression::Call(_) | Expression::Access(_)
-        ) && let Some(array) = spread(expression)
-        {
-            return Some(array);
-        }
-        let mut array = Self::default();
+        // Literal syntax preserves insertion order and overwritten expressions.
+        // For other operands, the inferred shape determines what we can use.
         let elements = match expression.unparenthesized() {
             Expression::Array(array) => &array.elements,
             Expression::LegacyArray(array) => &array.elements,
             _ => {
-                array.uncertain = true;
-                return Some(array);
+                return Some(spread(expression).unwrap_or_else(|| Self {
+                    uncertain: true,
+                    ..Self::default()
+                }));
             }
         };
+        let mut array = Self::default();
         for element in elements {
             match element {
                 ArrayElement::Value(item) => array.append(value(item.value))?,

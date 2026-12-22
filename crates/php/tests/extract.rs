@@ -797,6 +797,35 @@ function optionalArgs(): array { return ['type' => 'Item', 'verb' => 'changed'];
     fs::write(&caller_path, returned_arrays).unwrap();
     let (_, lines) = event_sites(returned_arrays);
     assert_eq!(lines, [18, 19, 20, 21, 28, 29, 30, 31, 35, 36, 37]);
+    let expression_calls = r#"<?php
+namespace { const GLOBAL_ARGS = ['changed', 'Item', 'ok']; }
+namespace Demo {
+const ARGS = ['verb' => 'changed', 'type' => 'Item', 'required' => 'ok'];
+function emit(Publisher $publisher, bool $flag, ?array $maybe): void {
+    $known = ['verb' => 'changed', 'type' => 'Item', 'required' => 'ok'];
+    $data = ['args' => $known];
+    $key = 'known';
+    $publisher->publish(...ARGS);
+    $publisher->publish(...\GLOBAL_ARGS);
+    $publisher->publish(...$data['args']);
+    $publisher->publish(...($flag ? $known : ARGS));
+    $publisher->publish(...($data['args'] ?? ARGS));
+    $publisher->publish(...(match ($flag) { true => $known, false => ARGS }));
+    $publisher->publish(...($copy = ARGS));
+    $publisher->publish(...($known + []));
+    $publisher->publish(...((array) $known));
+    $publisher->publish(...(@$known));
+    $publisher->publish(...($$key));
+    $publisher->publish(...[...$data['args'], 'required' => 'other']);
+    $publisher->publish(...[...ARGS, 'type' => 'Other']);
+    $publisher->publish(...($maybe ?? ARGS));
+    $publisher->publish(...($flag ? $known : ['verb' => 'other', 'type' => 'Item', 'required' => 'ok']));
+}
+}
+"#;
+    fs::write(&caller_path, expression_calls).unwrap();
+    let (_, lines) = event_sites(expression_calls);
+    assert_eq!(lines, (9..=20).collect::<Vec<_>>());
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
