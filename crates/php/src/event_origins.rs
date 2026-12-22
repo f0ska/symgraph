@@ -3,7 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_analyzer::artifacts::AnalysisArtifacts;
-use mago_codex::{metadata::CodebaseMetadata, ttype::atomic::array::key::ArrayKey};
+use mago_codex::{
+    metadata::CodebaseMetadata,
+    ttype::{
+        atomic::array::{TArray, key::ArrayKey},
+        union::TUnion,
+    },
+};
 use mago_names::ResolvedNames;
 use mago_php_version::PHPVersion;
 use mago_span::HasSpan;
@@ -69,12 +75,68 @@ enum CallArgument<T> {
     UnknownSpread,
 }
 
+// A variable's inferred array can provide strings at a wrapper call. It
+// cannot identify which wrapper parameter supplied a constructor argument.
+fn variable_arguments(
+    expression: &Expression<'_>,
+    artifacts: &AnalysisArtifacts,
+) -> Option<Vec<CallArgument<String>>> {
+    let ty = artifacts.get_expression_type(expression.unparenthesized())?;
+    if ty.possibly_undefined() {
+        return None;
+    }
+    if ty.is_empty_array() {
+        return Some(Vec::new());
+    }
+    let string = |ty: &TUnion| {
+        str::from_utf8(ty.get_single_literal_string_value()?)
+            .ok()
+            .map(str::to_owned)
+    };
+    let mut arguments = Vec::new();
+    match ty.get_single_array()? {
+        TArray::List(list) => {
+            let elements = list.known_elements.as_ref()?;
+            if list.known_count != Some(elements.len()) {
+                return None;
+            }
+            for (position, (&index, (optional, value))) in elements.iter().enumerate() {
+                if index != position || *optional || value.possibly_undefined() {
+                    return None;
+                }
+                arguments.push(CallArgument::Positional(string(value)));
+            }
+        }
+        TArray::Keyed(array) if array.parameters.is_none() => {
+            let items = array.known_items.as_ref()?;
+            for (key, (optional, value)) in items.iter() {
+                if *optional || value.possibly_undefined() {
+                    return None;
+                }
+                arguments.push(match key {
+                    ArrayKey::String(name) => {
+                        CallArgument::Named(name.as_bytes().to_vec(), string(value))
+                    }
+                    // Mago's keyed map does not preserve PHP insertion order.
+                    ArrayKey::Integer(_) if items.len() == 1 => {
+                        CallArgument::Positional(string(value))
+                    }
+                    _ => return None,
+                });
+            }
+        }
+        _ => return None,
+    }
+    Some(arguments)
+}
+
 impl<T: Default> CallShape<T> {
     fn from_arguments<'arena>(
         arguments: &ArgumentList<'arena>,
         version: PHPVersion,
         artifacts: &AnalysisArtifacts,
         value: impl Fn(&Expression<'arena>) -> Option<T>,
+        spread: impl Fn(&Expression<'arena>) -> Option<Vec<CallArgument<T>>>,
     ) -> Self {
         let mut shape = Self::default();
         let mut explicit_name = false;
@@ -94,7 +156,19 @@ impl<T: Default> CallShape<T> {
                     shape.invalid |= explicit_name;
                     if argument.ellipsis.is_some() {
                         unpacked = true;
-                        shape.unpack(argument.value, version, artifacts, &value);
+                        if variable(argument.value).is_some() {
+                            if let Some(items) = spread(argument.value) {
+                                shape.invalid |= version < PHPVersion::PHP80
+                                    && items
+                                        .iter()
+                                        .any(|item| matches!(item, CallArgument::Named(..)));
+                                shape.arguments.extend(items);
+                            } else {
+                                shape.arguments.push(CallArgument::UnknownSpread);
+                            }
+                        } else {
+                            shape.unpack(argument.value, version, artifacts, &value);
+                        }
                     } else {
                         shape.invalid |= unpacked;
                     }
@@ -415,7 +489,9 @@ impl EventOrigins {
         if !matches!(call, Call::Function(_)) && positional(args).count() != args.arguments.len() {
             self.non_positional_calls.insert(
                 locator(path, call.span()),
-                CallShape::from_arguments(args, self.version, artifacts, string_value),
+                CallShape::from_arguments(args, self.version, artifacts, string_value, |expr| {
+                    variable_arguments(expr, artifacts)
+                }),
             );
         }
     }
@@ -574,7 +650,7 @@ impl EventOrigins {
         };
         let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
         let constructor_shape =
-            CallShape::from_arguments(arguments, self.version, artifacts, forwarded);
+            CallShape::from_arguments(arguments, self.version, artifacts, forwarded, |_| None);
 
         let mut dispatches = Vec::new();
         for statement in statements {

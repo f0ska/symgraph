@@ -686,6 +686,55 @@ function emit(Publisher $publisher): void {
     )
     .unwrap();
     assert_eq!((null_key, origin_total()), (4, 3));
+    let variable_calls = r#"<?php
+namespace Demo;
+function emit(Publisher $publisher, string $unknown, array $extra): void {
+    $args = ['changed', 'Item', $unknown];
+    $publisher->publish(...$args);
+    $args = ['required' => $unknown, 'type' => 'Item', 'verb' => 'changed'];
+    $publisher->publish(...$args);
+    $tail = ['type' => 'Item'];
+    $publisher->publish('changed', ...$tail, required: 'ok');
+    $args = ['changed', $unknown, 'ok'];
+    $publisher->publish(...$args);
+    $args = ['changed', 'Item'];
+    $publisher->publish(...$args);
+    $publisher->publish(...$extra);
+    $args = [7 => 'Item', 2 => 'changed', 9 => 'ok'];
+    $publisher->publish(...$args);
+    $args = ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok'];
+    $publisher->publish(...$args, type: 'Other');
+    $head = ['changed', 'Item'];
+    $empty = [];
+    $publisher->publish(...$head, ...$empty);
+    $publisher->publish(...$empty, ...$head, required: 'ok');
+}
+"#;
+    fs::write(&caller_path, variable_calls).unwrap();
+    let event_sites = |source: &str| {
+        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let answer = graph
+            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .unwrap();
+        let lines: Vec<_> = answer
+            .occurrences
+            .iter()
+            .filter(|o| o.source.name == "Demo\\emit")
+            .map(|o| {
+                let Locator::Php { start, .. } = o.locator else {
+                    panic!("expected PHP call")
+                };
+                source[..*start as usize].lines().count()
+            })
+            .collect();
+        (answer.total, lines)
+    };
+    let (_, lines) = event_sites(variable_calls);
+    assert_eq!(lines, [5, 7, 9, 22]);
+    set_platform("8.0.0");
+    let (_, lines) = event_sites(variable_calls);
+    assert_eq!(lines, [5, 7]);
+    set_platform("8.1.0");
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {
@@ -763,21 +812,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
         ("category: $type, Action: $verb, unused: $unused", 1),
     ] {
         constructor(arguments);
-        let graph = Graph::new([extract(&project.0).unwrap()]);
-        let answer = graph
-            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
-            .unwrap();
-        let lines: Vec<_> = answer
-            .occurrences
-            .iter()
-            .filter(|o| o.source.name == "Demo\\emit")
-            .map(|o| {
-                let Locator::Php { start, .. } = o.locator else {
-                    panic!("expected PHP call")
-                };
-                named_calls[..*start as usize].lines().count()
-            })
-            .collect();
+        let (actual, lines) = event_sites(named_calls);
         assert_eq!(
             lines,
             if total == 17 {
@@ -787,7 +822,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
             },
             "{arguments}"
         );
-        assert_eq!(answer.total, total, "{arguments}");
+        assert_eq!(actual, total, "{arguments}");
     }
     fs::write(&caller_path, callers).unwrap();
     fs::write(&publisher_path, &publisher_source).unwrap();
