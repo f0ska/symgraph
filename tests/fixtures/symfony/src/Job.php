@@ -2,4 +2,4 @@
 
 namespace Fixture;
 
-final class Job {}
+final class Job implements JobMessage {}

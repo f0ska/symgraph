@@ -2649,7 +2649,10 @@ namespace Symfony\Component\Messenger {
 }
 namespace Demo {
     use Symfony\Component\Messenger\{Envelope, MessageBusInterface};
-    final class Job {}
+    interface Work {}
+    interface Scheduled extends Work {}
+    abstract class BaseJob implements Scheduled {}
+    final class Job extends basejob {}
     final class OtherJob {}
     final class Renamed implements MessageBusInterface {
         public function dispatch(object $payload, array $stamps = []): Envelope { return new Envelope(); }
@@ -2726,6 +2729,16 @@ namespace Demo {
             },
         )
         .unwrap();
+        let hierarchy = evidence
+            .message_hierarchies
+            .iter()
+            .find(|item| item.name == r"Demo\Job")
+            .unwrap();
+        assert_eq!(
+            hierarchy.ancestors,
+            [r"Demo\BaseJob", r"Demo\Scheduled", r"Demo\Work"]
+        );
+        assert!(hierarchy.concrete && hierarchy.complete);
         let sites: Vec<_> = evidence
             .occurrences
             .iter()

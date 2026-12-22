@@ -35,7 +35,8 @@ The fixture pins Symfony FrameworkBundle, Console and Messenger to 8.2.2. Compos
 | Query | Expected evidence |
 | --- | --- |
 | `references message:Fixture\Job` | Direct dispatches from `Publisher::command` on `command.bus` and `Publisher::query` on `query.bus`, plus the possible path from `Publisher::throughCommand` through `Publisher::dispatchCommand` on `command.bus`. |
-| `dependencies message:Fixture\Job` | Two registered handlers and a sender route to `messenger.transport.async`. |
+| `dependencies message:Fixture\Job` | Two registered handlers and a sender route to `messenger.transport.async` inherited from the configured `Fixture\JobMessage` interface. |
+| `references message:Fixture\JobMessage` | The same three dispatch occurrences through the implemented interface. |
 | `origins Fixture\JobHandler::run` | The positional dispatch and the wrapper path on `command.bus`. The explicit tag in `config/services.php` sets priority 7 and `from_transport: async`. |
 | `origins Fixture\AutoHandler::__invoke` | The named dispatch on `query.bus`. The attribute in `src/AutoHandler.php` selects the bus. |
 | `callers` on either handler | Zero direct invocations. |

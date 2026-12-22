@@ -58,6 +58,7 @@ class Acceptance(unittest.TestCase):
         self.assertCountEqual(
             [fact["details"]["bus"] for fact in incoming], ["command.bus", "command.bus", "query.bus"],
         )
+        self.assertEqual(self.facts("references", r"message:Fixture\JobMessage", "dispatches_message"), incoming)
         dispatches = {fact["details"]["bus"]: fact for fact in incoming
                       if "dispatch_path" not in fact["details"]}
         wrapper, = [fact for fact in incoming if "dispatch_path" in fact["details"]]

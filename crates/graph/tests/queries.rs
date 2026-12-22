@@ -622,12 +622,19 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
 }
 
 #[test]
-fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
+fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
     let parent = id(Kind::Method, "ParentHandler::run");
     let child = id(Kind::Method, "ChildHandler::run");
     let other = id(Kind::Method, "OtherHandler::run");
     let publisher = id(Kind::Function, "publish");
-    let job = id(Kind::Message, r"App\Job");
+    let job = id(Kind::Message, r"App\Nested\Job");
+    let deepest = id(Kind::Message, r"App\Nested\*");
+    let typed_job = id(Kind::Message, r"App\Nested\TypedJob");
+    let typed_base = id(Kind::Message, r"App\TypedBase");
+    let base = id(Kind::Message, r"App\Base");
+    let namespace = id(Kind::Message, r"App\*");
+    let unrelated_namespace = id(Kind::Message, r"Ap\*");
+    let global = id(Kind::Message, "*");
     let event = id(Kind::Event, "event");
     let sender = id(Kind::Service, "messenger.transport.async");
     let edge = |source: &Identity, relation, start, targets: &[&Identity], bus: Option<&str>| {
@@ -675,9 +682,14 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
     let mut route = edge(&job, Relation::RoutedTo, 2, &[&sender], None);
     route.details.transport = Some("async".to_owned());
     route.details.attribute_fallback = true;
-    let mut registration = edge(&job, Relation::HandledBy, 3, &[&child], Some("command"));
+    let mut registration = edge(&base, Relation::HandledBy, 3, &[&child], Some("command"));
     registration.details.handler_service = Some("handler".to_owned());
     registration.details.from_transport = Some("async".to_owned());
+    let sender_route = |source: &Identity, start| {
+        let mut edge = edge(source, Relation::RoutedTo, start, &[], None);
+        edge.details.transport = Some("unresolved_sender".to_owned());
+        edge
+    };
     let mut wrapped = edge(
         &publisher,
         Relation::DispatchesMessage,
@@ -693,10 +705,37 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
     let mut unknown = edge(&publisher, Relation::DispatchesMessage, 40, &[&job], None);
     unknown.details.dispatch_path = wrapped.details.dispatch_path.clone();
     let graph = Graph::new([Evidence {
-        declarations: vec![Declaration {
-            identity: parent.clone(),
-            locator: Some(site(1)),
-        }],
+        message_hierarchies: [
+            MessageHierarchy {
+                name: typed_job.name.clone(),
+                ancestors: vec![typed_base.name.clone()],
+                concrete: true,
+                complete: true,
+            },
+            MessageHierarchy {
+                name: job.name.clone(),
+                ancestors: vec![base.name.clone()],
+                concrete: true,
+                complete: true,
+            },
+            MessageHierarchy {
+                name: base.name.clone(),
+                ancestors: vec![],
+                concrete: false,
+                complete: true,
+            },
+        ]
+        .into(),
+        declarations: vec![
+            Declaration {
+                identity: parent.clone(),
+                locator: Some(site(1)),
+            },
+            Declaration {
+                identity: deepest.clone(),
+                locator: None,
+            },
+        ],
         inherited_methods: vec![InheritedMethod {
             receiver: child.clone(),
             declaration: parent.clone(),
@@ -730,6 +769,18 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
             registration,
             edge(&job, Relation::HandledBy, 70, &[&other], Some("query")),
             route,
+            sender_route(&namespace, 71),
+            sender_route(&unrelated_namespace, 72),
+            sender_route(&global, 73),
+            edge(
+                &typed_job,
+                Relation::HandledBy,
+                74,
+                &[&other],
+                Some("query"),
+            ),
+            sender_route(&typed_base, 75),
+            edge(&job, Relation::HandledBy, 76, &[&child], Some("command")),
         ],
         coverage: vec![
             coverage(
@@ -744,11 +795,18 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
                 Producer::Container,
                 vec![
                     gap(Relation::Injects, None, None),
-                    gap(
-                        Relation::HandledBy,
-                        Some(vec![other.clone()]),
-                        Some("query"),
-                    ),
+                    Gap {
+                        owner: Some(deepest.clone()),
+                        ..gap(Relation::RoutedTo, None, None)
+                    },
+                    Gap {
+                        owner: Some(id(Kind::Message, "OtherMessage")),
+                        ..gap(
+                            Relation::HandledBy,
+                            Some(vec![other.clone()]),
+                            Some("query"),
+                        )
+                    },
                 ],
             ),
         ],
@@ -763,7 +821,7 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
             .unwrap();
         assert_eq!(answer.total, 3);
         assert_eq!(answer.occurrences[0].locator, &site(location));
-        assert_eq!(answer.registrations.len(), 1);
+        assert_eq!(answer.registrations.len(), if offset == 0 { 1 } else { 2 });
         assert_eq!(answer.registrations[0].relation, relation);
         assert_eq!(answer.incomplete_sources, [Producer::Php]);
     }
@@ -796,9 +854,26 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
     );
     assert!(references.incomplete_sources.is_empty());
     let incoming = graph
-        .answer(Query::References, r"message:\App\Job", limit(10), 0, &[])
+        .answer(
+            Query::References,
+            r"message:\App\Nested\Job",
+            limit(10),
+            0,
+            &[],
+        )
         .unwrap();
     assert_eq!(incoming.total, 4);
+    for (subject, total) in [
+        (r"message:App\Base", 4),
+        (r"message:App\*", 4),
+        ("message:*", 4),
+        (r"message:Ap\*", 0),
+    ] {
+        let answer = graph
+            .answer(Query::References, subject, limit(10), 0, &[])
+            .unwrap();
+        assert_eq!(answer.total, total);
+    }
     assert_eq!(
         incoming
             .occurrences
@@ -816,16 +891,79 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
             .iter()
             .all(|site| site.details.dispatch_path.is_empty())
     );
-    assert!(incoming.incomplete_sources.is_empty());
+    assert_eq!(incoming.incomplete_sources, [Producer::Php]);
     assert!(matches!(
-        graph.answer(Query::References, r"message:App\job", limit(10), 0, &[]),
+        graph.answer(
+            Query::References,
+            r"message:App\Nested\job",
+            limit(10),
+            0,
+            &[]
+        ),
         Err(LookupError::Unknown)
     ));
     let dependencies = graph
-        .answer(Query::Dependencies, r"message:App\Job", limit(10), 0, &[])
+        .answer(
+            Query::Dependencies,
+            r"message:App\Nested\Job",
+            limit(10),
+            0,
+            &[],
+        )
         .unwrap();
-    assert_eq!(dependencies.total, 3);
-    let route = serde_json::to_value(&dependencies.occurrences[2]).unwrap();
+    assert_eq!(dependencies.total, 5);
+    assert_eq!(dependencies.incomplete_sources, [Producer::Container]);
+    assert!(
+        dependencies
+            .occurrences
+            .iter()
+            .any(|item| item.source == &namespace)
+    );
+    assert!(
+        !dependencies
+            .occurrences
+            .iter()
+            .any(|item| item.source == &global)
+    );
+    let typed_dependencies = graph
+        .answer(
+            Query::Dependencies,
+            r"message:App\Nested\TypedJob",
+            limit(10),
+            0,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(typed_dependencies.total, 2);
+    assert!(
+        typed_dependencies
+            .occurrences
+            .iter()
+            .any(|item| item.source == &typed_base)
+    );
+    assert!(typed_dependencies.incomplete_sources.is_empty());
+    let abstract_dependencies = graph
+        .answer(Query::Dependencies, r"message:App\Base", limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(abstract_dependencies.total, 2);
+    assert!(
+        abstract_dependencies
+            .occurrences
+            .iter()
+            .any(|item| item.source == &global)
+    );
+    let wildcard_dependencies = graph
+        .answer(Query::Dependencies, r"message:App\*", limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(wildcard_dependencies.total, 1);
+    let route = serde_json::to_value(
+        dependencies
+            .occurrences
+            .iter()
+            .find(|item| item.details.attribute_fallback)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         route["details"],
         serde_json::json!({"transport": "async", "attribute_fallback": true})
@@ -834,4 +972,85 @@ fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
         .answer(Query::Callers, &parent.name, limit(10), 0, &[])
         .unwrap();
     assert_eq!(callers.total, 0);
+}
+
+#[test]
+fn namespace_wildcard_coverage_tracks_nonconcrete_dispatches_by_bus() {
+    let job = id(Kind::Message, r"Shared\Job");
+    let concrete = id(Kind::Message, r"Ap\Job");
+    let wildcard = id(Kind::Message, r"App\*");
+    let handler = id(Kind::Method, "Handler::run");
+    let other_handler = id(Kind::Method, "OtherHandler::run");
+    let publisher = id(Kind::Function, "publish");
+    let edge = |source: &Identity, relation, start, target: &Identity, bus: &str| {
+        let mut item = occurrence(
+            source.clone(),
+            relation,
+            start,
+            vec![Target {
+                identity: target.clone(),
+                resolution: Resolution::Resolved,
+                role: None,
+                di_supported: false,
+            }],
+        );
+        item.details.bus = Some(bus.to_owned());
+        if relation == Relation::HandledBy {
+            item.producer = Producer::Container;
+        }
+        item
+    };
+    let graph = Graph::new([Evidence {
+        message_hierarchies: [
+            MessageHierarchy {
+                name: job.name.clone(),
+                ancestors: vec![],
+                concrete: false,
+                complete: true,
+            },
+            MessageHierarchy {
+                name: concrete.name.clone(),
+                ancestors: vec![],
+                concrete: true,
+                complete: true,
+            },
+        ]
+        .into(),
+        occurrences: vec![
+            edge(&publisher, Relation::DispatchesMessage, 10, &job, "command"),
+            edge(
+                &publisher,
+                Relation::DispatchesMessage,
+                20,
+                &concrete,
+                "query",
+            ),
+            edge(&wildcard, Relation::HandledBy, 30, &handler, "command"),
+            edge(&wildcard, Relation::HandledBy, 40, &other_handler, "query"),
+            edge(
+                &id(Kind::Message, "*"),
+                Relation::HandledBy,
+                50,
+                &handler,
+                "global",
+            ),
+        ],
+        ..Evidence::default()
+    }]);
+
+    for (query, subject, incomplete_sources) in [
+        (Query::References, r"message:App\*", &[Producer::Php][..]),
+        (Query::Origins, &handler.name, &[Producer::Php][..]),
+        (Query::Origins, &other_handler.name, &[][..]),
+    ] {
+        let answer = graph.answer(query, subject, limit(10), 0, &[]).unwrap();
+        assert_eq!(answer.total, 0);
+        assert!(answer.registrations.is_empty());
+        assert_eq!(answer.incomplete_sources, incomplete_sources, "{subject}");
+    }
+    let global = graph
+        .answer(Query::References, "message:*", limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(global.total, 2);
+    assert!(global.incomplete_sources.is_empty());
 }

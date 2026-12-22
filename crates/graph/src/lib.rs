@@ -242,8 +242,17 @@ pub struct ConstructorTarget {
     pub ordinary: bool,
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MessageHierarchy {
+    pub name: String,
+    pub ancestors: Vec<String>,
+    pub concrete: bool,
+    pub complete: bool,
+}
+
 #[derive(Default)]
 pub struct Evidence {
+    pub message_hierarchies: Vec<MessageHierarchy>,
     pub declarations: Vec<Declaration>,
     pub inherited_methods: Vec<InheritedMethod>,
     pub occurrences: Vec<Occurrence>,

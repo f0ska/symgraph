@@ -34,7 +34,7 @@ The 'event:<key>' subject selects the default dispatcher.
 Each indexed additional dispatcher costs one extra Console export per build.
 Message references show direct dispatches and possible origins through one PHP wrapper across buses.
 Message dependencies show configured handlers and sender routes.
-Messenger origins require an exact message key and a confirmed matching bus.
+Messenger origins match registered type and wildcard keys on a confirmed bus.
 Messenger facts describe dispatch sites and configuration. Runtime delivery requires separate evidence.
 Use the PHP callable name to find dispatch sites for a listener or message handler.
   symgraph origins 'App\EventListener\OrderListener::onOrderCreated'

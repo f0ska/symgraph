@@ -39,6 +39,30 @@ pub(crate) fn declarations(
         }
     };
     for class in metadata.class_likes.values() {
+        if class.kind.is_class() || class.kind.is_interface() || class.kind.is_enum() {
+            let mut complete = !class.has_incomplete_hierarchy();
+            let mut ancestors: Vec<_> = class
+                .all_parent_classes
+                .iter()
+                .chain(&class.all_parent_interfaces)
+                .filter_map(|name| {
+                    let parent = metadata.class_likes.get(name);
+                    complete &= parent.is_some_and(|parent| !parent.has_incomplete_hierarchy());
+                    parent.map(|parent| parent.original_name.to_string())
+                })
+                .collect();
+            ancestors.sort();
+            ancestors.dedup();
+            evidence
+                .message_hierarchies
+                .push(symgraph_graph::MessageHierarchy {
+                    name: class.original_name.to_string(),
+                    ancestors,
+                    concrete: !class.flags.is_abstract() && !class.kind.is_interface(),
+                    complete,
+                });
+        }
+
         add(
             Identity::new(Kind::Class, class.original_name.to_string()),
             class.span,

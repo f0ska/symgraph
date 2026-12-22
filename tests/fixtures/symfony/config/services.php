@@ -5,7 +5,7 @@ use Fixture\ConfiguredOperation;
 use Fixture\ConflictingOperation;
 use Fixture\ConflictingDispatch;
 use Fixture\AutoHandler;
-use Fixture\Job;
+use Fixture\JobMessage;
 use Fixture\JobHandler;
 use Fixture\Publisher;
 use Fixture\Inherited;
@@ -28,7 +28,7 @@ return static function (ContainerConfigurator $container): void {
             'default_bus' => 'command.bus',
             'buses' => ['command.bus' => [], 'query.bus' => []],
             'transports' => ['async' => 'in-memory://'],
-            'routing' => [Job::class => 'async'],
+            'routing' => [JobMessage::class => 'async'],
         ],
     ]);
     $services = $container->services();
