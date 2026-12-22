@@ -408,6 +408,24 @@ impl Graph {
         offset: usize,
         argument_filters: &[(usize, String)],
     ) -> Result<Answer<'_>, LookupError> {
+        let subject = self.resolve_subject(query, subject)?;
+        let matching = QueryMatching::new(self, query, subject);
+        let selection = matching.select(argument_filters);
+        let incomplete_sources = matching.incomplete_sources(selection.alias_only);
+        let page = matching.page(&selection, limit, offset);
+        Ok(Answer {
+            query,
+            subject,
+            incomplete_sources,
+            occurrences: page.occurrences,
+            registrations: page.registrations,
+            unresolved_count: selection.unresolved_count,
+            total: selection.occurrences.len(),
+            truncated: page.truncated,
+        })
+    }
+
+    fn resolve_subject(&self, query: Query, subject: &str) -> Result<&Identity, LookupError> {
         let keys = if let Some(name) = subject.strip_prefix("service:") {
             vec![(Kind::Service, name.to_owned(), None)]
         } else if let Some(name) = subject.strip_prefix("event:") {
@@ -450,57 +468,164 @@ impl Graph {
             return Err(LookupError::NotCallable);
         }
 
-        let matches_subject = |occurrence: &Occurrence, target: &Target| {
-            (query == Query::References
-                && subject.kind == Kind::Message
-                && occurrence.relation == Relation::DispatchesMessage
-                && self.message_matches(&target.identity.name, &subject.name))
-                || &target.identity == subject
-                || (matches!(query, Query::References | Query::Origins)
-                    && is_registration(occurrence.relation)
-                    && &self.target_declaration(occurrence, target).identity == subject)
+        Ok(subject)
+    }
+
+    fn render_match<'a>(
+        &'a self,
+        occurrence: &'a Occurrence,
+        include_target: impl Fn(&Target) -> bool,
+    ) -> Match<'a> {
+        let targets: Vec<_> = occurrence
+            .targets
+            .iter()
+            .filter(|target| include_target(target))
+            .map(|target| MatchedTarget {
+                target,
+                declaration: self.target_declaration(occurrence, target).locator.as_ref(),
+            })
+            .collect();
+        Match {
+            relation: occurrence.relation,
+            source: &occurrence.source,
+            targets,
+            locator: &occurrence.locator,
+            producer: occurrence.producer,
+            details: &occurrence.details,
+            resolution: if occurrence.targets.is_empty() {
+                "unresolved"
+            } else if occurrence
+                .targets
+                .iter()
+                .any(|target| target.resolution == Resolution::Possible)
+            {
+                "possible"
+            } else {
+                "resolved"
+            },
+        }
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics<'_> {
+        let covered_roots = self
+            .coverage
+            .iter()
+            .flat_map(|coverage| coverage.source.roots.iter().map(String::as_str))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Diagnostics {
+            environment: "dev",
+            covered_roots,
+            coverage: &self.coverage,
+        }
+    }
+}
+
+struct QueryMatching<'a> {
+    graph: &'a Graph,
+    query: Query,
+    subject: &'a Identity,
+    registrations: Vec<&'a Occurrence>,
+    events: BTreeSet<&'a Identity>,
+    messages: BTreeSet<(&'a Identity, &'a str)>,
+    sender_keys: Option<BTreeSet<&'a str>>,
+}
+
+struct Selection<'a> {
+    occurrences: Vec<&'a Occurrence>,
+    unresolved_count: usize,
+    alias_only: bool,
+}
+
+struct Page<'a> {
+    occurrences: Vec<Match<'a>>,
+    registrations: Vec<Match<'a>>,
+    truncated: bool,
+}
+
+impl<'a> QueryMatching<'a> {
+    fn new(graph: &'a Graph, query: Query, subject: &'a Identity) -> Self {
+        let mut matching = Self {
+            graph,
+            query,
+            subject,
+            registrations: Vec::new(),
+            events: BTreeSet::new(),
+            messages: BTreeSet::new(),
+            sender_keys: (query == Query::Dependencies && subject.kind == Kind::Message)
+                .then(|| graph.sender_keys(&subject.name)),
         };
-        let mut registrations = Vec::new();
-        let mut events = BTreeSet::new();
-        let mut messages = BTreeSet::new();
         if query == Query::Origins {
-            for occurrence in &self.occurrences {
+            for occurrence in &graph.occurrences {
                 if is_registration(occurrence.relation)
                     && occurrence
                         .targets
                         .iter()
-                        .any(|target| matches_subject(occurrence, target))
+                        .any(|target| matching.matches_subject(occurrence, target))
                 {
                     if occurrence.relation == Relation::ListenedBy {
-                        events.insert(&occurrence.source);
+                        matching.events.insert(&occurrence.source);
                     } else if let Some(bus) = occurrence.details.bus.as_deref() {
-                        messages.insert((&occurrence.source, bus));
+                        matching.messages.insert((&occurrence.source, bus));
                     }
-                    registrations.push(occurrence);
+                    matching.registrations.push(occurrence);
                 }
             }
         }
-        let matches_target = |occurrence: &Occurrence, target: &Target| {
-            if query == Query::Origins {
-                match occurrence.relation {
-                    Relation::Dispatches => events.contains(&target.identity),
-                    Relation::DispatchesMessage => {
-                        occurrence.details.bus.as_deref().is_some_and(|bus| {
-                            messages.iter().any(|(message, registered_bus)| {
-                                bus == *registered_bus
-                                    && self.message_matches(&target.identity.name, &message.name)
-                            })
+        matching
+    }
+
+    fn matches_subject(&self, occurrence: &Occurrence, target: &Target) -> bool {
+        let Self {
+            graph,
+            query,
+            subject,
+            ..
+        } = *self;
+        (query == Query::References
+            && subject.kind == Kind::Message
+            && occurrence.relation == Relation::DispatchesMessage
+            && graph.message_matches(&target.identity.name, &subject.name))
+            || &target.identity == subject
+            || (matches!(query, Query::References | Query::Origins)
+                && is_registration(occurrence.relation)
+                && &graph.target_declaration(occurrence, target).identity == subject)
+    }
+
+    fn matches_target(&self, occurrence: &Occurrence, target: &Target) -> bool {
+        let query = self.query;
+        if query == Query::Origins {
+            match occurrence.relation {
+                Relation::Dispatches => self.events.contains(&target.identity),
+                Relation::DispatchesMessage => {
+                    occurrence.details.bus.as_deref().is_some_and(|bus| {
+                        self.messages.iter().any(|(message, registered_bus)| {
+                            bus == *registered_bus
+                                && self
+                                    .graph
+                                    .message_matches(&target.identity.name, &message.name)
                         })
-                    }
-                    _ => false,
+                    })
                 }
-            } else {
-                matches_subject(occurrence, target)
+                _ => false,
             }
-        };
-        let sender_keys = (query == Query::Dependencies && subject.kind == Kind::Message)
-            .then(|| self.sender_keys(&subject.name));
-        let mut selected: Vec<_> = self
+        } else {
+            self.matches_subject(occurrence, target)
+        }
+    }
+
+    fn select(&self, argument_filters: &[(usize, String)]) -> Selection<'a> {
+        let Self {
+            graph,
+            query,
+            subject,
+            sender_keys,
+            ..
+        } = self;
+        let query = *query;
+        let subject = *subject;
+        let mut selected: Vec<_> = graph
             .occurrences
             .iter()
             .filter(|occurrence| {
@@ -515,22 +640,22 @@ impl Graph {
                     occurrence
                         .targets
                         .iter()
-                        .any(|target| matches_target(occurrence, target))
+                        .any(|target| self.matches_target(occurrence, target))
                 };
                 match query {
                     Query::Origins => occurrence.producer == Producer::Php && includes_subject(),
                     Query::References => includes_subject(),
                     Query::Dependencies => {
-                        if let Some(keys) = &sender_keys {
+                        if let Some(keys) = sender_keys {
                             match occurrence.relation {
                                 Relation::HandledBy => {
-                                    self.message_matches(&subject.name, &occurrence.source.name)
+                                    graph.message_matches(&subject.name, &occurrence.source.name)
                                 }
                                 Relation::RoutedTo if !occurrence.details.attribute_fallback => {
                                     keys.contains(occurrence.source.name.as_str())
                                 }
                                 Relation::RoutedTo => {
-                                    self.message_matches(&subject.name, &occurrence.source.name)
+                                    graph.message_matches(&subject.name, &occurrence.source.name)
                                 }
                                 _ => false,
                             }
@@ -558,7 +683,7 @@ impl Graph {
                 let target = item
                     .targets
                     .iter()
-                    .find(|target| matches_target(item, target));
+                    .find(|target| self.matches_target(item, target));
                 (
                     item.relation,
                     target.map(|target| &target.identity),
@@ -567,7 +692,6 @@ impl Graph {
                 )
             });
         }
-        let total = selected.len();
         // A pure alias has no constructor arguments for Console to obscure.
         let alias_only = query == Query::Dependencies
             && !selected.is_empty()
@@ -578,16 +702,29 @@ impl Graph {
             .iter()
             .filter(|item| item.targets.is_empty())
             .count();
-        let matches: Vec<_> = selected
-            .into_iter()
+        Selection {
+            occurrences: selected,
+            unresolved_count,
+            alias_only,
+        }
+    }
+
+    fn page(mut self, selection: &Selection<'a>, limit: NonZeroUsize, offset: usize) -> Page<'a> {
+        let graph = self.graph;
+        let query = self.query;
+        let matches: Vec<_> = selection
+            .occurrences
+            .iter()
+            .copied()
             .skip(offset)
             .take(limit.get())
             .map(|occurrence| {
-                self.render_match(occurrence, |target| {
-                    query == Query::Dependencies || matches_target(occurrence, target)
+                graph.render_match(occurrence, |target| {
+                    query == Query::Dependencies || self.matches_target(occurrence, target)
                 })
             })
             .collect();
+        let mut registrations = std::mem::take(&mut self.registrations);
         if !registrations.is_empty() {
             let page_targets: BTreeSet<_> = matches
                 .iter()
@@ -611,7 +748,7 @@ impl Graph {
                     bus == *target_bus
                         && if item.relation == Relation::HandledBy {
                             target.kind == Kind::Message
-                                && self.message_matches(&target.name, &item.source.name)
+                                && graph.message_matches(&target.name, &item.source.name)
                         } else {
                             *target == &item.source
                         }
@@ -622,7 +759,7 @@ impl Graph {
                     item.relation,
                     item.targets
                         .iter()
-                        .find(|target| matches_subject(item, target))
+                        .find(|target| self.matches_subject(item, target))
                         .map(|target| &target.identity),
                     &item.source,
                     &item.locator,
@@ -631,15 +768,34 @@ impl Graph {
         }
         let registrations = registrations
             .into_iter()
-            .map(|item| self.render_match(item, |target| matches_subject(item, target)))
+            .map(|item| graph.render_match(item, |target| self.matches_subject(item, target)))
             .collect();
+        Page {
+            occurrences: matches,
+            registrations,
+            truncated: selection.occurrences.len().saturating_sub(offset) > limit.get(),
+        }
+    }
+
+    fn incomplete_sources(&self, alias_only: bool) -> Vec<Producer> {
+        let Self {
+            graph,
+            query,
+            subject,
+            sender_keys,
+            ..
+        } = self;
+        let query = *query;
+        let subject = *subject;
         let subject_key = key(subject);
-        let event_keys: BTreeSet<_> = events.into_iter().map(key).collect();
-        let message_keys: Vec<_> = messages
-            .into_iter()
+        let event_keys: BTreeSet<_> = self.events.iter().copied().map(key).collect();
+        let message_keys: Vec<_> = self
+            .messages
+            .iter()
+            .copied()
             .map(|(message, bus)| (key(message), bus))
             .collect();
-        let mut incomplete_sources = self
+        let mut incomplete_sources = graph
             .gap_scopes
             .iter()
             .filter(|scope| query == Query::Origins || !scope.origins_only)
@@ -650,8 +806,8 @@ impl Graph {
                             && scope.relation == Some(Relation::DispatchesMessage)
                         {
                             targets.iter().any(|target| {
-                                self.message_matches(&target.1, &subject.name)
-                                    || self.dispatch_match_uncertain(&target.1, &subject.name)
+                                graph.message_matches(&target.1, &subject.name)
+                                    || graph.dispatch_match_uncertain(&target.1, &subject.name)
                             })
                         } else {
                             targets.contains(&subject_key)
@@ -666,7 +822,7 @@ impl Graph {
                                 owner.0 == Kind::Message
                                     && match scope.relation {
                                         Some(Relation::HandledBy) => {
-                                            self.message_matches(&subject.name, &owner.1)
+                                            graph.message_matches(&subject.name, &owner.1)
                                         }
                                         Some(Relation::RoutedTo) => keys.contains(owner.1.as_str()),
                                         _ => false,
@@ -740,8 +896,8 @@ impl Graph {
                                     scope.bus.as_deref().is_none_or(|known| known == *bus)
                                         && scope.possible_targets.as_ref().is_none_or(|targets| {
                                             targets.iter().any(|target| {
-                                                self.message_matches(&target.1, &message.1)
-                                                    || self.dispatch_match_uncertain(
+                                                graph.message_matches(&target.1, &message.1)
+                                                    || graph.dispatch_match_uncertain(
                                                         &target.1, &message.1,
                                                     )
                                             })
@@ -788,14 +944,14 @@ impl Graph {
             .collect::<BTreeSet<_>>();
         let hierarchy_gap = match query {
             Query::References if subject.kind == Kind::Message => {
-                self.occurrences.iter().any(|item| {
+                graph.occurrences.iter().any(|item| {
                     item.relation == Relation::DispatchesMessage
                         && item.targets.iter().any(|target| {
-                            self.dispatch_match_uncertain(&target.identity.name, &subject.name)
+                            graph.dispatch_match_uncertain(&target.identity.name, &subject.name)
                         })
                 })
             }
-            Query::Origins => self.occurrences.iter().any(|item| {
+            Query::Origins => graph.occurrences.iter().any(|item| {
                 item.relation == Relation::DispatchesMessage
                     && message_keys.iter().any(|(message, bus)| {
                         item.details
@@ -803,7 +959,7 @@ impl Graph {
                             .as_deref()
                             .is_none_or(|known| known == *bus)
                             && item.targets.iter().any(|target| {
-                                self.dispatch_match_uncertain(&target.identity.name, &message.1)
+                                graph.dispatch_match_uncertain(&target.identity.name, &message.1)
                             })
                     })
             }),
@@ -813,11 +969,11 @@ impl Graph {
                         || (relation == Relation::RoutedTo
                             && (!is_wildcard(configured)
                                 || sender_keys.as_ref().is_some_and(|keys| keys.contains("*")))))
-                        && self.message_match_uncertain(&subject.name, configured)
+                        && graph.message_match_uncertain(&subject.name, configured)
                 };
-                self.occurrences.iter().any(|item| {
+                graph.occurrences.iter().any(|item| {
                     item.source.kind == Kind::Message && uncertain(&item.source.name, item.relation)
-                }) || self.gap_scopes.iter().any(|scope| {
+                }) || graph.gap_scopes.iter().any(|scope| {
                     scope.producer == Producer::Container
                         && scope.owner.as_ref().is_some_and(|owner| {
                             owner.0 == Kind::Message
@@ -832,66 +988,7 @@ impl Graph {
         if hierarchy_gap {
             incomplete_sources.insert(Producer::Php);
         }
-        Ok(Answer {
-            query,
-            subject,
-            incomplete_sources: incomplete_sources.into_iter().collect(),
-            occurrences: matches,
-            registrations,
-            unresolved_count,
-            total,
-            truncated: total.saturating_sub(offset) > limit.get(),
-        })
-    }
-
-    fn render_match<'a>(
-        &'a self,
-        occurrence: &'a Occurrence,
-        include_target: impl Fn(&Target) -> bool,
-    ) -> Match<'a> {
-        let targets: Vec<_> = occurrence
-            .targets
-            .iter()
-            .filter(|target| include_target(target))
-            .map(|target| MatchedTarget {
-                target,
-                declaration: self.target_declaration(occurrence, target).locator.as_ref(),
-            })
-            .collect();
-        Match {
-            relation: occurrence.relation,
-            source: &occurrence.source,
-            targets,
-            locator: &occurrence.locator,
-            producer: occurrence.producer,
-            details: &occurrence.details,
-            resolution: if occurrence.targets.is_empty() {
-                "unresolved"
-            } else if occurrence
-                .targets
-                .iter()
-                .any(|target| target.resolution == Resolution::Possible)
-            {
-                "possible"
-            } else {
-                "resolved"
-            },
-        }
-    }
-
-    pub fn diagnostics(&self) -> Diagnostics<'_> {
-        let covered_roots = self
-            .coverage
-            .iter()
-            .flat_map(|coverage| coverage.source.roots.iter().map(String::as_str))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        Diagnostics {
-            environment: "dev",
-            covered_roots,
-            coverage: &self.coverage,
-        }
+        incomplete_sources.into_iter().collect()
     }
 }
 

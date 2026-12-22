@@ -13,10 +13,6 @@ Graph coverage is the current priority. The [component inventory](feasibility.md
 7. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
 8. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
 
-## Planned maintenance
-
-- [ ] **Graph query decomposition** — Separate query responsibilities within `Graph::answer`.
-
 ## Implemented
 
 The [prototype specification](prototype.md) describes the supported queries and coverage limits.
@@ -30,6 +26,7 @@ The [prototype specification](prototype.md) describes the supported queries and 
 - [x] **Messenger wrappers** — Trace possible origins through one PHP method that constructs or forwards a message.
 - [x] **Messenger envelopes** — Recover payloads from generic types and visible envelope operations.
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
+- [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 
