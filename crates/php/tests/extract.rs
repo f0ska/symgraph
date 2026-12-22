@@ -557,6 +557,60 @@ final class Notice {
             .total
     };
     let caller_path = project.0.join("src/app.php");
+    let original_key = "implode(':', ['demo', $this->category(), $this->action()])";
+    let with_key = |key: &str| event_source.replace(original_key, key);
+    for key in [
+        "'demo:' . ($this->Type . ':') . $this->action()",
+        r#""demo:{$this->Type}:{$this->action()}""#,
+        r#""demo:$this->Type:$this->verb""#,
+        "join(':', ['demo', $this->category(), $this->action()])",
+        "implode(['demo:', $this->Type, ':', $this->verb])",
+    ] {
+        fs::write(&event_path, with_key(key)).unwrap();
+        assert_eq!(origin_total(), 4, "{key}");
+    }
+    fs::write(
+        &caller_path,
+        callers
+            .replace("'removed', 'Item'", "'removed', 'Item', 'required'")
+            .replace("'Item'", "'demo:Item:changed'"),
+    )
+    .unwrap();
+    for key in ["$this->Type", "$this->category()"] {
+        fs::write(&event_path, with_key(key)).unwrap();
+        assert_eq!(origin_total(), 5, "{key}");
+        fs::write(
+            &event_path,
+            with_key(key).replace("$this->type = $value;", "$this->Type = $value;"),
+        )
+        .unwrap();
+        assert_eq!(origin_total(), 1, "{key}");
+    }
+    let direct_key = with_key("$this->Type");
+    fs::write(&event_path, direct_key.replace("public function key()", "public function __call(string $method, array $args): string { return 'actual.' . getenv('MODE'); } private function key()")).unwrap();
+    let inaccessible = origin_total();
+    fs::write(&event_path, direct_key).unwrap();
+    fs::write(
+        &publisher_path,
+        publisher_source.replace("string $type,", "bool $type,"),
+    )
+    .unwrap();
+    let converted = origin_total();
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    fs::write(&caller_path, callers).unwrap();
+    assert_eq!((inaccessible, converted), (1, 1));
+    for source in [
+        with_key("join(':', ['demo', $this->Type, $this->verb])").replace(
+            "namespace Demo;",
+            "namespace Demo; function join($separator, $parts) { return 'other'; }",
+        ),
+        with_key("'demo:' . $this->Type . ':' . $this->action()")
+            .replace("function action(): string", "function action(): bool"),
+    ] {
+        fs::write(&event_path, &source).unwrap();
+        assert_eq!(origin_total(), 1, "{source}");
+    }
+    fs::write(&event_path, &event_source).unwrap();
     let promoted = |modifiers: &str| {
         event_source
             .replace("    private string $Type;\n", "")

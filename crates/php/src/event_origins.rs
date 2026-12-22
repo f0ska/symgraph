@@ -29,7 +29,7 @@ pub(crate) struct EventOrigins {
 struct MethodSummary {
     getter: Option<Getter>,
     key: Option<KeyExpression>,
-    constructor_slots: BTreeMap<Vec<u8>, PropertyBinding>,
+    constructor_slots: BTreeMap<Vec<u8>, StringBinding>,
     effects: PropertyEffects,
     signature: Signature,
 }
@@ -39,7 +39,8 @@ struct Getter {
     preserves_string: bool,
 }
 
-struct PropertyBinding {
+#[derive(Clone, Default)]
+struct StringBinding {
     slot: usize,
     preserves_string: bool,
 }
@@ -47,7 +48,7 @@ struct PropertyBinding {
 struct KeyExpression {
     delimiter: String,
     parts: Vec<KeyPart>,
-    reads_directly: bool,
+    requires_strings: bool,
 }
 
 enum KeyPart {
@@ -61,8 +62,8 @@ struct Wrapper {
     dispatch: Locator,
     event_class: String,
     key_method: String,
-    constructor_arguments: Vec<Option<usize>>,
-    constructor_shape: CallShape<usize>,
+    constructor_arguments: Vec<Option<StringBinding>>,
+    constructor_shape: CallShape<StringBinding>,
 }
 
 #[derive(Default)]
@@ -561,14 +562,20 @@ impl EventOrigins {
             && body.statements.len() == 1
             && let Some(value) = return_.value
         {
-            summary.getter = property(value).map(|name| Getter {
-                property: name.to_vec(),
-                preserves_string: method
-                    .return_type_hint
-                    .as_ref()
-                    .is_none_or(|ty| accepts_string(&ty.hint)),
-            });
-            summary.key = key_expression(value, identity, names, metadata);
+            let returns_string = method
+                .return_type_hint
+                .as_ref()
+                .is_none_or(|ty| accepts_string(&ty.hint));
+            if let Some((class, _)) = identity.name.rsplit_once("::") {
+                let class = class.as_bytes();
+                summary.getter = property(value).map(|name| Getter {
+                    property: name.to_vec(),
+                    preserves_string: returns_string && string_field(metadata, class, name),
+                });
+                if returns_string {
+                    summary.key = key_expression(value, class, names, metadata);
+                }
+            }
         }
 
         let constructor = identity
@@ -623,19 +630,13 @@ impl EventOrigins {
                 summary.effects.walk_statement(statement, &mut ());
             }
         }
+        let string_binding = |slot: usize| StringBinding {
+            slot,
+            preserves_string: parameters[slot].hint.as_ref().is_none_or(accepts_string),
+        };
         summary.constructor_slots = assignments
             .into_iter()
-            .filter_map(|(name, slot)| {
-                let slot = slot?;
-                let preserves_string = parameters[slot].hint.as_ref().is_none_or(accepts_string);
-                Some((
-                    name,
-                    PropertyBinding {
-                        slot,
-                        preserves_string,
-                    },
-                ))
-            })
+            .filter_map(|(name, slot)| Some((name, string_binding(slot?))))
             .collect();
         self.methods
             .insert(identity.name.to_ascii_lowercase(), summary);
@@ -697,7 +698,7 @@ impl EventOrigins {
             {
                 return None;
             }
-            position(name)
+            position(name).map(string_binding)
         };
         let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
         let constructor_shape =
@@ -708,6 +709,25 @@ impl EventOrigins {
             let Some((call, key_method)) = wrapper_dispatch(statement, object) else {
                 break;
             };
+            // A call from outside the method's scope can resolve to __call instead.
+            let event = class.original_name.as_bytes();
+            let Some(visibility) = metadata.get_method_visibility(event, key_method.as_bytes())
+            else {
+                break;
+            };
+            if !visibility.is_public() {
+                let Some((owner, _)) = identity.name.rsplit_once("::") else {
+                    break;
+                };
+                let owner = owner.as_bytes();
+                if !owner.eq_ignore_ascii_case(event)
+                    && !(visibility.is_protected()
+                        && (metadata.class_extends(owner, event)
+                            || metadata.class_extends(event, owner)))
+                {
+                    break;
+                }
+            }
             dispatches.push(Wrapper {
                 name: identity.clone(),
                 dispatch: locator(path, call.span()),
@@ -859,7 +879,7 @@ impl EventOrigins {
                             .get(&format!("{class}::{method}"))?
                             .getter
                             .as_ref()?;
-                        if key.reads_directly && !getter.preserves_string {
+                        if key.requires_strings && !getter.preserves_string {
                             return None;
                         }
                         &getter.property
@@ -869,10 +889,13 @@ impl EventOrigins {
                     return None;
                 }
                 let binding = constructor.constructor_slots.get(prop)?;
-                if key.reads_directly && !binding.preserves_string {
+                let forwarded = arguments.get(binding.slot)?.as_ref()?;
+                if key.requires_strings
+                    && (!binding.preserves_string || !forwarded.preserves_string)
+                {
                     return None;
                 }
-                Some(BoundPart::Slot(arguments.get(binding.slot)?.copied()?))
+                Some(BoundPart::Slot(forwarded.slot))
             })
             .collect::<Option<_>>()?;
         Some(BoundKey {
@@ -1052,70 +1075,112 @@ fn literal(expression: &Expression<'_>) -> Option<String> {
     Some(str::from_utf8(string.value?).ok()?.to_owned())
 }
 
+fn string_field(metadata: &CodebaseMetadata, class: &[u8], name: &[u8]) -> bool {
+    // Mago indexes declarations with the leading '$' omitted by the selector.
+    metadata
+        .get_declaring_property(class, &[b"$", name].concat())
+        .is_some_and(|field| {
+            field
+                .type_declaration_metadata
+                .as_ref()
+                .is_none_or(|ty| ty.type_union.has_string() || ty.type_union.is_mixed())
+        })
+}
+
+fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
+    if let Some(text) = literal(expression) {
+        return Some(KeyPart::Literal(text));
+    }
+    if let Some(name) = property(expression) {
+        return Some(KeyPart::Property(name.to_vec()));
+    }
+    let Expression::Call(Call::Method(call)) = expression.unparenthesized() else {
+        return None;
+    };
+    if variable(call.object)? != b"$this" || !call.argument_list.arguments.is_empty() {
+        return None;
+    }
+    Some(KeyPart::Getter(method_name(&call.method)?))
+}
+
 fn key_expression(
     expression: &Expression<'_>,
-    identity: &Identity,
+    class: &[u8],
     names: &ResolvedNames<'_>,
     metadata: &CodebaseMetadata,
 ) -> Option<KeyExpression> {
-    let Expression::Call(Call::Function(call)) = expression.unparenthesized() else {
-        return None;
-    };
-    let Expression::Identifier(identifier) = call.function.unparenthesized() else {
-        return None;
-    };
-    let function = crate::facts::function_candidates(names, identifier)
-        .find_map(|name| metadata.get_function(name))?;
-    if !function
-        .original_name
-        .as_ref()
-        .eq_ignore_ascii_case(b"implode")
-        || call.argument_list.arguments.len() != 2
-    {
-        return None;
-    }
-    let mut arguments = positional(&call.argument_list);
-    let delimiter = literal(arguments.next()?)?;
-    let elements = match arguments.next()?.unparenthesized() {
-        Expression::Array(array) => &array.elements,
-        Expression::LegacyArray(array) => &array.elements,
-        _ => return None,
-    };
-    let class = identity.name.rsplit_once("::")?.0.as_bytes();
-    let parts = elements
-        .iter()
-        .map(|element| {
+    let mut delimiter = String::new();
+    let mut parts = Vec::new();
+    let mut requires_strings = true;
+    if let Expression::Call(Call::Function(call)) = expression.unparenthesized() {
+        let Expression::Identifier(identifier) = call.function.unparenthesized() else {
+            return None;
+        };
+        let function = crate::facts::function_candidates(names, identifier)
+            .find_map(|name| metadata.get_function(name))?;
+        let name = function.original_name.as_ref();
+        let implode = name.eq_ignore_ascii_case(b"implode");
+        if !implode && !name.eq_ignore_ascii_case(b"join") {
+            return None;
+        }
+        let mut arguments = positional(&call.argument_list);
+        match call.argument_list.arguments.len() {
+            1 => {}
+            2 => delimiter = literal(arguments.next()?)?,
+            _ => return None,
+        }
+        let elements = match arguments.next()?.unparenthesized() {
+            Expression::Array(array) => &array.elements,
+            Expression::LegacyArray(array) => &array.elements,
+            _ => return None,
+        };
+        for element in elements {
             let ArrayElement::Value(element) = element else {
                 return None;
             };
-            if let Some(text) = literal(element.value) {
-                return Some(KeyPart::Literal(text));
-            }
-            if let Some(name) = property(element.value) {
-                // Mago indexes declarations with the leading '$' omitted by the selector.
-                let field = metadata.get_declaring_property(class, &[b"$", name].concat())?;
-                if field
-                    .type_declaration_metadata
-                    .as_ref()
-                    .is_some_and(|ty| !ty.type_union.has_string() && !ty.type_union.is_mixed())
-                {
-                    return None;
+            parts.push(key_part(element.value)?);
+        }
+        // Preserve the original two-argument implode path for getter-only keys.
+        requires_strings = !implode
+            || call.argument_list.arguments.len() != 2
+            || parts
+                .iter()
+                .any(|part| matches!(part, KeyPart::Property(_)));
+    } else {
+        // Traverse concatenations in source order without recursing down long chains.
+        let mut pending = vec![expression];
+        while let Some(value) = pending.pop() {
+            match value.unparenthesized() {
+                Expression::Binary(binary) if binary.operator.is_concatenation() => {
+                    pending.push(binary.rhs);
+                    pending.push(binary.lhs);
                 }
-                return Some(KeyPart::Property(name.to_vec()));
+                Expression::CompositeString(CompositeString::Interpolated(string)) => {
+                    for part in &string.parts {
+                        parts.push(match part {
+                            StringPart::Literal(text) => {
+                                KeyPart::Literal(str::from_utf8(text.value?).ok()?.to_owned())
+                            }
+                            StringPart::Expression(expr) => key_part(expr)?,
+                            StringPart::BracedExpression(expr) => key_part(expr.expression)?,
+                        });
+                    }
+                }
+                other => parts.push(key_part(other)?),
             }
-            let Expression::Call(Call::Method(call)) = element.value.unparenthesized() else {
-                return None;
-            };
-            if variable(call.object)? != b"$this" || !call.argument_list.arguments.is_empty() {
+        }
+        if parts.iter().all(|part| matches!(part, KeyPart::Literal(_))) {
+            return None;
+        }
+    }
+    if requires_strings {
+        for part in &parts {
+            if let KeyPart::Property(name) = part
+                && !string_field(metadata, class, name)
+            {
                 return None;
             }
-            Some(KeyPart::Getter(method_name(&call.method)?))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let reads_directly = parts
-        .iter()
-        .any(|part| matches!(part, KeyPart::Property(_)));
-    if reads_directly {
+        }
         // Accessing a different field during construction can change the key.
         let fields = &metadata.get_class_like(class)?.declaring_property_ids;
         if fields.keys().any(|name| {
@@ -1132,6 +1197,6 @@ fn key_expression(
     Some(KeyExpression {
         delimiter,
         parts,
-        reads_directly,
+        requires_strings,
     })
 }
