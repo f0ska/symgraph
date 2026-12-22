@@ -483,7 +483,7 @@ fn event_references_trace_cross_file_wrapper_calls() {
 
     let callers = r#"<?php
 namespace Demo;
-function emit(Publisher $publisher, string $unknown): void {
+function emit(Publisher $publisher, string $unknown, array $unknownArgs): void {
     $publisher->publish('changed', 'Item');
     $publisher->publish('changed', 'Item', 'required');
     $publisher->publish('removed', 'Item');
@@ -492,6 +492,23 @@ function emit(Publisher $publisher, string $unknown): void {
     $publisher->publish('changed', 'Item', required: $unknown);
     $publisher->publish('changed', 'item');
     $publisher->unrelated('changed', 'Item');
+    $publisher->literal();
+    $publisher->constant();
+    $publisher->spread();
+    $publisher->mixed('removed');
+    $publisher->forwardedDefault();
+    $publisher->defaults();
+    $publisher->parenthesized();
+    $publisher->bare();
+    $publisher->defaults(verb: 'override');
+    $publisher->defaults($unknown);
+    $publisher->defaults(null);
+    $publisher->unknownConstructor($unknown);
+    $publisher->nullConstructor();
+    $publisher->unknownSpread($unknownArgs);
+    $publisher->versioned(required: 'added');
+    $publisher->defaults(...$unknownArgs);
+
 }
 "#;
     let project = Project::new(callers);
@@ -509,6 +526,8 @@ class ConcreteDispatcher implements EventDispatcherInterface {
 }
 final class Publisher {
     private const CATEGORY = 'category';
+    private const EXACT_ITEM = 'Item';
+    private const VERB = 'added';
     private const EMPTY_KEY = null;
     public function __construct(
         private ConcreteDispatcher $dispatcher,
@@ -525,6 +544,54 @@ final class Publisher {
         $notice = new Notice($type, $verb, $unused);
         $this->dispatcher->dispatch($notice, $notice->key());
         $this->dispatcher->dispatch(...['eventName' => $notice->key(), 'event' => $notice]);
+    }
+    public function literal(): void {
+        $notice = new ExactNotice('Item', 'added');
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function constant(): void {
+        $notice = new ExactNotice(self::EXACT_ITEM, 'added');
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function spread(): void {
+        $notice = new ExactNotice(...[self::EXACT_ITEM, 'added']);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function mixed(string $action): void {
+        $notice = new MixedNotice('Item', $action);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function forwardedDefault(string $category = 'Item'): void {
+        $notice = new ExactNotice($category, 'added');
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function defaults(string $verb = self::VERB): void {
+        $notice = new DefaultNotice(action: $verb);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function parenthesized(): void {
+        $notice = new DefaultNotice();
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function bare(): void {
+        $notice = new DefaultNotice;
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function unknownConstructor(string $category): void {
+        $notice = new DefaultNotice(category: $category);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function nullConstructor(): void {
+        $notice = new DefaultNotice(action: null);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function unknownSpread(array $args): void {
+        $notice = new DefaultNotice(...$args);
+        $this->dispatcher->dispatch($notice, $notice->key());
+    }
+    public function versioned(string $verb = 'versioned', string $required): void {
+        $notice = new VersionedNotice(action: $verb, required: $required);
+        $this->dispatcher->dispatch($notice, $notice->key());
     }
     public function unrelated(string $a, string $b): void {}
     public function direct(object $event): void {
@@ -550,6 +617,47 @@ final class Notice {
     private function action(): string { return $this->verb; }
     private function extra(string $value): void { $this->type = $value; }
 }
+final class ExactNotice {
+    private string $category;
+    public function __construct(string $category, private string $action) {
+        $this->category = $category;
+    }
+    public function __get(string $name): mixed { return null; }
+    public function key(): string { return implode(':', ['demo', $this->category(), $this->action()]); }
+    private function category(): string { return $this->category; }
+    private function action(): string { return $this->action; }
+}
+final class MixedNotice {
+    private bool $action;
+    public function __construct(private string $category, string $action) {
+        $this->action = $action;
+    }
+    public function key(): string { return implode(':', [$this->category(), $this->action()]); }
+    private function category(): string { return $this->category; }
+    private function action(): bool { return $this->action; }
+}
+final class VersionedNotice {
+    public function __construct(
+        private string $category = 'Item',
+        private string $action = 'added',
+        private string $required,
+    ) {}
+    public function key(): string { return $this->category . ':' . $this->action . ':' . $this->required; }
+}
+final class DefaultNotice {
+    private const ITEM = 'Item';
+    private string $category;
+    public function __construct(
+        string $category = self::ITEM,
+        private ?string $action = 'added',
+    ) {
+        $this->category = $category;
+    }
+    public function key(): string { return implode(':', [$this->category(), $this->action()]); }
+    private function category(): string { return $this->category; }
+    private function action(): ?string { return $this->action; }
+}
+
 "#).unwrap();
     let wiring = ConstructorWiring {
         bindings: vec![ConstructorBinding {
@@ -564,6 +672,74 @@ final class Notice {
     };
     let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
     let limit = NonZeroUsize::new(50).unwrap();
+    let mixed_total = graph
+        .answer(Query::References, "event:Item:removed", limit, 0, &[])
+        .map_or(0, |answer| answer.total);
+    let exact_total = graph
+        .answer(Query::References, "event:demo:Item:added", limit, 0, &[])
+        .map_or(0, |answer| answer.total);
+    assert_eq!((exact_total, mixed_total), (4, 0));
+    for (event, calls) in [
+        (
+            "demo:Item:added",
+            &["literal()", "constant()", "spread()", "forwardedDefault()"][..],
+        ),
+        (
+            "Item:added",
+            &["defaults()", "parenthesized()", "bare()"][..],
+        ),
+        ("Item:override", &["defaults(verb: 'override')"][..]),
+    ] {
+        let answer = graph
+            .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+            .unwrap();
+        let expected: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let call = format!("$publisher->{call}");
+                let start = callers.find(&call).unwrap() as u32;
+                Locator::Php {
+                    path: "src/app.php".into(),
+                    start,
+                    end: start + call.len() as u32,
+                }
+            })
+            .collect();
+        assert_eq!(
+            answer
+                .occurrences
+                .iter()
+                .map(|row| row.locator.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "{event}"
+        );
+    }
+    let notices = project.0.join("src/notice.php");
+    let notice_source = fs::read_to_string(&notices).unwrap();
+    for changed in [
+        notice_source.replace(
+            "private function category(): string { return $this->category; }",
+            "private function category(): bool { return $this->category; }",
+        ),
+        notice_source.replace(
+            "private string $category;",
+            "private string $category { get => strtoupper($this->category); }",
+        ),
+    ] {
+        fs::write(&notices, changed).unwrap();
+        let changed_graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
+        for event in ["demo:Item:added", "Item:added", "Item:override"] {
+            assert_eq!(
+                changed_graph
+                    .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+                    .map_or(0, |answer| answer.total),
+                0,
+                "{event}",
+            );
+        }
+    }
+    fs::write(&notices, notice_source).unwrap();
     let configured = graph
         .answer(
             Query::Dependencies,
@@ -1231,6 +1407,19 @@ final class Notice {
         )
         .unwrap();
     };
+    let versioned_totals = ["8.0.0", "8.1.0"].map(|version| {
+        set_platform(version);
+        Graph::new([extract(&project.0).unwrap()])
+            .answer(
+                Query::References,
+                "event:Item:versioned:added",
+                limit,
+                0,
+                &[],
+            )
+            .map_or(0, |answer| answer.total)
+    });
+    assert_eq!(versioned_totals, [1, 0]);
     let named_after_spread = "$this->dispatcher->dispatch(...[$notice], eventName: $notice->key())";
     let second_dispatch =
         "$this->dispatcher->dispatch(...['eventName' => $notice->key(), 'event' => $notice])";

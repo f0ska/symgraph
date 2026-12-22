@@ -43,6 +43,7 @@ struct MethodSummary {
     constructor_slots: BTreeMap<Vec<u8>, StringBinding>,
     effects: PropertyEffects,
     signature: Signature,
+    defaults: Vec<Option<String>>,
 }
 
 struct Getter {
@@ -66,6 +67,8 @@ struct KeyExpression {
     delimiter: String,
     parts: Vec<KeyPart>,
     requires_strings: bool,
+    preserves_properties: bool,
+    has_magic_getter: bool,
 }
 
 enum KeyPart {
@@ -103,6 +106,19 @@ enum CallArgument<T> {
     Positional(Option<T>),
     Named(Vec<u8>, Option<T>),
     UnknownSpread,
+}
+
+struct BoundArguments<'a, T> {
+    explicit: Vec<Option<&'a T>>,
+    supplied: BTreeSet<usize>,
+    prefix_len: usize,
+    uncertain: bool,
+}
+
+impl<'a, T> BoundArguments<'a, T> {
+    fn definitely_omitted(&self, index: usize) -> bool {
+        !self.uncertain && index >= self.prefix_len && !self.supplied.contains(&index)
+    }
 }
 
 fn exact_string(ty: &TUnion) -> Option<String> {
@@ -255,7 +271,7 @@ impl<T> Default for CallShape<T> {
 impl<T> CallShape<T> {
     fn decompose<'ast, 'arena>(
         arguments: &'ast ArgumentList<'arena>,
-        value: impl Fn(&'arena Expression<'arena>, bool) -> Option<T>,
+        value: impl Fn(&'arena Expression<'arena>) -> Option<T>,
         tail: Option<(
             PHPVersion,
             ArgumentTypes<'_, 'arena>,
@@ -267,7 +283,7 @@ impl<T> CallShape<T> {
         while let Some(argument) =
             arguments.next_if(|argument| argument.is_positional() && !argument.is_unpacked())
         {
-            positional.push(value(argument.value(), false));
+            positional.push(value(argument.value()));
         }
         let shape = match tail {
             Some((version, types, spread)) => {
@@ -282,7 +298,7 @@ impl<T> CallShape<T> {
         arguments: impl Iterator<Item = &'ast Argument<'arena>>,
         version: PHPVersion,
         types: ArgumentTypes<'_, 'arena>,
-        value: impl Fn(&'arena Expression<'arena>, bool) -> Option<T>,
+        value: impl Fn(&'arena Expression<'arena>) -> Option<T>,
         spread: impl Fn(&'arena Expression<'arena>, &TUnion) -> Option<T>,
     ) -> Self {
         let mut shape = Self::default();
@@ -296,20 +312,16 @@ impl<T> CallShape<T> {
                         || (unpacked && version < PHPVersion::PHP81);
                     shape.arguments.push(CallArgument::Named(
                         argument.name.value.to_vec(),
-                        value(argument.value, false),
+                        value(argument.value),
                     ));
                 }
                 Argument::Positional(_) => {
                     shape.invalid |= explicit_name;
                     if argument.is_unpacked() {
                         unpacked = true;
-                        let Some(array) = UnpackedArray::read(
-                            argument.value(),
-                            version,
-                            types,
-                            &|expression| value(expression, true),
-                            &spread,
-                        ) else {
+                        let Some(array) =
+                            UnpackedArray::read(argument.value(), version, types, &value, &spread)
+                        else {
                             shape.invalid = true;
                             return shape;
                         };
@@ -350,7 +362,7 @@ impl<T> CallShape<T> {
         &'a self,
         positional: &'a [Option<T>],
         signature: &Signature,
-    ) -> Option<Vec<Option<&'a T>>> {
+    ) -> Option<BoundArguments<'a, T>> {
         if self.invalid {
             return None;
         }
@@ -396,7 +408,12 @@ impl<T> CallShape<T> {
         {
             return None;
         }
-        Some(slots)
+        Some(BoundArguments {
+            explicit: slots,
+            supplied,
+            prefix_len: positional.len(),
+            uncertain,
+        })
     }
 }
 
@@ -408,7 +425,7 @@ impl<'arena> CallShape<ArgumentValue<'arena>> {
     ) -> Option<(Vec<Option<ArgumentValue<'arena>>>, Self)> {
         let (prefix, shape) = Self::decompose(
             arguments,
-            |expr, _| Some(ArgumentValue::Syntax(expr)),
+            |expr| Some(ArgumentValue::Syntax(expr)),
             Some((version, types, |expr, ty: &TUnion| {
                 Some(ArgumentValue::Inferred(expr, ty.clone()))
             })),
@@ -445,7 +462,9 @@ pub(super) fn dispatch_arguments<'arena>(
         required: Vec::new(),
         variadic: true,
     };
-    let conventional_slots = shape.bind(&prefix, &conventional);
+    let conventional_slots = shape
+        .bind(&prefix, &conventional)
+        .map(|bound| bound.explicit);
     let needs_signature = if unpacked {
         shape
             .arguments
@@ -485,7 +504,7 @@ pub(super) fn dispatch_arguments<'arena>(
         actual = Vec::new();
         conventional
     };
-    let slots = shape.bind(&prefix, &signature)?;
+    let slots = shape.bind(&prefix, &signature)?.explicit;
     let event = slots.first().copied().flatten().cloned();
     let name = slots.get(1).copied().flatten().cloned();
     if event.is_none()
@@ -926,7 +945,7 @@ impl EventOrigins {
     ) -> Vec<Option<String>> {
         let (positional, shape) = CallShape::decompose(
             call.get_argument_list(),
-            |expression, _| string_value(expression),
+            string_value,
             (!matches!(call, Call::Function(_))).then_some((
                 self.version,
                 ArgumentTypes::new(artifacts),
@@ -970,7 +989,23 @@ impl EventOrigins {
             })
         };
 
+        let method_metadata = types
+            .scope
+            .and_then(|(owner, _, metadata)| metadata.get_method(owner, method.name.value));
         let mut summary = MethodSummary {
+            defaults: parameters
+                .iter()
+                .take_while(|parameter| !parameter.is_variadic())
+                .enumerate()
+                .map(|(index, parameter)| {
+                    let default = parameter.default_value.as_ref()?;
+                    method_metadata
+                        .and_then(|method| method.parameters.get(index))
+                        .and_then(|parameter| parameter.default_type.as_ref())
+                        .and_then(|default| exact_string(&default.type_union))
+                        .or_else(|| types.key_string(default.value))
+                })
+                .collect(),
             signature: Signature {
                 names: parameters
                     .iter()
@@ -1095,9 +1130,6 @@ impl EventOrigins {
         else {
             return;
         };
-        let Some(arguments) = &new.argument_list else {
-            return;
-        };
         // Only invalidate later reads of parameters that an earlier
         // argument could have written, regardless of named binding order.
         let mut writes = BTreeMap::new();
@@ -1120,18 +1152,17 @@ impl EventOrigins {
                 }
             }
         };
-        for argument in &arguments.arguments {
-            visit_array_values(argument.value(), &mut record_effects);
+        if let Some(arguments) = &new.argument_list {
+            for argument in &arguments.arguments {
+                visit_array_values(argument.value(), &mut record_effects);
+            }
         }
         if may_interrupt {
             return;
         }
-        let constructor_value = |value: &Expression<'_>, unpacked: bool| {
+        let constructor_value = |value: &Expression<'_>| {
             let Some(name) = variable(value) else {
-                return unpacked
-                    .then(|| types.key_string(value))
-                    .flatten()
-                    .map(ConstructorValue::Literal);
+                return types.key_string(value).map(ConstructorValue::Literal);
             };
             let offset = value.span().start.offset;
             if dynamic_write.is_some_and(|start| start < offset)
@@ -1143,19 +1174,24 @@ impl EventOrigins {
                 .map(string_binding)
                 .map(ConstructorValue::Forwarded)
         };
-        let (constructor_arguments, constructor_shape) = CallShape::decompose(
-            arguments,
-            constructor_value,
-            Some((
-                self.version,
-                types,
-                |source: &Expression<'_>, ty: &TUnion| {
-                    argument_value_is_safe(source, types)
-                        .then_some(ty)
-                        .and_then(exact_string)
-                        .map(ConstructorValue::Literal)
-                },
-            )),
+        let (constructor_arguments, constructor_shape) = new.argument_list.as_ref().map_or_else(
+            || (Vec::new(), CallShape::default()),
+            |arguments| {
+                CallShape::decompose(
+                    arguments,
+                    constructor_value,
+                    Some((
+                        self.version,
+                        types,
+                        |source: &Expression<'_>, ty: &TUnion| {
+                            argument_value_is_safe(source, types)
+                                .then_some(ty)
+                                .and_then(exact_string)
+                                .map(ConstructorValue::Literal)
+                        },
+                    )),
+                )
+            },
         );
 
         let mut dispatches = Vec::new();
@@ -1242,21 +1278,36 @@ impl EventOrigins {
                 else {
                     continue;
                 };
-                let signature = &self.methods[&target.identity.name.to_ascii_lowercase()].signature;
+                let method = &self.methods[&target.identity.name.to_ascii_lowercase()];
                 let shape = self
                     .non_positional_calls
                     .get(&call.locator)
                     .unwrap_or(&positional_only);
-                let Some(arguments) = shape.bind(&call.call_arguments, signature) else {
+                let Some(arguments) = shape.bind(&call.call_arguments, &method.signature) else {
                     continue;
                 };
                 for (wrapper, key, details) in wrappers {
+                    let requires_strings = key.parts.iter().any(|part| match part {
+                        BoundPart::Literal(_) => false,
+                        BoundPart::Exact(_) => true,
+                        BoundPart::Slot(binding) => arguments.definitely_omitted(binding.slot),
+                    });
                     let Some(parts) = key
                         .parts
                         .iter()
                         .map(|part| match part {
-                            BoundPart::Literal(string) => Some(*string),
-                            BoundPart::Slot(index) => arguments.get(*index)?.map(String::as_str),
+                            BoundPart::Literal(string) | BoundPart::Exact(string) => Some(*string),
+                            BoundPart::Slot(binding) => {
+                                let index = binding.slot;
+                                if requires_strings && !binding.preserves_string {
+                                    return None;
+                                }
+                                if arguments.definitely_omitted(index) {
+                                    method.defaults.get(index)?.as_deref()
+                                } else {
+                                    arguments.explicit.get(index)?.map(String::as_str)
+                                }
+                            }
                         })
                         .collect::<Option<Vec<_>>>()
                     else {
@@ -1326,9 +1377,9 @@ impl EventOrigins {
             .parts
             .iter()
             .map(|part| {
-                let prop = match part {
+                let (prop, getter_preserves_string) = match part {
                     KeyPart::Literal(value) => return Some(BoundPart::Literal(value)),
-                    KeyPart::Property(name) => name,
+                    KeyPart::Property(name) => (name, true),
                     KeyPart::Getter(method) => {
                         let getter = self
                             .methods
@@ -1338,22 +1389,38 @@ impl EventOrigins {
                         if key.requires_strings && !getter.preserves_string {
                             return None;
                         }
-                        &getter.property
+                        (&getter.property, getter.preserves_string)
                     }
                 };
                 if effects.dynamic_property || effects.properties.contains(prop) {
                     return None;
                 }
                 let binding = constructor.constructor_slots.get(prop)?;
-                match arguments.get(binding.slot)?.as_ref()? {
+                // The bound field is initialized before the getter reads it. Other
+                // property accesses during construction could invoke __get.
+                let preserves_string = key.preserves_properties
+                    && (!key.has_magic_getter || effects.properties.is_empty())
+                    && getter_preserves_string
+                    && binding.preserves_string;
+                if arguments.definitely_omitted(binding.slot) && preserves_string {
+                    return constructor
+                        .defaults
+                        .get(binding.slot)?
+                        .as_deref()
+                        .map(BoundPart::Exact);
+                }
+                match arguments.explicit.get(binding.slot)?.as_ref()? {
                     ConstructorValue::Forwarded(forwarded)
                         if !key.requires_strings
-                            || (binding.preserves_string && forwarded.preserves_string) =>
+                            || (preserves_string && forwarded.preserves_string) =>
                     {
-                        Some(BoundPart::Slot(forwarded.slot))
+                        Some(BoundPart::Slot(StringBinding {
+                            slot: forwarded.slot,
+                            preserves_string: preserves_string && forwarded.preserves_string,
+                        }))
                     }
-                    ConstructorValue::Literal(value) if binding.preserves_string => {
-                        Some(BoundPart::Literal(value))
+                    ConstructorValue::Literal(value) if preserves_string => {
+                        Some(BoundPart::Exact(value))
                     }
                     _ => None,
                 }
@@ -1373,7 +1440,8 @@ struct BoundKey<'a> {
 
 enum BoundPart<'a> {
     Literal(&'a str),
-    Slot(usize),
+    Exact(&'a str),
+    Slot(StringBinding),
 }
 
 /// Property access in an unsupported statement may modify that property.
@@ -1741,7 +1809,7 @@ fn sprintf_parts<'arena>(
     {
         return None;
     }
-    let slots = shape.bind(&prefix, &signature)?;
+    let slots = shape.bind(&prefix, &signature)?.explicit;
     if !discarded_arguments_are_safe(arguments, &slots, types) {
         return None;
     }
@@ -1823,7 +1891,7 @@ fn key_expression<'arena>(
                 required: vec![0],
                 variadic: false,
             };
-            let slots = shape.bind(&prefix, &signature)?;
+            let slots = shape.bind(&prefix, &signature)?.explicit;
             if !discarded_arguments_are_safe(&call.argument_list, &slots, types) {
                 return None;
             }
@@ -1913,22 +1981,23 @@ fn key_expression<'arena>(
                 return None;
             }
         }
-        // Accessing a different field during construction can change the key.
-        let fields = &metadata.get_class_like(class)?.declaring_property_ids;
-        if fields.keys().any(|name| {
-            metadata
-                .get_declaring_property(class, name.as_bytes())
-                .is_none_or(|field| !field.hooks.is_empty())
-        }) || [b"__get", b"__set"]
-            .iter()
-            .any(|method| metadata.method_exists(class, *method))
-        {
-            return None;
-        }
+    }
+    // Accessing a different field during construction can change the key.
+    let fields = &metadata.get_class_like(class)?.declaring_property_ids;
+    let preserves_properties = fields.keys().all(|name| {
+        metadata
+            .get_declaring_property(class, name.as_bytes())
+            .is_some_and(|field| field.hooks.is_empty())
+    }) && !metadata.method_exists(class, b"__set");
+    let has_magic_getter = metadata.method_exists(class, b"__get");
+    if requires_strings && (!preserves_properties || has_magic_getter) {
+        return None;
     }
     Some(KeyExpression {
         delimiter,
         parts,
         requires_strings,
+        preserves_properties,
+        has_magic_getter,
     })
 }
