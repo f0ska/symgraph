@@ -1103,6 +1103,57 @@ fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
     Some(KeyPart::Getter(method_name(&call.method)?))
 }
 
+fn sprintf_parts(arguments: &ArgumentList<'_>) -> Option<Vec<KeyPart>> {
+    let mut args = positional(arguments);
+    let format = literal(args.next()?)?;
+    let values = args.collect::<Vec<_>>();
+    if values.len() + 1 != arguments.arguments.len() {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    let mut used = vec![false; values.len()];
+    let mut next = 0;
+    let mut rest = format.as_str();
+    while let Some((prefix, spec)) = rest.split_once('%') {
+        if !prefix.is_empty() {
+            parts.push(KeyPart::Literal(prefix.to_owned()));
+        }
+        if let Some(tail) = spec.strip_prefix('%') {
+            parts.push(KeyPart::Literal("%".to_owned()));
+            rest = tail;
+            continue;
+        }
+        // Numbered placeholders do not advance PHP's sequential argument index.
+        let index = if let Some(tail) = spec.strip_prefix('s') {
+            rest = tail;
+            next += 1;
+            next - 1
+        } else {
+            let (position, tail) = spec.split_once("$s")?;
+            if !position.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            rest = tail;
+            position.parse::<usize>().ok()?.checked_sub(1)?
+        };
+        parts.push(key_part(values.get(index)?)?);
+        used[index] = true;
+    }
+    if !rest.is_empty() {
+        parts.push(KeyPart::Literal(rest.to_owned()));
+    }
+    // PHP evaluates unused arguments too. Even a property read can throw.
+    if values
+        .iter()
+        .zip(used)
+        .any(|(value, used)| !used && literal(value).is_none())
+    {
+        return None;
+    }
+    Some(parts)
+}
+
 fn key_expression(
     expression: &Expression<'_>,
     class: &[u8],
@@ -1119,33 +1170,37 @@ fn key_expression(
         let function = crate::facts::function_candidates(names, identifier)
             .find_map(|name| metadata.get_function(name))?;
         let name = function.original_name.as_ref();
-        let implode = name.eq_ignore_ascii_case(b"implode");
-        if !implode && !name.eq_ignore_ascii_case(b"join") {
-            return None;
-        }
-        let mut arguments = positional(&call.argument_list);
-        match call.argument_list.arguments.len() {
-            1 => {}
-            2 => delimiter = literal(arguments.next()?)?,
-            _ => return None,
-        }
-        let elements = match arguments.next()?.unparenthesized() {
-            Expression::Array(array) => &array.elements,
-            Expression::LegacyArray(array) => &array.elements,
-            _ => return None,
-        };
-        for element in elements {
-            let ArrayElement::Value(element) = element else {
+        if name.eq_ignore_ascii_case(b"sprintf") {
+            parts = sprintf_parts(&call.argument_list)?;
+        } else {
+            let implode = name.eq_ignore_ascii_case(b"implode");
+            if !implode && !name.eq_ignore_ascii_case(b"join") {
                 return None;
+            }
+            let mut arguments = positional(&call.argument_list);
+            match call.argument_list.arguments.len() {
+                1 => {}
+                2 => delimiter = literal(arguments.next()?)?,
+                _ => return None,
+            }
+            let elements = match arguments.next()?.unparenthesized() {
+                Expression::Array(array) => &array.elements,
+                Expression::LegacyArray(array) => &array.elements,
+                _ => return None,
             };
-            parts.push(key_part(element.value)?);
+            for element in elements {
+                let ArrayElement::Value(element) = element else {
+                    return None;
+                };
+                parts.push(key_part(element.value)?);
+            }
+            // Preserve the original two-argument implode path for getter-only keys.
+            requires_strings = !implode
+                || call.argument_list.arguments.len() != 2
+                || parts
+                    .iter()
+                    .any(|part| matches!(part, KeyPart::Property(_)));
         }
-        // Preserve the original two-argument implode path for getter-only keys.
-        requires_strings = !implode
-            || call.argument_list.arguments.len() != 2
-            || parts
-                .iter()
-                .any(|part| matches!(part, KeyPart::Property(_)));
     } else {
         // Traverse concatenations in source order without recursing down long chains.
         let mut pending = vec![expression];

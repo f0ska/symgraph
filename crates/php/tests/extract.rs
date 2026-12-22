@@ -565,10 +565,32 @@ final class Notice {
         r#""demo:$this->Type:$this->verb""#,
         "join(':', ['demo', $this->category(), $this->action()])",
         "implode(['demo:', $this->Type, ':', $this->verb])",
+        "sprintf('demo:%s:%s', $this->Type, $this->action())",
+        "sprintf('demo:%2$s:%1$s', $this->verb, $this->category())",
+        "sprintf('%3$s:%s:%s', $this->Type, $this->verb, 'demo')",
+        "sprintf('demo:%2$s:%3$s', 'unused', $this->Type, $this->verb)",
     ] {
         fs::write(&event_path, with_key(key)).unwrap();
         assert_eq!(origin_total(), 4, "{key}");
     }
+    fs::write(
+        &event_path,
+        with_key("sprintf('demo:%%%s:%2$s:%1$s:%s', $this->Type, $this->action())"),
+    )
+    .unwrap();
+    assert_eq!(
+        Graph::new([extract(&project.0).unwrap()])
+            .answer(
+                Query::References,
+                "event:demo:%Item:changed:Item:changed",
+                limit,
+                0,
+                &[]
+            )
+            .unwrap()
+            .total,
+        3
+    );
     fs::write(
         &caller_path,
         callers
@@ -600,6 +622,19 @@ final class Notice {
     fs::write(&caller_path, callers).unwrap();
     assert_eq!((inaccessible, converted), (1, 1));
     for source in [
+        with_key("sprintf('demo:%s:%s', $this->Type, $this->verb)").replace(
+            "namespace Demo;",
+            "namespace Demo; function sprintf($format, ...$args) { return 'other'; }",
+        ),
+        with_key("sprintf('demo:%s:%s', $this->Type, $this->verb)")
+            .replace("$this->type = $value;", "$this->Type = $value;"),
+        with_key("sprintf('demo:%s:%s', $this->Type, $this->verb, $this->unused)").replace(
+            "private string $Type;",
+            "private string $Type; private string $unused;",
+        ),
+        with_key("sprintf('demo:%s:%s%', $this->Type, $this->verb)"),
+        with_key("sprintf('demo:%s:%s%3$s', $this->Type, $this->verb)"),
+        with_key("sprintf('demo:%s:%s%d', $this->Type, $this->verb, '1')"),
         with_key("join(':', ['demo', $this->Type, $this->verb])").replace(
             "namespace Demo;",
             "namespace Demo; function join($separator, $parts) { return 'other'; }",
