@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mago_analyzer::artifacts::editor::ExpressionClasses;
 use mago_codex::{
+    identifier::method::MethodIdentifier,
     metadata::{CodebaseMetadata, function_like::FunctionLikeMetadata},
     ttype::{
         atomic::{TAtomic, object::TObject},
@@ -19,7 +20,8 @@ use symgraph_graph::*;
 
 use super::{
     ArgumentEffects, ArgumentTypes, ArgumentValue, BoundArguments, CallArgument, CallShape,
-    MethodSummary, Signature, constant_read_is_safe, first_arguments, visit_array_values,
+    MethodSummary, Signature, UnpackedArray, constant_read_is_safe, discarded_arguments_are_safe,
+    first_arguments, visit_array_values,
 };
 use crate::{
     facts, locator,
@@ -32,6 +34,7 @@ use crate::{
 pub(super) struct MessengerOrigins {
     wrappers: BTreeMap<String, Vec<MessageWrapper>>,
     calls: BTreeMap<Locator, MessageArguments>,
+    locals_at_call: BTreeMap<Locator, BTreeMap<Vec<u8>, MessageArgument>>,
 }
 
 struct MessageArguments {
@@ -41,21 +44,412 @@ struct MessageArguments {
 }
 
 struct ObjectArgument {
-    classes: ExpressionClasses,
+    value: MessageArgument,
     ty: TUnion,
 }
 
 struct MessageWrapper {
     method: Identity,
     dispatch: Locator,
-    value: MessageValue,
+    forwarded: Option<(usize, bool)>,
     classes: BTreeSet<Identity>,
 }
 
-#[derive(Clone, Copy)]
-enum MessageValue {
-    Constructed,
-    Forwarded(usize),
+#[derive(Clone, Default)]
+pub(crate) struct MessageTargets {
+    pub classes: BTreeSet<Identity>,
+    pub uncertain: bool,
+}
+
+impl MessageTargets {
+    fn unresolved() -> Self {
+        Self {
+            uncertain: true,
+            ..Self::default()
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.classes.extend(other.classes);
+        self.uncertain |= other.uncertain;
+    }
+}
+
+#[derive(Clone)]
+struct MessageAlternative {
+    actual: Identity,
+    actual_type: TUnion,
+    payload: MessageTargets,
+}
+
+#[derive(Clone)]
+struct MessageArgument {
+    alternatives: Vec<MessageAlternative>,
+    uncertain: bool,
+    forwarded: Option<(usize, bool)>,
+    fixed: bool,
+    unresolved_operation: bool,
+}
+
+impl MessageArgument {
+    fn targets(&self, payload: bool) -> MessageTargets {
+        let mut targets = MessageTargets {
+            uncertain: self.uncertain,
+            ..Default::default()
+        };
+        for alternative in &self.alternatives {
+            if payload {
+                targets.extend(alternative.payload.clone());
+            } else {
+                targets.classes.insert(alternative.actual.clone());
+            }
+        }
+        targets
+    }
+}
+
+struct PayloadResolver<'a, 'arena> {
+    types: ArgumentTypes<'a, 'arena>,
+    methods: &'a MethodReferences<'a>,
+    version: PHPVersion,
+}
+
+impl<'a, 'arena> PayloadResolver<'a, 'arena> {
+    fn metadata(&self) -> &CodebaseMetadata {
+        self.types.scope.unwrap().2
+    }
+
+    fn typed(&self, ty: Option<&TUnion>, span: (u32, u32)) -> MessageArgument {
+        let mut result = MessageArgument {
+            alternatives: Vec::new(),
+            uncertain: ty.is_none_or(TUnion::possibly_undefined),
+            forwarded: None,
+            fixed: false,
+            unresolved_operation: false,
+        };
+        if let Some(ty) = ty {
+            for atomic in ty.types.iter() {
+                let union = TUnion::from_atomic(atomic.clone());
+                let Some(classes) = ExpressionClasses::from_union(span, &union) else {
+                    result.uncertain = true;
+                    continue;
+                };
+                result.uncertain |= classes.uncertain;
+                for class in classes.classes {
+                    let actual = message_identity(self.metadata(), class.as_ref());
+                    let payload = if class
+                        .as_ref()
+                        .eq_ignore_ascii_case(facts::MESSENGER_ENVELOPE)
+                    {
+                        let parameter = match atomic {
+                            TAtomic::Object(object) => {
+                                object.get_type_parameters().and_then(|p| p.first())
+                            }
+                            _ => None,
+                        };
+                        self.typed(parameter, span).targets(false)
+                    } else {
+                        MessageTargets {
+                            classes: [actual.clone()].into(),
+                            uncertain: false,
+                        }
+                    };
+                    result.alternatives.push(MessageAlternative {
+                        actual,
+                        actual_type: get_named_object(class, None),
+                        payload,
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    fn argument(
+        &self,
+        argument: &ArgumentValue<'arena>,
+        locals: &BTreeMap<Vec<u8>, MessageArgument>,
+    ) -> MessageArgument {
+        match argument {
+            ArgumentValue::Syntax(expression) => self.expression(expression, locals),
+            ArgumentValue::Inferred(source, ty) => {
+                self.typed(Some(ty), source.span().to_offset_tuple())
+            }
+        }
+    }
+
+    fn expression(
+        &self,
+        expression: &Expression<'arena>,
+        locals: &BTreeMap<Vec<u8>, MessageArgument>,
+    ) -> MessageArgument {
+        if let Some(local) = variable(expression).and_then(|name| locals.get(name)) {
+            if !local.alternatives.is_empty() || local.fixed {
+                return local.clone();
+            }
+            let mut value = self.typed(
+                self.types.get(expression),
+                expression.span().to_offset_tuple(),
+            );
+            value.forwarded = local.forwarded;
+            return value;
+        }
+        if let Some((operation, args, receiver)) = self.operation(expression) {
+            let span = expression.span().to_offset_tuple();
+            let unresolved = || MessageArgument {
+                unresolved_operation: true,
+                ..self.typed(None, span)
+            };
+            let Some(bound) = args.and_then(|args| self.operation_arguments(operation, args))
+            else {
+                return unresolved();
+            };
+            if let Some(receiver) = receiver {
+                return self.expression(receiver, locals);
+            }
+            let unwrap = operation.get_method_name().as_ref() == b"wrap";
+            let Some(argument) = bound.first().and_then(Option::as_ref) else {
+                return unresolved();
+            };
+            let declaration = self
+                .metadata()
+                .get_method_by_id(&operation)
+                .and_then(|method| method.parameters.first())
+                .and_then(|parameter| parameter.get_type_declaration_metadata());
+            if argument
+                .ty(self.types.artifacts)
+                .zip(declaration)
+                .is_some_and(|(ty, declaration)| {
+                    !union_comparator::can_expression_types_be_identical(
+                        self.metadata(),
+                        ty,
+                        &declaration.type_union,
+                        false,
+                        true,
+                    )
+                })
+            {
+                return unresolved();
+            }
+            let input = self.argument(argument, locals);
+            if input.unresolved_operation {
+                return unresolved();
+            }
+            let Some(envelope) = self.metadata().get_class_like(facts::MESSENGER_ENVELOPE) else {
+                return unresolved();
+            };
+            return MessageArgument {
+                alternatives: vec![MessageAlternative {
+                    actual: message_identity(self.metadata(), envelope.name.as_ref()),
+                    actual_type: get_named_object(envelope.name, None),
+                    payload: input.targets(unwrap),
+                }],
+                uncertain: input.uncertain,
+                forwarded: input
+                    .forwarded
+                    .filter(|_| unwrap || !input.fixed)
+                    .map(|(slot, payload)| (slot, if input.fixed { payload } else { unwrap })),
+                fixed: true,
+                unresolved_operation: false,
+            };
+        }
+        let mut value = self.typed(
+            self.types.get(expression),
+            expression.span().to_offset_tuple(),
+        );
+        value.fixed = matches!(expression.unparenthesized(), Expression::Instantiation(_));
+        value
+    }
+
+    fn invalidate_envelope(
+        &self,
+        expression: &Expression<'arena>,
+        locals: &mut BTreeMap<Vec<u8>, MessageArgument>,
+    ) -> bool {
+        let Some(name) = variable(expression).filter(|name| locals.contains_key(*name)) else {
+            return false;
+        };
+        let mut value = self.expression(expression, locals);
+        let mut escaped = false;
+        for alternative in &mut value.alternatives {
+            if alternative
+                .actual
+                .name
+                .as_bytes()
+                .eq_ignore_ascii_case(facts::MESSENGER_ENVELOPE)
+            {
+                alternative.payload = MessageTargets::unresolved();
+                escaped = true;
+            }
+        }
+        if escaped {
+            value.forwarded = None;
+            locals.insert(name.to_vec(), value);
+        }
+        escaped
+    }
+
+    fn operation_arguments(
+        &self,
+        method: MethodIdentifier,
+        args: &ArgumentList<'arena>,
+    ) -> Option<Vec<Option<ArgumentValue<'arena>>>> {
+        let signature = facts::messenger_signature(self.metadata(), &method, self.version)?;
+        let (prefix, shape) = if signature.names.is_empty() && signature.variadic {
+            CallShape::decompose(
+                args,
+                |expr| Some(ArgumentValue::Syntax(expr)),
+                Some((self.version, self.types, |expr, ty: &TUnion| {
+                    Some(ArgumentValue::Inferred(expr, ty.clone()))
+                })),
+            )
+        } else {
+            CallShape::known_arguments(args, self.version, self.types)?
+        };
+        if shape
+            .arguments
+            .iter()
+            .any(|arg| matches!(arg, CallArgument::UnknownSpread))
+            && !args
+                .arguments
+                .iter()
+                .filter(|argument| argument.is_unpacked())
+                .all(|argument| {
+                    let operand = argument.value();
+                    UnpackedArray::read(
+                        operand,
+                        self.version,
+                        self.types,
+                        &|_| Some(()),
+                        &|_, _| Some(()),
+                    )
+                    .is_some_and(|array| !array.uncertain)
+                        || self
+                            .types
+                            .get(operand)
+                            .filter(|ty| !ty.possibly_undefined())
+                            .and_then(TUnion::get_single_array)
+                            .and_then(super::TArray::get_value_type)
+                            .zip(
+                                self.metadata()
+                                    .get_method_by_id(&method)
+                                    .and_then(|method| method.parameters.last())
+                                    .and_then(|parameter| {
+                                        parameter.get_type_declaration_metadata()
+                                    }),
+                            )
+                            .is_some_and(|(ty, declaration)| {
+                                union_comparator::can_expression_types_be_identical(
+                                    self.metadata(),
+                                    &ty,
+                                    &declaration.type_union,
+                                    false,
+                                    true,
+                                )
+                            })
+                })
+        {
+            return None;
+        }
+        let bound = shape.bind(&prefix, &signature)?;
+        if !discarded_arguments_are_safe(args, &bound.explicit, self.types) {
+            return None;
+        }
+        Some(
+            bound
+                .explicit
+                .into_iter()
+                .map(|value| value.cloned())
+                .collect(),
+        )
+    }
+
+    fn operation<'expr>(
+        &self,
+        expression: &'expr Expression<'arena>,
+    ) -> Option<(
+        MethodIdentifier,
+        Option<&'expr ArgumentList<'arena>>,
+        Option<&'arena Expression<'arena>>,
+    )> {
+        let envelope = facts::MESSENGER_ENVELOPE;
+        let (_, names, metadata) = self.types.scope?;
+        let is_envelope = |class: &Expression<'arena>| {
+            matches!(class.unparenthesized(), Expression::Identifier(name)
+                if names.resolve(name).is_some_and(|name| name.eq_ignore_ascii_case(envelope)))
+        };
+        let (selector, args, receiver) = match expression.unparenthesized() {
+            Expression::Instantiation(new) if is_envelope(new.class) => {
+                return Some((
+                    MethodIdentifier::new(
+                        metadata.get_class_like(envelope)?.name,
+                        metadata.get_method(envelope, b"__construct")?.name,
+                    ),
+                    new.argument_list.as_ref(),
+                    None,
+                ));
+            }
+            Expression::Call(Call::StaticMethod(call)) if is_envelope(call.class) => {
+                (&call.method, &call.argument_list, None)
+            }
+            Expression::Call(call) => {
+                let (receiver, selector) = instance_call(call)?;
+                (selector, call.get_argument_list(), Some(receiver))
+            }
+            _ => return None,
+        };
+        let ClassLikeMemberSelector::Identifier(selector) = selector else {
+            return None;
+        };
+        let name = selector.value.to_ascii_lowercase();
+        if !match receiver {
+            None => name == b"wrap",
+            Some(_) => matches!(
+                name.as_slice(),
+                b"with" | b"withoutall" | b"withoutstampsoftype"
+            ),
+        } {
+            return None;
+        }
+        let references = self
+            .methods
+            .at(expression.unparenthesized().span().to_offset_tuple());
+        let reference = references.first()?;
+        if !references.iter().all(|candidate| {
+            !candidate.magic
+                && !candidate.uncertain
+                && candidate.declaration.is_some()
+                && candidate.method == reference.method
+                && candidate
+                    .method
+                    .get_class_name()
+                    .as_ref()
+                    .eq_ignore_ascii_case(envelope)
+        }) {
+            return None;
+        }
+        Some((reference.method, Some(args), receiver))
+    }
+}
+
+fn message_identity(metadata: &CodebaseMetadata, class: &[u8]) -> Identity {
+    let name = metadata
+        .get_class_like(class)
+        .map_or(class, |metadata| metadata.original_name.as_ref());
+    Identity::new(Kind::Message, String::from_utf8_lossy(name))
+}
+
+fn visit_arguments<'arena>(
+    args: &ArgumentList<'arena>,
+    mut visit: impl FnMut(&Expression<'arena>),
+) {
+    for argument in &args.arguments {
+        if argument.is_unpacked() {
+            visit_array_values(argument.value(), &mut visit);
+        } else {
+            visit(argument.value());
+        }
+    }
 }
 
 fn visit_method_inputs<'arena>(
@@ -76,25 +470,55 @@ fn visit_method_inputs<'arena>(
         | ClassLikeMemberSelector::Variable(Variable::Direct(_)) => {}
         _ => return false,
     }
-    for argument in &call.get_argument_list().arguments {
-        if argument.is_unpacked() {
-            visit_array_values(argument.value(), &mut visit);
-        } else {
-            visit(argument.value());
-        }
-    }
+    visit_arguments(call.get_argument_list(), visit);
     true
 }
 
 impl MessengerOrigins {
+    pub(super) fn payload<'arena>(
+        &self,
+        site: Locator,
+        args: &ArgumentList<'arena>,
+        version: PHPVersion,
+        types: ArgumentTypes<'_, 'arena>,
+        methods: &MethodReferences<'_>,
+        signatures: impl IntoIterator<Item = Option<Signature>>,
+    ) -> MessageTargets {
+        let resolver = PayloadResolver {
+            types,
+            methods,
+            version,
+        };
+        let empty = BTreeMap::new();
+        let locals = self.locals_at_call.get(&site).unwrap_or(&empty);
+        let mut result = MessageTargets::default();
+        for argument in first_arguments(args, version, types.artifacts, signatures) {
+            result.extend(
+                argument.map_or_else(MessageTargets::unresolved, |argument| {
+                    resolver.argument(&argument, locals).targets(true)
+                }),
+            );
+        }
+        result
+    }
+
     pub(super) fn record_call<'arena>(
         &mut self,
         path: &str,
         call: &Call<'arena>,
         version: PHPVersion,
         types: ArgumentTypes<'_, 'arena>,
+        methods: &MethodReferences<'_>,
         excluded_overrides: BTreeSet<Identity>,
     ) {
+        let site = locator(path, call.span());
+        let empty = BTreeMap::new();
+        let locals = self.locals_at_call.get(&site).unwrap_or(&empty);
+        let resolver = PayloadResolver {
+            types,
+            methods,
+            version,
+        };
         let arguments = call.get_argument_list();
         let effects = |expression: &Expression<'arena>| {
             let mut effects = ArgumentEffects::default();
@@ -108,7 +532,7 @@ impl MessengerOrigins {
         {
             return;
         }
-        let value = |expression: &Expression<'arena>, ty: &TUnion| {
+        let value = |expression: &Expression<'arena>, ty: &TUnion, syntax| {
             let inputs = effects(expression);
             if evaluated.iter().any(|(end, effects)| {
                 *end <= expression.span().start.offset
@@ -118,14 +542,22 @@ impl MessengerOrigins {
                 return None;
             }
             Some(ObjectArgument {
-                classes: ExpressionClasses::from_union(expression.span().to_offset_tuple(), ty)?,
+                value: if syntax {
+                    resolver.expression(expression, locals)
+                } else {
+                    resolver.typed(Some(ty), expression.span().to_offset_tuple())
+                },
                 ty: ty.clone(),
             })
         };
         let (positional, shape) = CallShape::decompose(
             arguments,
-            |expression| value(expression, types.get(expression)?),
-            Some((version, types, value)),
+            |expression| value(expression, types.get(expression)?, true),
+            Some((
+                version,
+                types,
+                |expression: &Expression<'arena>, ty: &TUnion| value(expression, ty, false),
+            )),
         );
         if !shape.invalid
             && !shape
@@ -156,13 +588,27 @@ impl MessengerOrigins {
         let MethodBody::Concrete(body) = &method.body else {
             return;
         };
+        let resolver = PayloadResolver {
+            types,
+            methods,
+            version,
+        };
         let mut bound = BTreeSet::new();
         let mut locals = BTreeMap::new();
         for (slot, parameter) in method.parameter_list.parameters.iter().enumerate() {
             let name = parameter.variable.name;
             bound.insert(name.to_vec());
             if let Some(slot) = parameter_slot(slot, parameter) {
-                locals.insert(name, MessageValue::Forwarded(slot));
+                locals.insert(
+                    name.to_vec(),
+                    MessageArgument {
+                        alternatives: Vec::new(),
+                        uncertain: true,
+                        forwarded: Some((slot, true)),
+                        fixed: false,
+                        unresolved_operation: false,
+                    },
+                );
             }
         }
         for statement in &body.statements {
@@ -180,7 +626,24 @@ impl MessengerOrigins {
                 break;
             };
             let value = value.unparenthesized();
-            if let Expression::Call(call) = value {
+            if let Expression::Call(call) = value
+                && resolver.operation(value).is_none()
+            {
+                let mut safe = true;
+                if !visit_method_inputs(call, |expression| {
+                    if let Some(effects) = preserved_effects(expression, &resolver, &locals) {
+                        if effects.may_write || effects.may_run_user_code {
+                            bound.extend(effects.variables);
+                        }
+                    } else {
+                        safe = false;
+                    }
+                }) || !safe
+                {
+                    break;
+                }
+                self.locals_at_call
+                    .insert(locator(path, call.span()), locals.clone());
                 let Some((receiver, _)) = instance_call(call) else {
                     break;
                 };
@@ -199,40 +662,22 @@ impl MessengerOrigins {
                 if !candidates.iter().any(Option::is_some) {
                     break;
                 }
-                let mut safe = true;
-                if !visit_method_inputs(call, |expression| {
-                    if let Some(effects) = preserved_effects(expression, types, &locals) {
-                        if effects.may_write || effects.may_run_user_code {
-                            bound.extend(effects.variables);
-                        }
-                    } else {
-                        safe = false;
-                    }
-                }) || !safe
-                {
-                    break;
-                }
                 for argument in candidates {
-                    let Some(message) = argument.as_ref().and_then(ArgumentValue::expression)
-                    else {
+                    let Some(argument) = argument else {
                         continue;
                     };
-                    let Some(origin) = message_value(message, &locals) else {
+                    let origin = resolver.argument(&argument, &locals);
+                    if origin.forwarded.is_none() && !origin.fixed {
                         continue;
-                    };
-                    let classes = argument
-                        .and_then(|argument| argument.object_classes(types.artifacts))
-                        .into_iter()
-                        .flat_map(|classes| classes.classes.into_vec())
-                        .filter_map(|class| facts::message_identity(metadata, class.as_ref()))
-                        .collect();
+                    }
+                    let classes = origin.targets(true).classes;
                     self.wrappers
                         .entry(identity.name.to_ascii_lowercase())
                         .or_default()
                         .push(MessageWrapper {
                             method: identity.clone(),
                             dispatch: locator(path, call.span()),
-                            value: origin,
+                            forwarded: origin.forwarded,
                             classes,
                         });
                 }
@@ -250,12 +695,38 @@ impl MessengerOrigins {
                                 })
                             })
                 });
+                visit_arguments(call.get_argument_list(), |arg| {
+                    resolver.invalidate_envelope(arg, &mut locals);
+                });
                 if !preserves || destination.is_some_and(|name| bound.contains(name)) {
                     break;
                 }
+            } else if let Expression::Instantiation(new) = value
+                && resolver.operation(value).is_none()
+            {
+                let Some(effects) = preserved_effects(value, &resolver, &locals) else {
+                    break;
+                };
+                if destination.is_some_and(|name| effects.variables.contains(name)) {
+                    break;
+                }
+                bound.extend(effects.variables);
+                let mut escaped = false;
+                if let Some(args) = &new.argument_list {
+                    visit_arguments(args, |arg| {
+                        escaped |= resolver.invalidate_envelope(arg, &mut locals);
+                    });
+                }
+                if !escaped && destination.is_none() {
+                    break;
+                }
+                if let Some(destination) = destination {
+                    locals.insert(destination.to_vec(), resolver.expression(value, &locals));
+                }
             } else if let Some(destination) = destination {
-                if let Some(origin) = message_value(value, &locals) {
-                    let Some(effects) = preserved_effects(value, types, &locals) else {
+                let origin = resolver.expression(value, &locals);
+                if origin.forwarded.is_some() || origin.fixed {
+                    let Some(effects) = preserved_effects(value, &resolver, &locals) else {
                         break;
                     };
                     if effects.may_write || effects.may_run_user_code {
@@ -264,7 +735,7 @@ impl MessengerOrigins {
                         }
                         bound.extend(effects.variables);
                     }
-                    locals.insert(destination, origin);
+                    locals.insert(destination.to_vec(), origin);
                 } else if !matches!(value, Expression::Literal(_))
                     && !constant_read_is_safe(value, types)
                 {
@@ -337,41 +808,36 @@ impl MessengerOrigins {
                     let Some(inner) = direct.get(&wrapper.dispatch) else {
                         continue;
                     };
-                    let messages = match wrapper.value {
-                        MessageValue::Constructed => inner
+                    let messages = if let Some((slot, payload)) = wrapper.forwarded {
+                        let Some(Some(argument)) = bound.explicit.get(slot) else {
+                            continue;
+                        };
+                        let declaration = method
+                            .parameters
+                            .get(slot)
+                            .and_then(|parameter| parameter.get_type_declaration_metadata());
+                        let mut value = argument.value.clone();
+                        value.alternatives.retain(|alternative| {
+                            declaration.is_none_or(|declaration| {
+                                union_comparator::is_contained_by(
+                                    metadata,
+                                    &alternative.actual_type,
+                                    &declaration.type_union,
+                                    false,
+                                    false,
+                                    false,
+                                    &mut ComparisonResult::default(),
+                                )
+                            })
+                        });
+                        value.targets(payload).classes
+                    } else {
+                        inner
                             .targets
                             .iter()
                             .filter(|target| wrapper.classes.contains(&target.identity))
                             .map(|target| target.identity.clone())
-                            .collect(),
-                        MessageValue::Forwarded(slot) => {
-                            let Some(Some(argument)) = bound.explicit.get(slot) else {
-                                continue;
-                            };
-                            argument
-                                .classes
-                                .classes
-                                .iter()
-                                .filter_map(|class| {
-                                    let parameter = method.parameters.get(slot)?;
-                                    if let Some(declaration) =
-                                        parameter.get_type_declaration_metadata()
-                                        && !union_comparator::is_contained_by(
-                                            metadata,
-                                            &get_named_object(*class, None),
-                                            &declaration.type_union,
-                                            false,
-                                            false,
-                                            false,
-                                            &mut ComparisonResult::default(),
-                                        )
-                                    {
-                                        return None;
-                                    }
-                                    facts::message_identity(metadata, class.as_ref())
-                                })
-                                .collect::<Vec<_>>()
-                        }
+                            .collect()
                     };
                     for message in messages {
                         paths
@@ -465,9 +931,10 @@ fn incompatible_argument(
 
 fn preserved_effects<'arena>(
     expression: &Expression<'arena>,
-    types: ArgumentTypes<'_, 'arena>,
-    locals: &BTreeMap<&[u8], MessageValue>,
+    resolver: &PayloadResolver<'_, 'arena>,
+    locals: &BTreeMap<Vec<u8>, MessageArgument>,
 ) -> Option<ArgumentEffects> {
+    let types = resolver.types;
     let mut effects = ArgumentEffects::default();
     effects.walk_expression(expression, &mut { types });
     if effects.may_interrupt || effects.may_convert_object_to_string {
@@ -484,6 +951,25 @@ fn preserved_effects<'arena>(
         .iter()
         .all(|name| !locals.contains_key(name.as_slice()))
     {
+        return Some(effects);
+    }
+    if let Some((method, args, receiver)) = resolver.operation(expression) {
+        let signature = resolver.metadata().get_method_by_id(&method)?;
+        if signature
+            .parameters
+            .iter()
+            .any(|parameter| parameter.flags.is_by_reference())
+        {
+            return None;
+        }
+        if let Some(receiver) = receiver {
+            preserved_effects(receiver, resolver, locals)?;
+        }
+        if let Some(args) = args {
+            for argument in &args.arguments {
+                preserved_effects(argument.value(), resolver, locals)?;
+            }
+        }
         return Some(effects);
     }
     // A known constructor can read a tracked local without taking it by reference.
@@ -511,15 +997,4 @@ fn preserved_effects<'arena>(
                 .all(|argument| super::argument_value_is_safe(argument.value(), types))
         });
     safe.then_some(effects)
-}
-
-fn message_value<'arena>(
-    expression: &Expression<'arena>,
-    locals: &BTreeMap<&'arena [u8], MessageValue>,
-) -> Option<MessageValue> {
-    if matches!(expression.unparenthesized(), Expression::Instantiation(_)) {
-        Some(MessageValue::Constructed)
-    } else {
-        locals.get(variable(expression)?).copied()
-    }
 }

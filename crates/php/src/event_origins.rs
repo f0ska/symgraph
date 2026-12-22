@@ -265,13 +265,6 @@ impl<'arena> ArgumentValue<'arena> {
         }
     }
 
-    pub(super) fn object_classes(
-        &self,
-        artifacts: &AnalysisArtifacts,
-    ) -> Option<ExpressionClasses> {
-        self.classes_from_union(self.ty(artifacts)?)
-    }
-
     fn classes_from_union(&self, ty: &TUnion) -> Option<ExpressionClasses> {
         ExpressionClasses::from_union(self.source().span().to_offset_tuple(), ty)
     }
@@ -984,14 +977,41 @@ impl EventOrigins {
         }
     }
 
+    pub(super) fn messenger_payload<'arena>(
+        &self,
+        path: &str,
+        span: mago_span::Span,
+        args: &ArgumentList<'arena>,
+        (artifacts, names, metadata, methods): (
+            &AnalysisArtifacts,
+            &ResolvedNames<'arena>,
+            &CodebaseMetadata,
+            &MethodReferences<'_>,
+        ),
+        signatures: impl IntoIterator<Item = Option<Signature>>,
+    ) -> messenger::MessageTargets {
+        self.messenger.payload(
+            locator(path, span),
+            args,
+            self.version,
+            ArgumentTypes {
+                artifacts,
+                scope: Some((b"", names, metadata)),
+            },
+            methods,
+            signatures,
+        )
+    }
+
     pub(crate) fn record_call<'arena>(
         &mut self,
         path: &str,
         call: &Call<'arena>,
         artifacts: &AnalysisArtifacts,
-        (names, metadata, excluded_overrides): (
+        (names, metadata, methods, excluded_overrides): (
             &ResolvedNames<'arena>,
             &CodebaseMetadata,
+            &MethodReferences<'_>,
             BTreeSet<Identity>,
         ),
         string_value: impl Fn(&Expression<'arena>) -> Option<String>,
@@ -1005,6 +1025,7 @@ impl EventOrigins {
                     artifacts,
                     scope: Some((b"", names, metadata)),
                 },
+                methods,
                 excluded_overrides,
             );
         }

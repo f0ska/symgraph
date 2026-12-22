@@ -13,7 +13,6 @@ use symgraph_graph::*;
 use crate::{
     event_origins::{
         DispatchArguments, DispatchSignature, EventOrigins, Signature, dispatch_arguments,
-        first_arguments,
     },
     locator,
     method_references::MethodReferences,
@@ -353,28 +352,22 @@ impl FileFacts<'_, '_> {
             .iter()
             .map(|method| messenger_signature(self.metadata, method, version));
         let mut targets = Vec::new();
-        let mut incomplete = false;
-        for argument in first_arguments(args, version, artifacts, signatures) {
-            let Some(classes) = argument.and_then(|argument| argument.object_classes(artifacts))
-            else {
-                incomplete = true;
-                continue;
-            };
-            incomplete |= classes.uncertain;
-            for class in classes.classes {
-                let Some(identity) = message_identity(self.metadata, class.as_ref()) else {
-                    incomplete = true;
-                    continue;
-                };
-                targets.push(Target {
-                    identity,
-                    resolution: Resolution::Possible,
-                    role: None,
-                    di_supported: false,
-                });
-            }
+        let payload = self.origins.messenger_payload(
+            self.path,
+            span,
+            args,
+            (artifacts, self.names, self.metadata, self.methods),
+            signatures,
+        );
+        for identity in payload.classes {
+            targets.push(Target {
+                identity,
+                resolution: Resolution::Possible,
+                role: None,
+                di_supported: false,
+            });
         }
-        let partially_resolved = incomplete && !targets.is_empty();
+        let partially_resolved = payload.uncertain && !targets.is_empty();
         self.record(
             Relation::DispatchesMessage,
             span.to_offset_tuple(),
@@ -558,9 +551,6 @@ pub(super) fn messenger_signature(
         .take_while(|parameter| !parameter.flags.is_variadic())
         .map(|parameter| Some(parameter.name.0.as_ref().strip_prefix(b"$")?.to_vec()))
         .collect::<Option<_>>()?;
-    if names.is_empty() {
-        return None;
-    }
     let required = parameters[..names.len()]
         .iter()
         .enumerate()
@@ -581,22 +571,7 @@ pub(super) fn messenger_signature(
     })
 }
 
-pub(super) fn message_identity(metadata: &CodebaseMetadata, class: &[u8]) -> Option<Identity> {
-    if metadata.is_instance_of(class, MESSENGER_ENVELOPE)
-        || class.eq_ignore_ascii_case(MESSENGER_ENVELOPE)
-    {
-        return None;
-    }
-    let name = metadata
-        .get_class_like(class)
-        .map_or(class, |metadata| metadata.original_name.as_ref());
-    Some(Identity::new(
-        Kind::Message,
-        String::from_utf8_lossy(name).into_owned(),
-    ))
-}
-
-const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
+pub(super) const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
 
 pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
     !reference.magic
@@ -657,7 +632,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             self.path,
             call,
             artifacts,
-            (self.names, self.metadata, excluded_overrides),
+            (self.names, self.metadata, self.methods, excluded_overrides),
             string_value,
         );
     }

@@ -2630,7 +2630,16 @@ fn messenger_dispatches_use_declared_parameters_and_confirmed_bus_ids() {
 
     let source = r#"<?php
 namespace Symfony\Component\Messenger {
-    final class Envelope {}
+    /** @template-covariant TMessage of object = object */
+    final class Envelope {
+        public function __construct(object $message = new \stdClass()) {}
+        public static function wrap(object $message): self {
+            return $message instanceof self ? $message : new self($message);
+        }
+        public function with(object ...$stamps): static { return clone $this; }
+        public function withoutAll(string $stampFqcn): self { return clone $this; }
+        public function withoutStampsOfType(string $type): static { return clone $this; }
+    }
     interface MessageBusInterface {
         public function dispatch(object $message, array $stamps = []): Envelope;
     }
@@ -2650,7 +2659,11 @@ namespace Demo {
     }
     final class Consumer {
         public function __construct(private readonly MessageBusInterface $bus) {}
-        public function send(object $opaque, array $arguments, Job|OtherJob $either, Job|Envelope $wrapped): void {
+        /**
+         * @param Envelope<OtherJob> $generic
+         * @param array{message: Envelope<Job>} $spread
+         */
+        public function send(object $opaque, array $arguments, Job|OtherJob $either, Job|Envelope $wrapped, Envelope $generic, array $spread): void {
             $this->bus->dispatch(new job());
             $this->bus?->dispatch(stamps: [new OtherJob()], message: new Job());
             $this->bus->dispatch(...['message' => new Job()]);
@@ -2660,6 +2673,11 @@ namespace Demo {
             $this->bus->dispatch($opaque);
             $this->bus->dispatch(...$arguments);
             (new Renamed())->dispatch(payload: new Job());
+            $this->bus->dispatch(Envelope::wrap(Envelope::wrap(new Job()))->with(new OtherJob())->withoutAll('stamp')->withoutStampsOfType('type'));
+            $this->bus->dispatch(new Envelope(message: new Envelope(new Job())));
+            $this->bus->dispatch($generic);
+            $this->bus->dispatch(...$spread);
+            $this->bus->dispatch(new Envelope(new Envelope(Envelope::wrap(wrong: new Job()))));
             (new Unrelated())->dispatch(new Job());
             $this->bus->dispatch(...);
         }
@@ -2685,6 +2703,11 @@ namespace Demo {
         &[],
         &[],
         &["Demo\\Job"],
+        &["Demo\\Job"],
+        &["Symfony\\Component\\Messenger\\Envelope"],
+        &["Demo\\OtherJob"],
+        &["Demo\\Job"],
+        &[],
     ];
     for (bindings, expected_bus) in [
         (
@@ -2731,7 +2754,7 @@ namespace Demo {
             );
             assert_eq!(
                 site.details.bus.as_deref(),
-                if index < 8 { expected_bus } else { None }
+                if index != 8 { expected_bus } else { None }
             );
             assert!(
                 evidence
@@ -2747,7 +2770,10 @@ namespace Demo {
                         && gap.locator.as_ref() == Some(&site.locator)
                 })
                 .collect();
-            assert_eq!(gaps.len(), usize::from((4..8).contains(&index)));
+            assert_eq!(
+                gaps.len(),
+                usize::from((4..8).contains(&index) || index == 13)
+            );
             if let Some(gap) = gaps.first() {
                 assert_eq!(gap.bus.as_deref(), expected_bus);
             }
@@ -2759,7 +2785,12 @@ namespace Demo {
 fn messenger_wrapper_paths_bind_each_method_and_preserve_direct_evidence() {
     let source = r#"<?php
 namespace Symfony\Component\Messenger {
-    final class Envelope {}
+    final class Envelope {
+        public function __construct(object $message) {}
+        public static function wrap(object $message): self {
+            return $message instanceof self ? $message : new self($message);
+        }
+    }
     interface MessageBusInterface {
         public function dispatch(object $message, array $stamps = []): Envelope;
     }
@@ -2777,12 +2808,12 @@ namespace Demo {
     final class Publisher implements Wrapper {
         public function __construct(private MessageBusInterface $bus) {}
         public function forward(object $payload): Envelope {
-            $copy = $payload;
+            $copy = Envelope::wrap($payload);
             $result = $this->bus?->dispatch(...['message' => $copy]);
             return $this->bus->dispatch($payload);
         }
         public function fixed(): void {
-            $message = new Job();
+            $message = new Envelope(new Job());
             $this->bus->dispatch($message);
             if (true) { $this->bus->dispatch(new OtherJob()); }
         }
@@ -2792,6 +2823,13 @@ namespace Demo {
         public function invalidated(object $message): void {
             $this->bus->dispatch(stamps: [($message = new OtherJob())], message: $message);
             $this->bus->dispatch($message);
+        }
+        public function enveloped(Envelope $envelope): void {
+            $this->bus->dispatch($envelope);
+        }
+        public function localEnvelope(): void {
+            $copy = Envelope::wrap(new Job());
+            $this->enveloped($copy);
         }
         public function coerced(Job|string $message): void {
             $this->bus->dispatch($message);
@@ -2811,12 +2849,15 @@ namespace Demo {
     let project = Project::new(source);
     let invocations = r#"<?php
 namespace Demo;
+use Symfony\Component\Messenger\Envelope;
 function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job|OtherJob $choice): void {
     $possible->forward(...['payload' => $choice]);
     $possible->forward(message: new Job());
     $publisher->fixed();
     $publisher->inline();
     $publisher->invalidated(new Job());
+    $publisher->enveloped(Envelope::wrap(new OtherJob()));
+    $publisher->enveloped(new Job());
     $publisher->coerced(new Text());
     $publisher->deferred();
     $publisher->twice();
@@ -2840,7 +2881,7 @@ function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job
         .copied()
         .filter(|site| site.source.name == "Demo\\invoke")
         .collect();
-    assert_eq!(outer.len(), 3, "{outer:?}");
+    assert_eq!(outer.len(), 4, "{outer:?}");
     let text = |locator: &Locator| match locator {
         Locator::Php { path, start, end } => {
             let contents = match path.as_str() {
@@ -2860,7 +2901,8 @@ function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job
         [
             "$possible->forward(...['payload' => $choice])",
             "$publisher->fixed()",
-            "$publisher->inline()"
+            "$publisher->inline()",
+            "$publisher->enveloped(Envelope::wrap(new OtherJob()))"
         ]
     );
     assert!(derived.iter().all(|site| site.details.bus.is_none()));
@@ -2900,10 +2942,126 @@ function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job
             && site.targets.is_empty()
             && site.details.dispatch_path.is_empty()
     }));
+    assert!(outer.iter().any(|site| {
+        text(&site.locator) == "$publisher->enveloped(Envelope::wrap(new OtherJob()))"
+            && site
+                .targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+                .eq(["Demo\\OtherJob"])
+    }));
     assert!(
         derived
             .iter()
             .any(|site| site.source.name == "Demo\\Publisher::twice")
+    );
+    assert!(derived.iter().any(|site| {
+        site.source.name == "Demo\\Publisher::localEnvelope"
+            && site
+                .targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+                .eq(["Demo\\Job"])
+    }));
+}
+
+#[test]
+fn messenger_envelope_modifiers_and_escaping_locals() {
+    let source = r#"<?php
+namespace Symfony\Component\Messenger {
+    interface StampInterface {}
+    final class Envelope {
+        public function __construct(private object $message) {}
+        public function with(StampInterface ...$stamps): static { return clone $this; }
+        public function withoutAll(string $stampFqcn): self { return clone $this; }
+        public function withoutStampsOfType(string $type): self { return clone $this; }
+    }
+    interface MessageBusInterface {
+        public function dispatch(object $message): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\{Envelope, MessageBusInterface, StampInterface};
+    final class Job {}
+    final class OtherJob {}
+    final class Mutator {
+        public function __construct(Envelope $message) {
+            $message->__construct(new OtherJob());
+        }
+    }
+    final class Publisher {
+        public function __construct(private MessageBusInterface $bus) {}
+        public function modifiers(StampInterface ...$stamps): void {
+            $this->bus->dispatch((new Envelope(new Job()))->with(...$stamps));
+            $this->bus->dispatch((new Envelope(new Job()))?->with(...$stamps));
+            $this->bus->dispatch((new Envelope(new Job()))?->withoutAll('stamp'));
+            $this->bus->dispatch((new Envelope(new Job()))?->withoutStampsOfType('stamp'));
+        }
+        public function constructorEscape(): void {
+            $message = new Envelope(new Job());
+            $mutator = new Mutator($message);
+            $this->bus->dispatch($message);
+        }
+        public function dispatchEscape(): void {
+            $message = new Envelope(new Job());
+            $unrelated = new Envelope(new OtherJob());
+            $this->bus->dispatch($message);
+            $this->bus->dispatch($message);
+            $this->bus->dispatch($unrelated);
+        }
+    }
+    function invoke(Publisher $publisher): void {
+        $publisher->constructorEscape();
+        $publisher->dispatchEscape();
+    }
+}
+"#;
+    let project = Project::new(source);
+    let evidence = extract(&project.0).unwrap();
+    let direct: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage && site.details.dispatch_path.is_empty()
+        })
+        .map(|site| {
+            (
+                site.source.name.as_str(),
+                site.targets
+                    .iter()
+                    .map(|target| target.identity.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let outer: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage && site.source.name == "Demo\\invoke"
+        })
+        .map(|site| {
+            site.targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        (direct, outer),
+        (
+            vec![
+                ("Demo\\Publisher::modifiers", vec!["Demo\\Job"]),
+                ("Demo\\Publisher::modifiers", vec!["Demo\\Job"]),
+                ("Demo\\Publisher::modifiers", vec!["Demo\\Job"]),
+                ("Demo\\Publisher::modifiers", vec!["Demo\\Job"]),
+                ("Demo\\Publisher::constructorEscape", vec![]),
+                ("Demo\\Publisher::dispatchEscape", vec!["Demo\\Job"]),
+                ("Demo\\Publisher::dispatchEscape", vec![]),
+                ("Demo\\Publisher::dispatchEscape", vec!["Demo\\OtherJob"]),
+            ],
+            vec![vec!["Demo\\Job"], vec!["Demo\\OtherJob"]],
+        )
     );
 }
 

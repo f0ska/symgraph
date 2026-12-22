@@ -55,7 +55,7 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring, 
 - Read `details.transport` as the configured sender name on `routed_to`.
 - Read `details.attribute_fallback` as a declaration subject to override by an explicit sender map.
 - Verify runtime delivery separately.
-- Inspect code and configuration separately for polymorphic or wildcard matching, deeper wrapper paths, envelope payloads, stamps and middleware.
+- Inspect code and configuration separately for polymorphic or wildcard matching, deeper wrapper paths, envelopes with unresolved payloads, stamps and middleware.
 
 ### How do I narrow callers by argument?
 
