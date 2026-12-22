@@ -11,12 +11,15 @@ use mago_codex::{
     },
 };
 use mago_names::ResolvedNames;
-use mago_php_version::PHPVersion;
+use mago_php_version::{PHPVersion, feature::Feature};
 use mago_span::HasSpan;
 use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
-use crate::{facts::dispatch_arguments, locator};
+use crate::{
+    facts::{dispatch_arguments, positional_prefix},
+    locator,
+};
 
 pub(crate) struct EventOrigins {
     version: PHPVersion,
@@ -161,19 +164,19 @@ impl<T: Default> CallShape<T> {
             match argument {
                 Argument::Named(argument) => {
                     explicit_name = true;
-                    shape.invalid |=
-                        version < PHPVersion::PHP80 || (unpacked && version < PHPVersion::PHP81);
+                    shape.invalid |= !version.is_supported(Feature::NamedArguments)
+                        || (unpacked && version < PHPVersion::PHP81);
                     shape.arguments.push(CallArgument::Named(
                         argument.name.value.to_vec(),
                         value(argument.value),
                     ));
                 }
-                Argument::Positional(argument) => {
+                Argument::Positional(_) => {
                     shape.invalid |= explicit_name;
-                    if argument.ellipsis.is_some() {
+                    if argument.is_unpacked() {
                         unpacked = true;
                         let Some(array) = UnpackedArray::read(
-                            argument.value,
+                            argument.value(),
                             version,
                             artifacts,
                             &value,
@@ -196,7 +199,7 @@ impl<T: Default> CallShape<T> {
         if array.uncertain {
             self.arguments.push(CallArgument::UnknownSpread);
         }
-        self.invalid |= !array.named.is_empty() && version < PHPVersion::PHP80;
+        self.invalid |= !array.named.is_empty() && !version.is_supported(Feature::NamedArguments);
         let known = |item| if array.uncertain { None } else { item };
         for item in array.positions {
             self.arguments.push(CallArgument::Positional(known(item)));
@@ -305,8 +308,7 @@ impl<T: Default> UnpackedArray<T> {
                         continue;
                     }
                     let index = if let Some(key) = literal(pair.key) {
-                        if let Ok(index) = key.parse::<i64>()
-                            && index.to_string() == key
+                        if let ArrayKey::Integer(index) = ArrayKey::from_string(key.as_str().into())
                         {
                             index
                         } else {
@@ -366,7 +368,9 @@ impl<T: Default> UnpackedArray<T> {
                         return None;
                     }
                     let nested = Self::read(item.value, version, artifacts, value, spread)?;
-                    if !nested.named.is_empty() && version < PHPVersion::PHP81 {
+                    if !nested.named.is_empty()
+                        && !version.is_supported(Feature::ArrayUnpackingWithStringKeys)
+                    {
                         return None;
                     }
                     for value in nested.positions {
@@ -496,7 +500,9 @@ impl EventOrigins {
         string_value: impl Fn(&Expression<'arena>) -> Option<String>,
     ) {
         let args = call.get_argument_list();
-        if !matches!(call, Call::Function(_)) && positional(args).count() != args.arguments.len() {
+        if !matches!(call, Call::Function(_))
+            && positional_prefix(args).count() != args.arguments.len()
+        {
             self.non_positional_calls.insert(
                 locator(path, call.span()),
                 CallShape::from_arguments(args, self.version, artifacts, string_value, |expr| {
@@ -521,7 +527,7 @@ impl EventOrigins {
         let parameters: Vec<_> = method.parameter_list.parameters.iter().collect();
         let position = |name: &[u8]| {
             parameters.iter().position(|param| {
-                param.variable.name == name && param.ampersand.is_none() && param.ellipsis.is_none()
+                param.variable.name == name && !param.is_reference() && !param.is_variadic()
             })
         };
 
@@ -529,7 +535,7 @@ impl EventOrigins {
             signature: Signature {
                 names: parameters
                     .iter()
-                    .take_while(|p| p.ellipsis.is_none())
+                    .take_while(|p| !p.is_variadic())
                     .map(|p| {
                         p.variable
                             .name
@@ -542,7 +548,7 @@ impl EventOrigins {
                     let mut required: Vec<_> = parameters
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| p.default_value.is_none() && p.ellipsis.is_none())
+                        .filter(|(_, p)| p.default_value.is_none() && !p.is_variadic())
                         .map(|(index, _)| index)
                         .collect();
                     // PHP 8.0 allows named calls to skip defaults before required parameters.
@@ -553,7 +559,7 @@ impl EventOrigins {
                     }
                     required
                 },
-                variadic: parameters.last().is_some_and(|p| p.ellipsis.is_some()),
+                variadic: parameters.last().is_some_and(|p| p.is_variadic()),
             },
             ..MethodSummary::default()
         };
@@ -583,7 +589,7 @@ impl EventOrigins {
             .to_ascii_lowercase()
             .ends_with("::__construct");
         let mut assignments = BTreeMap::new();
-        if constructor && self.version >= PHPVersion::PHP80 {
+        if constructor && self.version.is_supported(Feature::PromotedProperties) {
             // PHP initializes promoted properties before the constructor body.
             for (slot, parameter) in parameters.iter().enumerate() {
                 if !parameter.is_promoted_property() {
@@ -596,7 +602,7 @@ impl EventOrigins {
                     && !parameter.is_variadic()
                     && parameter.hint.as_ref().is_none_or(accepts_string)
                     && parameter.hooks.is_none()
-                    && (self.version >= PHPVersion::PHP81
+                    && (self.version.is_supported(Feature::ReadonlyProperties)
                         || !parameter.modifiers.iter().any(Modifier::is_readonly));
                 assignments.insert(name.to_vec(), direct.then_some(slot));
             }
@@ -684,11 +690,7 @@ impl EventOrigins {
             }
         };
         for argument in &arguments.arguments {
-            let value = match argument {
-                Argument::Named(arg) => arg.value,
-                Argument::Positional(arg) => arg.value,
-            };
-            visit_array_values(value, &mut record_effects);
+            visit_array_values(argument.value(), &mut record_effects);
         }
         let forwarded = |value: &Expression<'_>| {
             let name = variable(value)?;
@@ -700,7 +702,7 @@ impl EventOrigins {
             }
             position(name).map(string_binding)
         };
-        let constructor_arguments: Vec<_> = positional(arguments).map(forwarded).collect();
+        let constructor_arguments: Vec<_> = positional_prefix(arguments).map(forwarded).collect();
         let constructor_shape =
             CallShape::from_arguments(arguments, self.version, artifacts, forwarded, |_| None);
 
@@ -1026,18 +1028,6 @@ fn assignment<'arena>(statement: &Statement<'arena>) -> Option<&'arena Assignmen
     assignment.operator.is_assign().then_some(assignment)
 }
 
-fn positional<'a, 'arena>(
-    arguments: &'a ArgumentList<'arena>,
-) -> impl Iterator<Item = &'arena Expression<'arena>> + 'a {
-    arguments
-        .arguments
-        .iter()
-        .map_while(|argument| match argument {
-            Argument::Positional(argument) if argument.ellipsis.is_none() => Some(argument.value),
-            _ => None,
-        })
-}
-
 fn method_name(selector: &ClassLikeMemberSelector<'_>) -> Option<String> {
     let ClassLikeMemberSelector::Identifier(name) = selector else {
         return None;
@@ -1104,7 +1094,7 @@ fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
 }
 
 fn sprintf_parts(arguments: &ArgumentList<'_>) -> Option<Vec<KeyPart>> {
-    let mut args = positional(arguments);
+    let mut args = positional_prefix(arguments);
     let format = literal(args.next()?)?;
     let values = args.collect::<Vec<_>>();
     if values.len() + 1 != arguments.arguments.len() {
@@ -1177,7 +1167,7 @@ fn key_expression(
             if !implode && !name.eq_ignore_ascii_case(b"join") {
                 return None;
             }
-            let mut arguments = positional(&call.argument_list);
+            let mut arguments = positional_prefix(&call.argument_list);
             match call.argument_list.arguments.len() {
                 1 => {}
                 2 => delimiter = literal(arguments.next()?)?,

@@ -256,9 +256,7 @@ impl<'a> Bindings<'a> {
                 let ConstructorSlot::Service(slot) = binding.slots.as_ref()?.get(slot)? else {
                     return None;
                 };
-                let target = self
-                    .metadata
-                    .get_class_like(&class_name(&slot.class).to_ascii_lowercase())?;
+                let target = self.metadata.get_class_like(class_name(&slot.class))?;
                 ordinary &= slot.ordinary;
                 ids_agree &= common_id.is_none_or(|id| id == slot.id);
                 common_id = Some(slot.id.as_str());
@@ -403,7 +401,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, CloneOverrides> for CloneScopes<'_, '
                     .argument_list
                     .arguments
                     .iter()
-                    .any(|arg| matches!(arg, Argument::Positional(arg) if arg.ellipsis.is_some())))
+                    .any(Argument::is_unpacked))
         {
             overrides.0.insert(scope.to_ascii_lowercase());
         }
@@ -452,8 +450,8 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
                 let Some(Hint::Identifier(hint)) = &parameter.hint else {
                     return None;
                 };
-                let interface = self.names.resolve(hint)?.to_ascii_lowercase();
-                let concrete = self.bindings.concrete(&owner, &interface, slot)?;
+                let interface = self.names.resolve(hint)?;
+                let concrete = self.bindings.concrete(&owner, interface, slot)?;
                 Some((parameter.variable.name.strip_prefix(b"$")?, concrete))
             })
             .collect();
@@ -558,7 +556,7 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
                     return false;
                 }
                 supplied.iter().any(|slots| {
-                    let arguments = if parameter.ellipsis.is_some() {
+                    let arguments = if parameter.is_variadic() {
                         slots.get(slot..)
                     } else {
                         slots.get(slot..slot + 1)
@@ -580,10 +578,10 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
                 return;
             }
             scan.parameters.insert(parameter.variable.name);
-            if parameter.ampersand.is_some() {
+            if parameter.is_reference() {
                 continue;
             }
-            if parameter.ellipsis.is_none() {
+            if !parameter.is_variadic() {
                 sources.locals.insert(parameter.variable.name, slot);
             }
             if parameter.is_promoted_property()
@@ -598,9 +596,7 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
         for (name, hint) in candidates {
             if let Some(Some(slot)) = sources.fields.get(name)
                 && let Some(interface) = self.names.resolve(hint)
-                && let Some(binding) =
-                    self.bindings
-                        .concrete(owner, &interface.to_ascii_lowercase(), *slot)
+                && let Some(binding) = self.bindings.concrete(owner, interface, *slot)
             {
                 properties.insert(name, binding);
             }
@@ -779,12 +775,10 @@ impl<'arena> ConstructorScan<'_, 'arena> {
         }
         new.argument_list.as_ref().is_none_or(|args| {
             args.arguments.iter().enumerate().all(|(position, arg)| {
-                let Argument::Positional(arg) = arg else {
-                    return false;
-                };
-                arg.ellipsis.is_none()
+                arg.is_positional()
+                    && !arg.is_unpacked()
                     && matches!(
-                        (position, arg.value.unparenthesized()),
+                        (position, arg.value().unparenthesized()),
                         (0, Expression::Literal(Literal::String(_)))
                             | (1, Expression::Literal(Literal::Integer(_)))
                             | (2, Expression::Literal(Literal::Null(_)))

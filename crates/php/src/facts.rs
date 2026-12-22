@@ -402,6 +402,16 @@ pub(crate) fn function_candidates<'arena>(
     std::iter::once(name).chain(fallback)
 }
 
+pub(crate) fn positional_prefix<'a, 'arena>(
+    arguments: &'a ArgumentList<'arena>,
+) -> impl Iterator<Item = &'arena Expression<'arena>> + 'a {
+    arguments
+        .arguments
+        .iter()
+        .take_while(|argument| argument.is_positional() && !argument.is_unpacked())
+        .map(Argument::value)
+}
+
 pub(crate) fn dispatch_arguments<'arena>(
     args: &ArgumentList<'arena>,
 ) -> (
@@ -414,7 +424,7 @@ pub(crate) fn dispatch_arguments<'arena>(
     let mut unpacked = false;
     for (index, argument) in args.arguments.iter().enumerate() {
         match argument {
-            Argument::Positional(arg) if arg.ellipsis.is_some() => unpacked = true,
+            _ if argument.is_unpacked() => unpacked = true,
             Argument::Positional(arg) if index == 0 => event = Some(arg.value),
             Argument::Positional(arg) if index == 1 => name = Some(arg.value),
             Argument::Named(arg) if arg.name.value == b"event" => event = Some(arg.value),
@@ -496,18 +506,10 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
         self.origins
             .record_call(self.path, call, artifacts, string_value);
         // The invocation is recorded first, before any derived dispatch edge.
-        self.evidence.occurrences[occurrence_index].call_arguments = call
-            .get_argument_list()
-            .arguments
-            .iter()
-            .map_while(|argument| match argument {
-                Argument::Positional(argument) if argument.ellipsis.is_none() => {
-                    Some(argument.value)
-                }
-                _ => None,
-            })
-            .map(string_value)
-            .collect();
+        self.evidence.occurrences[occurrence_index].call_arguments =
+            positional_prefix(call.get_argument_list())
+                .map(string_value)
+                .collect();
     }
 
     fn walk_in_method(&mut self, method: &'ast Method<'arena>, artifacts: &mut &AnalysisArtifacts) {
