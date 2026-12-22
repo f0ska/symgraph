@@ -260,6 +260,41 @@ function renamed(Inherited $inherited, EventDispatcherInterface $polymorphic, Ch
     $polymorphic->dispatch(...[$event, 'eventName' => 'third']);
     $inherited->dispatch(...[$event, 'label' => 'bound']);
 }
+function inferred(Exact $dispatcher, Changed $event, object $unknownEvent, string $unknownName): void {
+    $named = [$unknownEvent, 'inferred'];
+    $omitted = [$event];
+    $null = [$event, null];
+    $unknown = [$event, $unknownName];
+    $namedSlots = ['eventName' => 'named', 'event' => $event];
+    $dispatcher->dispatch(...$named);
+    $dispatcher->dispatch(...$omitted);
+    $dispatcher->dispatch(...[...$null]);
+    $dispatcher->dispatch(...$unknown);
+    $dispatcher->dispatch(...$namedSlots);
+    $dispatcher->dispatch(...['eventName' => 'invalid', $event]);
+}
+/**
+ * @param list<Changed> $events
+ * @param list<null> $many
+ */
+function counted(Exact $dispatcher, Changed $event, array $events, array $many): void {
+    if (count($events) === 1) {
+        $dispatcher->dispatch(...$events);
+    }
+    if (count($many) === 1025) {
+        $dispatcher->dispatch($event, ...$many);
+    }
+}
+function selected(Exact $dispatcher, Changed $event, bool $flag): void {
+    $known = ['event' => $event, 'eventName' => 'changed'];
+    $data = ['outer' => ['args' => $known]];
+    $dispatcher->dispatch(...$data['outer']['args']);
+    $dispatcher->dispatch(...($flag ? $known : $data['outer']['args']));
+    $dispatcher->dispatch(...($data['outer']['args'] ?? $known));
+    $dispatcher->dispatch(...(match ($flag) { true => $known, false => $data['outer']['args'] }));
+    $index = 'outer';
+    $dispatcher->dispatch(...$data[$index = 'outer']['args']);
+}
 "#,
     );
     let evidence = extract(&project.0).unwrap();
@@ -268,7 +303,7 @@ function renamed(Inherited $inherited, EventDispatcherInterface $polymorphic, Ch
         .iter()
         .filter(|item| item.relation == Relation::Dispatches)
         .collect();
-    assert_eq!(dispatches.len(), 25);
+    assert_eq!(dispatches.len(), 38);
     for (index, name) in [
         (0, "Demo\\Changed"),
         (1, "demo.changed"),
@@ -308,6 +343,45 @@ function renamed(Inherited $inherited, EventDispatcherInterface $polymorphic, Ch
         assert!(dispatches[index].targets.is_empty(), "dispatch {index}");
     }
     assert_eq!(dispatches[24].targets[0].identity.name, "bound");
+    let inferred: Vec<_> = dispatches[25..]
+        .iter()
+        .map(|dispatch| {
+            dispatch
+                .targets
+                .first()
+                .map(|target| target.identity.name.as_str())
+        })
+        .collect();
+    assert_eq!(
+        inferred,
+        [
+            Some("inferred"),
+            Some("Demo\\Changed"),
+            Some("Demo\\Changed"),
+            None,
+            Some("named"),
+            None,
+            Some("Demo\\Changed"),
+            None,
+            Some("changed"),
+            Some("changed"),
+            Some("changed"),
+            Some("changed"),
+            None,
+        ]
+    );
+    for index in [28, 30, 32, 37] {
+        assert!(
+            evidence
+                .coverage
+                .iter()
+                .flat_map(|coverage| &coverage.gaps)
+                .any(
+                    |gap| gap.locator.as_ref() == Some(&dispatches[index].locator)
+                        && gap.relation == Some(Relation::Dispatches)
+                )
+        );
+    }
 }
 
 #[test]
@@ -663,6 +737,127 @@ final class Notice {
     let caller_path = project.0.join("src/app.php");
     let original_key = "implode(':', ['demo', $this->category(), $this->action()])";
     let with_key = |key: &str| event_source.replace(original_key, key);
+    let original_construction = "$notice = new Notice($type, $verb, $unused);";
+    for (doc, default, construction, dispatch, total) in [
+        (
+            "list{string}",
+            "['']",
+            "$notice = new Notice(...[$type, $verb, ...$tail]);",
+            "$notice, $notice->key()",
+            4,
+        ),
+        (
+            "list{string}",
+            "['']",
+            "$notice = new Notice(...['Item', $verb, ...$tail]);",
+            "$notice, $notice->key()",
+            4,
+        ),
+        (
+            "array{category: 'Item', unused: string}",
+            "['category' => 'Item', 'unused' => '']",
+            "$notice = new Notice(...['action' => $verb, ...$tail]);",
+            "...[$notice, $notice->key(...[]), ...self::EMPTY_ARGS]",
+            4,
+        ),
+        (
+            "list{Notice, string}",
+            "[]",
+            original_construction,
+            "...$tail",
+            1,
+        ),
+    ] {
+        fs::write(
+            &publisher_path,
+            publisher_source
+                .replace("    public function publish(", &format!("    private const EMPTY_ARGS = [];\n    /** @param {doc} $tail */\n    public function publish("))
+                .replace("string $unused = ''):", &format!("string $unused = '', array $tail = {default}):"))
+                .replace(original_construction, construction)
+                .replace(first_dispatch, &format!("$this->dispatcher->dispatch({dispatch})")),
+        )
+        .unwrap();
+        assert_eq!(origin_total(), total, "{construction} / {dispatch}");
+    }
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    for (arguments, key, expected) in [
+        (
+            "...[0 => 1 / 0, 0 => $type, $verb, $unused]",
+            original_key,
+            1,
+        ),
+        (
+            r"...[0 => false ? throw new \RuntimeException() : 'old', 0 => $type, $verb, $unused]",
+            original_key,
+            4,
+        ),
+        ("...[self::ITEM, $verb, $unused]", original_key, 4),
+        (
+            "$type, $verb, $unused",
+            "sprintf(...[self::FORMAT, $this->category(), $this->action()])",
+            4,
+        ),
+        (
+            "$type, $verb, $unused",
+            "join(':', ['demo', $this->category(...self::EMPTY), $this->action()])",
+            4,
+        ),
+        (
+            "$type, $verb, $unused",
+            "join(...self::GLUE, ...[[...self::PREFIX, $this->category(...self::EMPTY), $this->action()]])",
+            4,
+        ),
+        (
+            r"...['unused' => \extract($source), 'category' => $type, 'action' => $verb, 'unused' => '']",
+            original_key,
+            1,
+        ),
+    ] {
+        fs::write(
+            &publisher_path,
+            publisher_source
+                .replace(
+                    "public function publish(",
+                    "private const ITEM = 'Item'; public function publish(",
+                )
+                .replace(
+                    "string $unused = ''):",
+                    "string $unused = '', array $source = ['verb' => 'other']):",
+                )
+                .replace(
+                    original_construction,
+                    &format!("$notice = new Notice({arguments});"),
+                ),
+        )
+        .unwrap();
+        fs::write(&event_path, with_key(key).replace("final class Notice {", "final class Notice { private const FORMAT = 'demo:%s:%s'; private const EMPTY = []; private const GLUE = [':']; private const PREFIX = ['demo'];")).unwrap();
+        assert_eq!(origin_total(), expected, "{arguments} / {key}");
+    }
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    fs::write(&event_path, &event_source).unwrap();
+    fs::write(
+        &event_path,
+        event_source
+            .replace("string $unused)", "mixed $unused)")
+            .replace("        $this->extra($unused);\n", ""),
+    )
+    .unwrap();
+    for arguments in [
+        r"...[$type, $verb, static fn () => throw new \RuntimeException()]",
+        r"...[$type, $verb, static function () { throw new \RuntimeException(); }]",
+    ] {
+        fs::write(
+            &publisher_path,
+            publisher_source.replace(
+                original_construction,
+                &format!("$notice = new Notice({arguments});"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(origin_total(), 4, "{arguments}");
+    }
+    fs::write(&publisher_path, &publisher_source).unwrap();
+    fs::write(&event_path, &event_source).unwrap();
     let extension_totals = [
         ("$notice, $notice->key(), 'ctx'", "$event, 'extended', 'ctx'"),
         ("$notice, $notice->key(), context: 'ctx'", "$event, 'extended', context: 'ctx'"),
@@ -741,8 +936,14 @@ final class Notice {
         "sprintf('demo:%2$s:%1$s', $this->verb, $this->category())",
         "sprintf('%3$s:%s:%s', $this->Type, $this->verb, 'demo')",
         "sprintf('demo:%2$s:%3$s', 'unused', $this->Type, $this->verb)",
+        "implode(':', ['first' => 'old', $this->category(...[]), ...['first' => 'demo', $this->action()]])",
+        "sprintf(...[...self::KEY_ARGS[0], $this->Type, $this->verb])",
     ] {
-        fs::write(&event_path, with_key(key)).unwrap();
+        let source = with_key(key).replace(
+            "final class Notice {",
+            "final class Notice { private const KEY_ARGS = [['demo:%s:%s']];",
+        );
+        fs::write(&event_path, source).unwrap();
         assert_eq!(origin_total(), 4, "{key}");
     }
     for (key, event) in [
@@ -758,8 +959,17 @@ final class Notice {
             "join(...[['joined:', $this->Type, ':', $this->verb]])",
             "joined:Item:changed",
         ),
+        ("join(...self::JOIN_ARGS)", "whole:array"),
+        (
+            "implode(...self::SEPARATOR, ...[['parts', ...self::PIECES, $this->action()]])",
+            "parts:Item:changed",
+        ),
     ] {
-        fs::write(&event_path, with_key(key)).unwrap();
+        let source = with_key(key).replace(
+            "final class Notice {",
+            "final class Notice { private const JOIN_ARGS = [':', ['whole', 'array']]; private const SEPARATOR = [':']; private const PIECES = ['Item'];",
+        );
+        fs::write(&event_path, source).unwrap();
         let graph = Graph::new([extract(&project.0).unwrap()]);
         let answer = graph
             .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
@@ -777,6 +987,18 @@ final class Notice {
                 "{key}"
             );
         }
+    }
+    for key in [
+        "join(':', [...self::UNORDERED, $this->action()])",
+        "implode(':', ['first' => 1 / 0, $this->category(), ...['first' => 'demo', $this->action()]])",
+        "sprintf(...[...self::MISSING[9], 'demo:%s:%s', $this->Type, $this->verb])",
+    ] {
+        let source = with_key(key).replace(
+            "final class Notice {",
+            "final class Notice { private const UNORDERED = ['prefix' => 'demo', 'type' => 'Item']; private const MISSING = [[]];",
+        );
+        fs::write(&event_path, source).unwrap();
+        assert_eq!(origin_total(), 1, "{key}");
     }
     fs::write(
         &event_path,
@@ -1062,12 +1284,13 @@ class Renamer {
         "...['unused' => 'old', 'unused' => 'ok'], category: $type, action: $verb",
         "...[0 => 'Other'], category: $type, action: $verb, unused: $unused",
         "unused: (new class($type) extends Renamer {})->label, category: $type, action: $verb",
+        r"...[0 => throw new \RuntimeException(), 0 => $type, $verb, $unused]",
     ]
     .map(|arguments| {
         constructor(arguments);
         origin_total()
     });
-    assert_eq!(spread_and_mutation, [4, 1, 1]);
+    assert_eq!(spread_and_mutation, [4, 1, 1, 1]);
     constructor("...[$type, $verb, ($type = 'Other')]");
     let captured_before_write = origin_total();
     constructor("...['unused' => ($type = 'Other'), 'category' => $type, 'action' => $verb]");

@@ -316,48 +316,14 @@ impl FileFacts<'_, '_> {
         binding: Option<DispatchArguments<'_>>,
         artifacts: &AnalysisArtifacts,
     ) {
-        let (event, name) = binding.unwrap_or_default();
-        let expression_type = |expression: &Expression<'_>| {
-            artifacts
-                .get_expression_type(expression)
-                .or_else(|| artifacts.get_expression_type(expression.unparenthesized()))
-        };
-        let explicit_name = name.filter(|name| {
-            !matches!(
-                name.unparenthesized(),
-                Expression::Literal(Literal::Null(_))
-            ) && !expression_type(name).is_some_and(|ty| ty.is_null() && !ty.possibly_undefined())
-        });
-        let names: Vec<_> = match explicit_name {
-            None => event
-                .into_iter()
-                .flat_map(|event| {
-                    self.editor
-                        .expression_classes
-                        .iter()
-                        .filter(move |row| {
-                            row.span == event.span().to_offset_tuple()
-                                || row.span == event.unparenthesized().span().to_offset_tuple()
-                        })
-                        .flat_map(|row| row.classes.iter().map(ToString::to_string))
-                })
-                .collect(),
-            Some(name) => {
-                let inferred = expression_type(name);
-                let class_name = inferred.and_then(|ty| ty.get_single_class_string_value());
-                let literal = match name.unparenthesized() {
-                    Expression::Literal(Literal::String(string)) => string.value,
-                    _ => None,
-                };
-                inferred
-                    .and_then(|ty| ty.get_single_literal_string_value())
-                    .or_else(|| class_name.as_ref().map(AsRef::as_ref))
-                    .or(literal)
-                    .and_then(|value| str::from_utf8(value).ok())
-                    .map(str::to_owned)
-                    .into_iter()
-                    .collect()
+        let names = match binding {
+            Some((event, name)) if name.as_ref().is_none_or(|name| name.is_null(artifacts)) => {
+                event
+                    .map(|event| event.event_classes(self.editor))
+                    .unwrap_or_default()
             }
+            Some((_, Some(name))) => name.string(artifacts).into_iter().collect(),
+            _ => Vec::new(),
         };
         self.record(
             Relation::Dispatches,

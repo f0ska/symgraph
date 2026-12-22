@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mago_analyzer::artifacts::AnalysisArtifacts;
+use mago_analyzer::artifacts::{
+    AnalysisArtifacts,
+    editor::{EditorFileData, ExpressionClasses},
+};
 use mago_codex::{
     metadata::CodebaseMetadata,
     ttype::{
@@ -13,7 +16,10 @@ use mago_codex::{
 use mago_names::ResolvedNames;
 use mago_php_version::{PHPVersion, feature::Feature};
 use mago_span::HasSpan;
-use mago_syntax::{cst::*, walker::MutWalker};
+use mago_syntax::{
+    cst::*,
+    walker::{MutWalker, walk_arrow_function_mut, walk_closure_mut},
+};
 use symgraph_graph::*;
 
 use crate::{
@@ -50,6 +56,12 @@ struct StringBinding {
     preserves_string: bool,
 }
 
+#[derive(Clone)]
+enum ConstructorValue {
+    Forwarded(StringBinding),
+    Literal(String),
+}
+
 struct KeyExpression {
     delimiter: String,
     parts: Vec<KeyPart>,
@@ -67,8 +79,8 @@ struct Wrapper {
     dispatch: Locator,
     event_class: String,
     key_method: String,
-    constructor_arguments: Vec<Option<StringBinding>>,
-    constructor_shape: CallShape<StringBinding>,
+    constructor_arguments: Vec<Option<ConstructorValue>>,
+    constructor_shape: CallShape<ConstructorValue>,
 }
 
 #[derive(Default)]
@@ -93,62 +105,142 @@ enum CallArgument<T> {
     UnknownSpread,
 }
 
-// An inferred array can provide strings at a wrapper call. It
-// cannot identify which wrapper parameter supplied a constructor argument.
-fn inferred_arguments(
-    expression: &Expression<'_>,
-    artifacts: &AnalysisArtifacts,
-) -> Option<UnpackedArray<String>> {
-    let ty = artifacts.get_expression_type(expression.unparenthesized())?;
+fn exact_string(ty: &TUnion) -> Option<String> {
     if ty.possibly_undefined() {
         return None;
     }
-    if ty.is_empty_array() {
-        return Some(UnpackedArray::default());
+    let class = ty.get_single_class_string_value();
+    let bytes = ty
+        .get_single_literal_string_value()
+        .or_else(|| class.as_ref().map(AsRef::as_ref))?;
+    str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+#[derive(Clone, Copy)]
+struct ArgumentTypes<'a, 'arena> {
+    artifacts: &'a AnalysisArtifacts,
+    scope: Option<(&'a [u8], &'a ResolvedNames<'arena>, &'a CodebaseMetadata)>,
+}
+
+impl<'a, 'arena> ArgumentTypes<'a, 'arena> {
+    fn new(artifacts: &'a AnalysisArtifacts) -> Self {
+        Self {
+            artifacts,
+            scope: None,
+        }
     }
-    let string = |ty: &TUnion| {
-        str::from_utf8(ty.get_single_literal_string_value()?)
-            .ok()
-            .map(str::to_owned)
-    };
-    let mut arguments = UnpackedArray::default();
-    let array = ty.get_single_array()?;
-    match array {
-        TArray::List(list) => {
-            let elements = list.known_elements.as_ref()?;
-            // Mago records PHPDoc list shapes without a count. A sealed
-            // shape has no additional elements beyond the declared entries.
-            match list.known_count {
-                Some(count) if count == elements.len() => {}
-                None if array.is_sealed() => {}
-                _ => return None,
+
+    fn get(self, expression: &Expression<'arena>) -> Option<&'a TUnion> {
+        let expression = expression.unparenthesized();
+        self.artifacts
+            .get_expression_type(expression)
+            .or_else(|| self.constant_type(expression))
+    }
+
+    fn constant_type(self, expression: &Expression<'arena>) -> Option<&'a TUnion> {
+        let (owner, names, metadata) = self.scope?;
+        let Expression::Access(Access::ClassConstant(access)) = expression.unparenthesized() else {
+            return None;
+        };
+        let ClassLikeConstantSelector::Identifier(constant) = &access.constant else {
+            return None;
+        };
+        let class = match access.class.unparenthesized() {
+            Expression::Self_(_) => owner,
+            Expression::Identifier(identifier) => names.resolve(identifier)?,
+            _ => return None,
+        };
+        let constant = metadata.get_class_constant(class, constant.value)?;
+        if !class.eq_ignore_ascii_case(owner) && !constant.visibility.is_public() {
+            return None;
+        }
+        constant.inferred_type.as_ref()
+    }
+
+    fn key_string(self, expression: &Expression<'arena>) -> Option<String> {
+        literal(expression).or_else(|| {
+            if constant_read_is_safe(expression, self) {
+                exact_string(self.get(expression)?)
+            } else {
+                None
             }
-            for (position, (&index, (optional, value))) in elements.iter().enumerate() {
-                if index != position || *optional || value.possibly_undefined() {
-                    return None;
-                }
-                arguments.append(string(value))?;
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ArgumentValue<'arena> {
+    Syntax(&'arena Expression<'arena>),
+    Inferred(&'arena Expression<'arena>, TUnion),
+}
+
+impl<'arena> ArgumentValue<'arena> {
+    fn expression(&self) -> Option<&'arena Expression<'arena>> {
+        match self {
+            Self::Syntax(expression) => Some(expression),
+            Self::Inferred(..) => None,
+        }
+    }
+
+    fn source(&self) -> &'arena Expression<'arena> {
+        match self {
+            Self::Syntax(expression) | Self::Inferred(expression, _) => expression,
+        }
+    }
+
+    fn ty<'a>(&'a self, artifacts: &'a AnalysisArtifacts) -> Option<&'a TUnion> {
+        match self {
+            Self::Syntax(expression) => artifacts
+                .get_expression_type(*expression)
+                .or_else(|| artifacts.get_expression_type(expression.unparenthesized())),
+            Self::Inferred(_, ty) => Some(ty),
+        }
+        .filter(|ty| !ty.possibly_undefined())
+    }
+
+    pub(super) fn string(&self, artifacts: &AnalysisArtifacts) -> Option<String> {
+        self.ty(artifacts)
+            .and_then(exact_string)
+            .or_else(|| literal(self.expression()?))
+    }
+
+    pub(super) fn is_null(&self, artifacts: &AnalysisArtifacts) -> bool {
+        self.ty(artifacts).is_some_and(TUnion::is_null)
+            || self.expression().is_some_and(|expression| {
+                matches!(
+                    expression.unparenthesized(),
+                    Expression::Literal(Literal::Null(_))
+                )
+            })
+    }
+
+    pub(super) fn event_classes(&self, editor: &EditorFileData) -> Vec<String> {
+        match self {
+            Self::Syntax(expression) => editor
+                .expression_classes
+                .iter()
+                .filter(|row| {
+                    row.span == expression.span().to_offset_tuple()
+                        || row.span == expression.unparenthesized().span().to_offset_tuple()
+                })
+                .flat_map(|row| row.classes.iter().map(ToString::to_string))
+                .collect(),
+            Self::Inferred(_, ty) => {
+                ExpressionClasses::from_union(self.source().span().to_offset_tuple(), ty)
+                    .into_iter()
+                    .flat_map(|row| row.classes.into_vec())
+                    .map(|class| class.to_string())
+                    .collect()
             }
         }
-        TArray::Keyed(array) if array.parameters.is_none() => {
-            let items = array.known_items.as_ref()?;
-            for (key, (optional, value)) in items.iter() {
-                if *optional || value.possibly_undefined() {
-                    return None;
-                }
-                match key {
-                    ArrayKey::String(name) => {
-                        arguments.insert_name(name.as_bytes().to_vec(), string(value))
-                    }
-                    // Mago's keyed map does not preserve PHP insertion order.
-                    ArrayKey::Integer(_) if items.len() == 1 => arguments.append(string(value))?,
-                    _ => return None,
-                }
-            }
-        }
-        _ => return None,
     }
-    Some(arguments)
+
+    fn key_string(&self, types: ArgumentTypes<'_, 'arena>) -> Option<String> {
+        match self {
+            Self::Syntax(expression) => types.key_string(expression),
+            Self::Inferred(_, ty) => exact_string(ty),
+        }
+    }
 }
 
 impl<T> Default for CallShape<T> {
@@ -163,11 +255,11 @@ impl<T> Default for CallShape<T> {
 impl<T> CallShape<T> {
     fn decompose<'ast, 'arena>(
         arguments: &'ast ArgumentList<'arena>,
-        value: impl Fn(&'arena Expression<'arena>) -> Option<T>,
+        value: impl Fn(&'arena Expression<'arena>, bool) -> Option<T>,
         tail: Option<(
             PHPVersion,
-            &AnalysisArtifacts,
-            impl Fn(&Expression<'arena>) -> Option<UnpackedArray<T>>,
+            ArgumentTypes<'_, 'arena>,
+            impl Fn(&'arena Expression<'arena>, &TUnion) -> Option<T>,
         )>,
     ) -> (Vec<Option<T>>, Self) {
         let mut arguments = arguments.arguments.iter().peekable();
@@ -175,11 +267,11 @@ impl<T> CallShape<T> {
         while let Some(argument) =
             arguments.next_if(|argument| argument.is_positional() && !argument.is_unpacked())
         {
-            positional.push(value(argument.value()));
+            positional.push(value(argument.value(), false));
         }
         let shape = match tail {
-            Some((version, artifacts, spread)) => {
-                Self::from_tail(arguments, version, artifacts, value, spread)
+            Some((version, types, spread)) => {
+                Self::from_tail(arguments, version, types, value, spread)
             }
             None => Self::default(),
         };
@@ -189,9 +281,9 @@ impl<T> CallShape<T> {
     fn from_tail<'ast, 'arena: 'ast>(
         arguments: impl Iterator<Item = &'ast Argument<'arena>>,
         version: PHPVersion,
-        artifacts: &AnalysisArtifacts,
-        value: impl Fn(&'arena Expression<'arena>) -> Option<T>,
-        spread: impl Fn(&Expression<'arena>) -> Option<UnpackedArray<T>>,
+        types: ArgumentTypes<'_, 'arena>,
+        value: impl Fn(&'arena Expression<'arena>, bool) -> Option<T>,
+        spread: impl Fn(&'arena Expression<'arena>, &TUnion) -> Option<T>,
     ) -> Self {
         let mut shape = Self::default();
         let mut explicit_name = false;
@@ -204,7 +296,7 @@ impl<T> CallShape<T> {
                         || (unpacked && version < PHPVersion::PHP81);
                     shape.arguments.push(CallArgument::Named(
                         argument.name.value.to_vec(),
-                        value(argument.value),
+                        value(argument.value, false),
                     ));
                 }
                 Argument::Positional(_) => {
@@ -214,8 +306,8 @@ impl<T> CallShape<T> {
                         let Some(array) = UnpackedArray::read(
                             argument.value(),
                             version,
-                            artifacts,
-                            &value,
+                            types,
+                            &|expression| value(expression, true),
                             &spread,
                         ) else {
                             shape.invalid = true;
@@ -235,13 +327,22 @@ impl<T> CallShape<T> {
         if array.uncertain {
             self.arguments.push(CallArgument::UnknownSpread);
         }
-        self.invalid |= !array.named.is_empty() && !version.is_supported(Feature::NamedArguments);
-        let known = |item| if array.uncertain { None } else { item };
-        for item in array.positions {
-            self.arguments.push(CallArgument::Positional(known(item)));
-        }
-        for (name, item) in array.named {
-            self.arguments.push(CallArgument::Named(name, known(item)));
+        let mut named = false;
+        for (key, item) in array.entries {
+            let value = if array.uncertain { None } else { item };
+            match key {
+                ArrayKey::Integer(_) => {
+                    self.invalid |= named && !array.unknown_before_name;
+                    self.arguments.push(CallArgument::Positional(value));
+                }
+                ArrayKey::String(name) => {
+                    named = true;
+                    self.invalid |= !version.is_supported(Feature::NamedArguments);
+                    self.arguments
+                        .push(CallArgument::Named(name.as_bytes().to_vec(), value));
+                }
+                ArrayKey::ClassLikeConstant { .. } => unreachable!("unresolved array key"),
+            }
         }
     }
 
@@ -299,16 +400,18 @@ impl<T> CallShape<T> {
     }
 }
 
-impl<'arena> CallShape<&'arena Expression<'arena>> {
-    fn literal_arguments(
+impl<'arena> CallShape<ArgumentValue<'arena>> {
+    fn known_arguments(
         arguments: &ArgumentList<'arena>,
         version: PHPVersion,
-        artifacts: &AnalysisArtifacts,
-    ) -> Option<(Vec<Option<&'arena Expression<'arena>>>, Self)> {
+        types: ArgumentTypes<'_, 'arena>,
+    ) -> Option<(Vec<Option<ArgumentValue<'arena>>>, Self)> {
         let (prefix, shape) = Self::decompose(
             arguments,
-            Some,
-            Some((version, artifacts, |_: &Expression<'_>| None)),
+            |expr, _| Some(ArgumentValue::Syntax(expr)),
+            Some((version, types, |expr, ty: &TUnion| {
+                Some(ArgumentValue::Inferred(expr, ty.clone()))
+            })),
         );
         (!shape.invalid
             && !shape
@@ -319,10 +422,8 @@ impl<'arena> CallShape<&'arena Expression<'arena>> {
     }
 }
 
-pub(super) type DispatchArguments<'arena> = (
-    Option<&'arena Expression<'arena>>,
-    Option<&'arena Expression<'arena>>,
-);
+pub(super) type DispatchArguments<'arena> =
+    (Option<ArgumentValue<'arena>>, Option<ArgumentValue<'arena>>);
 
 pub(super) struct DispatchSignature {
     pub(super) names: Vec<Vec<u8>>,
@@ -336,7 +437,8 @@ pub(super) fn dispatch_arguments<'arena>(
     artifacts: &AnalysisArtifacts,
     signatures: impl FnOnce() -> Option<Vec<DispatchSignature>>,
 ) -> Option<DispatchArguments<'arena>> {
-    let (prefix, shape) = CallShape::literal_arguments(arguments, version, artifacts)?;
+    let (prefix, shape) =
+        CallShape::known_arguments(arguments, version, ArgumentTypes::new(artifacts))?;
     let unpacked = arguments.arguments.iter().any(Argument::is_unpacked);
     let conventional = Signature {
         names: vec![b"event".to_vec(), b"eventName".to_vec()],
@@ -384,8 +486,8 @@ pub(super) fn dispatch_arguments<'arena>(
         conventional
     };
     let slots = shape.bind(&prefix, &signature)?;
-    let event = slots.first().copied().flatten().copied();
-    let name = slots.get(1).copied().flatten().copied();
+    let event = slots.first().copied().flatten().cloned();
+    let name = slots.get(1).copied().flatten().cloned();
     if event.is_none()
         && (name.is_none()
             || actual.is_empty()
@@ -398,7 +500,11 @@ pub(super) fn dispatch_arguments<'arena>(
             && actual
                 .iter()
                 .any(|signature| !signature.name_defaults_to_null))
-            || !discarded_arguments_are_safe(arguments, &slots[..slots.len().min(2)], artifacts))
+            || !discarded_arguments_are_safe(
+                arguments,
+                &slots[..slots.len().min(2)],
+                ArgumentTypes::new(artifacts),
+            ))
     {
         return None;
     }
@@ -408,9 +514,10 @@ pub(super) fn dispatch_arguments<'arena>(
 // Literal and Mago-inferred arrays share PHP's merge rules. Integer keys
 // are discarded when appending to a parent, while string keys overwrite.
 struct UnpackedArray<T> {
-    positions: Vec<Option<T>>,
-    named: BTreeMap<Vec<u8>, Option<T>>,
-    indices: BTreeMap<i64, usize>,
+    entries: Vec<(ArrayKey, Option<T>)>,
+    indices: BTreeMap<ArrayKey, usize>,
+    ordered: bool,
+    has_names: bool,
     max_index: Option<i64>,
     uncertain: bool,
     unknown_before_name: bool,
@@ -419,9 +526,10 @@ struct UnpackedArray<T> {
 impl<T> Default for UnpackedArray<T> {
     fn default() -> Self {
         Self {
-            positions: Vec::new(),
-            named: BTreeMap::new(),
+            entries: Vec::new(),
             indices: BTreeMap::new(),
+            ordered: true,
+            has_names: false,
             max_index: None,
             uncertain: false,
             unknown_before_name: false,
@@ -431,11 +539,11 @@ impl<T> Default for UnpackedArray<T> {
 
 impl<T> UnpackedArray<T> {
     fn read<'arena>(
-        expression: &Expression<'arena>,
+        expression: &'arena Expression<'arena>,
         version: PHPVersion,
-        artifacts: &AnalysisArtifacts,
+        types: ArgumentTypes<'_, 'arena>,
         value: &impl Fn(&'arena Expression<'arena>) -> Option<T>,
-        spread: &impl Fn(&Expression<'arena>) -> Option<Self>,
+        spread: &impl Fn(&'arena Expression<'arena>, &TUnion) -> Option<T>,
     ) -> Option<Self> {
         // Literal syntax preserves insertion order and overwritten expressions.
         // For other operands, the inferred shape determines what we can use.
@@ -443,10 +551,13 @@ impl<T> UnpackedArray<T> {
             Expression::Array(array) => &array.elements,
             Expression::LegacyArray(array) => &array.elements,
             _ => {
-                return Some(spread(expression).unwrap_or_else(|| Self {
-                    uncertain: true,
-                    ..Self::default()
-                }));
+                return Some(
+                    Self::from_type(types.get(expression), |ty| spread(expression, ty))
+                        .unwrap_or_else(|| Self {
+                            uncertain: true,
+                            ..Self::default()
+                        }),
+                );
             }
         };
         let mut array = Self::default();
@@ -458,7 +569,7 @@ impl<T> UnpackedArray<T> {
                         pair.key.unparenthesized(),
                         Expression::Literal(Literal::Null(_))
                     ) {
-                        array.insert_name(Vec::new(), value(pair.value));
+                        array.insert(ArrayKey::String("".into()), value(pair.value));
                         continue;
                     }
                     let index = if let Some(key) = literal(pair.key) {
@@ -466,16 +577,14 @@ impl<T> UnpackedArray<T> {
                         {
                             index
                         } else {
-                            array.insert_name(key.into_bytes(), value(pair.value));
+                            array.insert(ArrayKey::String(key.as_str().into()), value(pair.value));
                             continue;
                         }
                     } else if let Some(index) = integer_key(pair.key) {
                         index
                     } else {
                         // Mago stores the expression type before PHP coerces array keys.
-                        let Some(ty) = artifacts
-                            .get_expression_type(pair.key.unparenthesized())
-                            .filter(|ty| !ty.possibly_undefined())
+                        let Some(ty) = types.get(pair.key).filter(|ty| !ty.possibly_undefined())
                         else {
                             array.uncertain = true;
                             continue;
@@ -483,11 +592,11 @@ impl<T> UnpackedArray<T> {
                         match ty.get_single_array_key() {
                             Some(ArrayKey::Integer(index)) => index,
                             Some(ArrayKey::String(name)) => {
-                                array.insert_name(name.as_bytes().to_vec(), value(pair.value));
+                                array.insert(ArrayKey::String(name), value(pair.value));
                                 continue;
                             }
                             None if ty.is_null() => {
-                                array.insert_name(Vec::new(), value(pair.value));
+                                array.insert(ArrayKey::String("".into()), value(pair.value));
                                 continue;
                             }
                             None if ty.is_true() => 1,
@@ -503,37 +612,33 @@ impl<T> UnpackedArray<T> {
                             }
                         }
                     };
-                    if let Some(&slot) = array.indices.get(&index) {
-                        array.positions[slot] = value(pair.value);
-                    } else {
-                        if !array.named.is_empty() && !array.unknown_before_name {
-                            return None;
-                        }
-                        array.indices.insert(index, array.positions.len());
-                        array.positions.push(value(pair.value));
-                        if index >= 0 || version >= PHPVersion::PHP83 {
-                            array.max_index =
-                                Some(array.max_index.map_or(index, |max| max.max(index)));
-                        }
+                    array.insert(ArrayKey::Integer(index), value(pair.value));
+                    if index >= 0 || version >= PHPVersion::PHP83 {
+                        array.max_index = Some(array.max_index.map_or(index, |max| max.max(index)));
                     }
                 }
                 ArrayElement::Variadic(item) => {
                     if version < PHPVersion::PHP74 {
                         return None;
                     }
-                    let nested = Self::read(item.value, version, artifacts, value, spread)?;
-                    if !nested.named.is_empty()
+                    let nested = Self::read(item.value, version, types, value, spread)?;
+                    if nested.has_names
                         && !version.is_supported(Feature::ArrayUnpackingWithStringKeys)
                     {
                         return None;
                     }
-                    for value in nested.positions {
-                        array.append(value)?;
-                    }
+                    let previous_count = array.entries.len();
                     array.uncertain |= nested.unknown_before_name;
-                    for (key, value) in nested.named {
-                        array.insert_name(key, value);
+                    for (key, value) in nested.entries {
+                        match key {
+                            ArrayKey::Integer(_) => array.append(value)?,
+                            ArrayKey::String(_) => array.insert(key, value),
+                            ArrayKey::ClassLikeConstant { .. } => {
+                                unreachable!("unresolved array key")
+                            }
+                        }
                     }
+                    array.ordered &= nested.ordered || array.entries.len() - previous_count <= 1;
                     array.uncertain |= nested.uncertain;
                 }
                 ArrayElement::Missing(_) => return None,
@@ -542,21 +647,74 @@ impl<T> UnpackedArray<T> {
         Some(array)
     }
 
-    fn insert_name(&mut self, key: Vec<u8>, value: Option<T>) {
-        if self.named.is_empty() {
-            self.unknown_before_name = self.uncertain;
+    fn from_type(ty: Option<&TUnion>, value: impl Fn(&TUnion) -> Option<T>) -> Option<Self> {
+        let ty = ty.filter(|ty| !ty.possibly_undefined())?;
+        let mut arguments = Self::default();
+        if ty.is_empty_array() {
+            return Some(arguments);
         }
-        self.named.insert(key, value);
+        let array = ty.get_single_array()?;
+        match array {
+            TArray::List(list) => {
+                if let Some(elements) = &list.known_elements {
+                    match list.known_count {
+                        Some(count) if count == elements.len() => {}
+                        None if array.is_sealed() => {}
+                        _ => return None,
+                    }
+                    for (position, (&index, (optional, ty))) in elements.iter().enumerate() {
+                        if index != position || *optional || ty.possibly_undefined() {
+                            return None;
+                        }
+                        arguments.append(value(ty))?;
+                    }
+                } else {
+                    // Counts can come from PHPDoc. Bound expansion before allocating slots.
+                    const MAX_INFERRED_LIST_COUNT: usize = 1024;
+                    let count = list
+                        .known_count
+                        .filter(|&count| count <= MAX_INFERRED_LIST_COUNT)?;
+                    let ty = list.get_element_type();
+                    for _ in 0..count {
+                        arguments.append(value(ty))?;
+                    }
+                }
+            }
+            TArray::Keyed(array) if array.parameters.is_none() => {
+                let items = array.known_items.as_ref()?;
+                arguments.ordered = items.len() <= 1;
+                for (key, (optional, ty)) in items.iter() {
+                    if *optional || ty.possibly_undefined() {
+                        return None;
+                    }
+                    match key {
+                        ArrayKey::String(_) => arguments.insert(*key, value(ty)),
+                        ArrayKey::Integer(_) if items.len() == 1 => arguments.append(value(ty))?,
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(arguments)
+    }
+
+    fn insert(&mut self, key: ArrayKey, value: Option<T>) {
+        if let Some(&index) = self.indices.get(&key) {
+            self.entries[index].1 = value;
+        } else {
+            if matches!(key, ArrayKey::String(_)) && !self.has_names {
+                self.has_names = true;
+                self.unknown_before_name = self.uncertain;
+            }
+            self.indices.insert(key, self.entries.len());
+            self.entries.push((key, value));
+        }
     }
 
     fn append(&mut self, value: Option<T>) -> Option<()> {
-        // An appended position after a name cannot be unpacked into a call.
-        if !self.named.is_empty() {
-            return None;
-        }
         let next = self.max_index.unwrap_or(-1).checked_add(1)?;
-        self.indices.insert(next, self.positions.len());
-        self.positions.push(value);
+        self.insert(ArrayKey::Integer(next), value);
         self.max_index = Some(next);
         Some(())
     }
@@ -614,8 +772,56 @@ struct ArgumentEffects {
     dynamic: bool,
 }
 
-impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ArgumentEffects {
-    fn walk_in_expression(&mut self, expression: &'ast Expression<'arena>, _: &mut ()) {
+impl<'ast, 'arena> MutWalker<'ast, 'arena, ArgumentTypes<'_, 'arena>> for ArgumentEffects {
+    // Creating a callable does not execute its body. Preserve the other
+    // conservative effect evidence when a callee could use the callable.
+    fn walk_arrow_function(
+        &mut self,
+        function: &'ast ArrowFunction<'arena>,
+        types: &mut ArgumentTypes<'_, 'arena>,
+    ) {
+        let may_interrupt = self.may_interrupt;
+        walk_arrow_function_mut(self, function, types);
+        self.may_interrupt = may_interrupt;
+    }
+
+    fn walk_closure(
+        &mut self,
+        closure: &'ast Closure<'arena>,
+        types: &mut ArgumentTypes<'_, 'arena>,
+    ) {
+        let may_interrupt = self.may_interrupt;
+        walk_closure_mut(self, closure, types);
+        self.may_interrupt = may_interrupt;
+    }
+
+    fn walk_conditional(
+        &mut self,
+        conditional: &'ast Conditional<'arena>,
+        types: &mut ArgumentTypes<'_, 'arena>,
+    ) {
+        self.walk_expression(conditional.condition, types);
+        let condition = conditional.condition.unparenthesized();
+        let ty = types
+            .get(condition)
+            .filter(|ty| !ty.possibly_undefined() && !ty.is_never());
+        let falsy = matches!(condition, Expression::Literal(Literal::False(_)))
+            || ty.is_some_and(TUnion::is_always_falsy);
+        let truthy = matches!(condition, Expression::Literal(Literal::True(_)))
+            || ty.is_some_and(TUnion::is_always_truthy);
+        if !falsy && let Some(then) = conditional.then {
+            self.walk_expression(then, types);
+        }
+        if !truthy {
+            self.walk_expression(conditional.r#else, types);
+        }
+    }
+
+    fn walk_in_expression(
+        &mut self,
+        expression: &'ast Expression<'arena>,
+        types: &mut ArgumentTypes<'_, 'arena>,
+    ) {
         match expression {
             Expression::Variable(Variable::Direct(var)) => {
                 self.variables.insert(var.name.to_vec());
@@ -655,7 +861,32 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ArgumentEffects {
             }
             _ => false,
         };
-        self.may_interrupt |= matches!(expression, Expression::Throw(_) | Expression::Yield(_));
+        self.may_interrupt |= matches!(expression, Expression::Throw(_) | Expression::Yield(_))
+            || types.get(expression).is_some_and(TUnion::is_never);
+        if let Expression::Binary(binary) = expression
+            && matches!(
+                binary.operator,
+                BinaryOperator::Division(_) | BinaryOperator::Modulo(_)
+            )
+        {
+            self.may_interrupt |= types.get(binary.rhs).is_some_and(|ty| {
+                ty.get_single_literal_int_value() == Some(0)
+                    || ty.get_single_literal_float_value() == Some(0.0)
+            });
+        }
+        if let Expression::Call(Call::Function(call)) = expression
+            && let Expression::Identifier(function) = call.function.unparenthesized()
+            && let Some((_, names, metadata)) = types.scope
+        {
+            self.dynamic |= crate::facts::function_candidates(names, function)
+                .find_map(|name| metadata.get_function(name))
+                .is_some_and(|function| {
+                    function
+                        .original_name
+                        .as_ref()
+                        .eq_ignore_ascii_case(b"extract")
+                });
+        }
         self.may_write |= match expression {
             Expression::UnaryPrefix(op) => matches!(
                 op.operator,
@@ -695,11 +926,11 @@ impl EventOrigins {
     ) -> Vec<Option<String>> {
         let (positional, shape) = CallShape::decompose(
             call.get_argument_list(),
-            string_value,
+            |expression, _| string_value(expression),
             (!matches!(call, Call::Function(_))).then_some((
                 self.version,
-                artifacts,
-                |expr: &Expression<'arena>| inferred_arguments(expr, artifacts),
+                ArgumentTypes::new(artifacts),
+                |_: &Expression<'arena>, ty: &TUnion| exact_string(ty),
             )),
         );
         if shape.invalid || !shape.arguments.is_empty() {
@@ -720,6 +951,13 @@ impl EventOrigins {
     ) {
         let MethodBody::Concrete(body) = &method.body else {
             return;
+        };
+        let types = ArgumentTypes {
+            artifacts,
+            scope: identity
+                .name
+                .rsplit_once("::")
+                .map(|(owner, _)| (owner.as_bytes(), names, metadata)),
         };
         let parameters: Vec<_> = method.parameter_list.parameters.iter().collect();
         let position = |name: &[u8]| {
@@ -781,7 +1019,7 @@ impl EventOrigins {
                 });
                 if returns_string {
                     summary.key =
-                        key_expression(value, class, names, metadata, self.version, artifacts);
+                        key_expression(value, class, names, metadata, self.version, types);
                 }
             }
         }
@@ -864,12 +1102,14 @@ impl EventOrigins {
         // argument could have written, regardless of named binding order.
         let mut writes = BTreeMap::new();
         let mut dynamic_write = None;
+        let mut may_interrupt = false;
         let mut record_effects = |value: &Expression<'_>| {
             if variable(value).is_some() {
                 return;
             }
             let mut effects = ArgumentEffects::default();
-            effects.walk_expression(value, &mut ());
+            effects.walk_expression(value, &mut { types });
+            may_interrupt |= effects.may_interrupt;
             if effects.may_write {
                 let offset = value.span().start.offset;
                 if effects.dynamic {
@@ -883,32 +1123,46 @@ impl EventOrigins {
         for argument in &arguments.arguments {
             visit_array_values(argument.value(), &mut record_effects);
         }
-        let forwarded = |value: &Expression<'_>| {
-            let name = variable(value)?;
+        if may_interrupt {
+            return;
+        }
+        let constructor_value = |value: &Expression<'_>, unpacked: bool| {
+            let Some(name) = variable(value) else {
+                return unpacked
+                    .then(|| types.key_string(value))
+                    .flatten()
+                    .map(ConstructorValue::Literal);
+            };
             let offset = value.span().start.offset;
             if dynamic_write.is_some_and(|start| start < offset)
                 || writes.get(name).is_some_and(|&start| start < offset)
             {
                 return None;
             }
-            position(name).map(string_binding)
+            position(name)
+                .map(string_binding)
+                .map(ConstructorValue::Forwarded)
         };
         let (constructor_arguments, constructor_shape) = CallShape::decompose(
             arguments,
-            forwarded,
-            Some((self.version, artifacts, |_: &Expression<'_>| None)),
+            constructor_value,
+            Some((
+                self.version,
+                types,
+                |source: &Expression<'_>, ty: &TUnion| {
+                    argument_value_is_safe(source, types)
+                        .then_some(ty)
+                        .and_then(exact_string)
+                        .map(ConstructorValue::Literal)
+                },
+            )),
         );
 
         let mut dispatches = Vec::new();
         for statement in statements {
-            let Some((call, key_method)) = wrapper_dispatch(
-                statement,
-                object,
-                self.version,
-                artifacts,
-                metadata,
-                methods,
-            ) else {
+            let Some((call, key_method)) =
+                wrapper_dispatch(statement, object, self.version, types, metadata, methods)
+            else {
                 break;
             };
             // A call from outside the method's scope can resolve to __call instead.
@@ -1050,7 +1304,7 @@ impl EventOrigins {
         ));
     }
 
-    fn bind_key<'a>(&'a self, wrapper: &Wrapper) -> Option<BoundKey<'a>> {
+    fn bind_key<'a>(&'a self, wrapper: &'a Wrapper) -> Option<BoundKey<'a>> {
         let class = &wrapper.event_class;
         let constructor = self.methods.get(&format!("{class}::__construct"))?;
         let arguments = wrapper
@@ -1091,13 +1345,18 @@ impl EventOrigins {
                     return None;
                 }
                 let binding = constructor.constructor_slots.get(prop)?;
-                let forwarded = arguments.get(binding.slot)?.as_ref()?;
-                if key.requires_strings
-                    && (!binding.preserves_string || !forwarded.preserves_string)
-                {
-                    return None;
+                match arguments.get(binding.slot)?.as_ref()? {
+                    ConstructorValue::Forwarded(forwarded)
+                        if !key.requires_strings
+                            || (binding.preserves_string && forwarded.preserves_string) =>
+                    {
+                        Some(BoundPart::Slot(forwarded.slot))
+                    }
+                    ConstructorValue::Literal(value) if binding.preserves_string => {
+                        Some(BoundPart::Literal(value))
+                    }
+                    _ => None,
                 }
-                Some(BoundPart::Slot(forwarded.slot))
             })
             .collect::<Option<_>>()?;
         Some(BoundKey {
@@ -1210,7 +1469,7 @@ fn wrapper_dispatch<'arena>(
     statement: &Statement<'arena>,
     object: &[u8],
     version: PHPVersion,
-    artifacts: &AnalysisArtifacts,
+    types: ArgumentTypes<'_, 'arena>,
     metadata: &CodebaseMetadata,
     methods: &MethodReferences<'_>,
 ) -> Option<(&'arena MethodCall<'arena>, String)> {
@@ -1220,7 +1479,7 @@ fn wrapper_dispatch<'arena>(
     let Expression::Call(Call::Method(call)) = statement.expression.unparenthesized() else {
         return None;
     };
-    let (event, name) = dispatch_arguments(&call.argument_list, version, artifacts, || {
+    let (event, name) = dispatch_arguments(&call.argument_list, version, types.artifacts, || {
         crate::facts::dispatch_signature(
             metadata,
             methods.at(call.span().to_offset_tuple()),
@@ -1228,15 +1487,15 @@ fn wrapper_dispatch<'arena>(
             version,
         )
     })?;
-    let event = event?;
+    let event = event?.expression()?;
     if variable(event)? != object {
         return None;
     }
-    let name_value = name?;
+    let name_value = name?.expression()?;
     let Expression::Call(Call::Method(name)) = name_value.unparenthesized() else {
         return None;
     };
-    if variable(name.object)? != object || !name.argument_list.arguments.is_empty() {
+    if variable(name.object)? != object || !empty_arguments(&name.argument_list, version, types) {
         return None;
     }
     // Discarded values and evaluated keys can reach or rebind the local event.
@@ -1245,7 +1504,7 @@ fn wrapper_dispatch<'arena>(
         let mut visit = |value: &Expression<'_>| {
             if value.span() != event.span() && value.span() != name_value.span() {
                 let mut effects = ArgumentEffects::default();
-                effects.walk_expression(value, &mut ());
+                effects.walk_expression(value, &mut { types });
                 unsafe_arguments |= effects.may_interrupt
                     || effects.may_convert_object_to_string
                     || ((effects.may_write || effects.may_run_user_code)
@@ -1283,7 +1542,11 @@ fn string_field(metadata: &CodebaseMetadata, class: &[u8], name: &[u8]) -> bool 
         })
 }
 
-fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
+fn key_part<'arena>(
+    expression: &Expression<'arena>,
+    version: PHPVersion,
+    types: ArgumentTypes<'_, 'arena>,
+) -> Option<KeyPart> {
     if let Some(text) = literal(expression) {
         return Some(KeyPart::Literal(text));
     }
@@ -1293,57 +1556,179 @@ fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
     let Expression::Call(Call::Method(call)) = expression.unparenthesized() else {
         return None;
     };
-    if variable(call.object)? != b"$this" || !call.argument_list.arguments.is_empty() {
+    if variable(call.object)? != b"$this" || !empty_arguments(&call.argument_list, version, types) {
         return None;
     }
     Some(KeyPart::Getter(method_name(&call.method)?))
 }
 
-// Discarded values and computed keys still execute. Restrict inference to
-// expressions whose evaluation is known to finish without side effects.
-fn discarded_arguments_are_safe(
-    arguments: &ArgumentList<'_>,
-    slots: &[Option<&&Expression<'_>>],
-    artifacts: &AnalysisArtifacts,
+fn empty_arguments<'arena>(
+    arguments: &ArgumentList<'arena>,
+    version: PHPVersion,
+    types: ArgumentTypes<'_, 'arena>,
 ) -> bool {
-    fn safe(expression: &Expression<'_>, artifacts: &AnalysisArtifacts) -> bool {
-        match expression.unparenthesized() {
-            Expression::Literal(_) => true,
-            Expression::Variable(Variable::Direct(_)) => artifacts
-                .get_expression_type(expression.unparenthesized())
-                .is_some_and(|ty| !ty.possibly_undefined()),
-            Expression::Binary(binary)
-                if matches!(binary.operator, BinaryOperator::StringConcat(_)) =>
-            {
-                literal(binary.lhs).is_some() && literal(binary.rhs).is_some()
-            }
-            _ => false,
-        }
-    }
+    CallShape::known_arguments(arguments, version, types).is_some_and(|(prefix, shape)| {
+        prefix.is_empty()
+            && shape.arguments.is_empty()
+            && discarded_arguments_are_safe(arguments, &[], types)
+    })
+}
 
+fn argument_value_is_safe<'arena>(
+    expression: &Expression<'arena>,
+    types: ArgumentTypes<'_, 'arena>,
+) -> bool {
+    let expression = expression.unparenthesized();
+    let defined = |expression| {
+        types
+            .get(expression)
+            .is_some_and(|ty| !ty.possibly_undefined() && !ty.is_never())
+    };
+    match expression {
+        Expression::Literal(_) => true,
+        Expression::Variable(Variable::Direct(_)) => defined(expression),
+        Expression::Binary(binary) if binary.operator.is_concatenation() => {
+            literal(binary.lhs).is_some() && literal(binary.rhs).is_some()
+        }
+        Expression::ArrayAccess(access) => {
+            defined(expression)
+                && types
+                    .get(access.array)
+                    .is_some_and(|ty| ty.get_single_array().is_some())
+                && (literal(access.index).is_some()
+                    || integer_key(access.index).is_some()
+                    || (types.get(access.index).is_some_and(|ty| {
+                        !ty.possibly_undefined() && ty.get_single_array_key().is_some()
+                    }) && argument_value_is_safe(access.index, types)))
+                && argument_value_is_safe(access.array, types)
+        }
+        Expression::Conditional(conditional) => {
+            argument_value_is_safe(conditional.condition, types)
+                && conditional
+                    .then
+                    .is_none_or(|value| argument_value_is_safe(value, types))
+                && argument_value_is_safe(conditional.r#else, types)
+        }
+        Expression::Binary(binary)
+            if matches!(binary.operator, BinaryOperator::NullCoalesce(_)) =>
+        {
+            argument_value_is_safe(binary.lhs, types) && argument_value_is_safe(binary.rhs, types)
+        }
+        Expression::Match(matched) => {
+            if !argument_value_is_safe(matched.expression, types) {
+                return false;
+            }
+            let mut has_true = false;
+            let mut has_false = false;
+            let mut has_default = false;
+            for arm in &matched.arms {
+                if !argument_value_is_safe(arm.expression(), types) {
+                    return false;
+                }
+                match arm {
+                    MatchArm::Default(_) => has_default = true,
+                    MatchArm::Expression(arm) => {
+                        for condition in &arm.conditions {
+                            if !argument_value_is_safe(condition, types) {
+                                return false;
+                            }
+                            has_true |= matches!(
+                                condition.unparenthesized(),
+                                Expression::Literal(Literal::True(_))
+                            );
+                            has_false |= matches!(
+                                condition.unparenthesized(),
+                                Expression::Literal(Literal::False(_))
+                            );
+                        }
+                    }
+                }
+            }
+            has_default
+                || (has_true
+                    && has_false
+                    && types.get(matched.expression).is_some_and(TUnion::is_bool))
+        }
+        _ => constant_read_is_safe(expression, types),
+    }
+}
+
+fn constant_read_is_safe<'arena>(
+    expression: &Expression<'arena>,
+    types: ArgumentTypes<'_, 'arena>,
+) -> bool {
+    let expression = expression.unparenthesized();
+    let Some(ty) = types.get(expression) else {
+        return false;
+    };
+    if ty.possibly_undefined() || ty.is_mixed() || ty.is_never() {
+        return false;
+    }
+    match expression {
+        Expression::ConstantAccess(_) => {
+            ty.get_single_array().is_some() || exact_string(ty).is_some()
+        }
+        Expression::Access(Access::ClassConstant(access)) => {
+            matches!(
+                access.class.unparenthesized(),
+                Expression::Identifier(_) | Expression::Self_(_)
+            ) && matches!(access.constant, ClassLikeConstantSelector::Identifier(_))
+                && (ty.get_single_array().is_some() || exact_string(ty).is_some())
+        }
+        Expression::ArrayAccess(access) => {
+            (literal(access.index).is_some() || integer_key(access.index).is_some())
+                && types
+                    .get(access.array.unparenthesized())
+                    .is_some_and(|ty| ty.get_single_array().is_some())
+                && constant_read_is_safe(access.array, types)
+        }
+        _ => false,
+    }
+}
+
+fn argument_part<'arena>(
+    value: &ArgumentValue<'arena>,
+    version: PHPVersion,
+    types: ArgumentTypes<'_, 'arena>,
+) -> Option<KeyPart> {
+    match value {
+        ArgumentValue::Syntax(expression) => types
+            .key_string(expression)
+            .map(KeyPart::Literal)
+            .or_else(|| key_part(expression, version, types)),
+        ArgumentValue::Inferred(_, ty) => exact_string(ty).map(KeyPart::Literal),
+    }
+}
+
+// Discarded values and evaluated keys still execute.
+fn discarded_arguments_are_safe<'arena>(
+    arguments: &ArgumentList<'arena>,
+    slots: &[Option<&ArgumentValue<'arena>>],
+    types: ArgumentTypes<'_, 'arena>,
+) -> bool {
     let retained: BTreeSet<_> = slots
         .iter()
         .flatten()
-        .map(|value| value.span().to_offset_tuple())
+        .filter_map(|value| Some(value.expression()?.span().to_offset_tuple()))
         .collect();
     let mut all_safe = true;
     for argument in &arguments.arguments {
         if argument.is_unpacked() {
             visit_array_values(argument.value(), &mut |value| {
-                all_safe &=
-                    retained.contains(&value.span().to_offset_tuple()) || safe(value, artifacts);
+                all_safe &= retained.contains(&value.span().to_offset_tuple())
+                    || argument_value_is_safe(value, types);
             });
         }
     }
     all_safe
 }
 
-fn sprintf_parts(
-    arguments: &ArgumentList<'_>,
+fn sprintf_parts<'arena>(
+    arguments: &ArgumentList<'arena>,
     version: PHPVersion,
-    artifacts: &AnalysisArtifacts,
+    types: ArgumentTypes<'_, 'arena>,
 ) -> Option<Vec<KeyPart>> {
-    let (prefix, shape) = CallShape::literal_arguments(arguments, version, artifacts)?;
+    let (prefix, shape) = CallShape::known_arguments(arguments, version, types)?;
     let signature = Signature {
         names: vec![b"format".to_vec()],
         required: vec![0],
@@ -1357,11 +1742,11 @@ fn sprintf_parts(
         return None;
     }
     let slots = shape.bind(&prefix, &signature)?;
-    if !discarded_arguments_are_safe(arguments, &slots, artifacts) {
+    if !discarded_arguments_are_safe(arguments, &slots, types) {
         return None;
     }
-    let mut arguments = slots.into_iter().map(|value| value.copied());
-    let format = literal(arguments.next()??)?;
+    let mut arguments = slots.into_iter();
+    let format = arguments.next()??.key_string(types)?;
     let values = arguments.collect::<Option<Vec<_>>>()?;
 
     let mut parts = Vec::new();
@@ -1390,7 +1775,7 @@ fn sprintf_parts(
             rest = tail;
             position.parse::<usize>().ok()?.checked_sub(1)?
         };
-        parts.push(key_part(values.get(index)?)?);
+        parts.push(argument_part(values.get(index)?, version, types)?);
         used[index] = true;
     }
     if !rest.is_empty() {
@@ -1400,20 +1785,20 @@ fn sprintf_parts(
     if values
         .iter()
         .zip(used)
-        .any(|(value, used)| !used && literal(value).is_none())
+        .any(|(value, used)| !used && value.key_string(types).is_none())
     {
         return None;
     }
     Some(parts)
 }
 
-fn key_expression(
-    expression: &Expression<'_>,
+fn key_expression<'arena>(
+    expression: &Expression<'arena>,
     class: &[u8],
     names: &ResolvedNames<'_>,
     metadata: &CodebaseMetadata,
     version: PHPVersion,
-    artifacts: &AnalysisArtifacts,
+    types: ArgumentTypes<'_, 'arena>,
 ) -> Option<KeyExpression> {
     let mut delimiter = String::new();
     let mut parts = Vec::new();
@@ -1426,41 +1811,63 @@ fn key_expression(
             .find_map(|name| metadata.get_function(name))?;
         let name = function.original_name.as_ref();
         if name.eq_ignore_ascii_case(b"sprintf") {
-            parts = sprintf_parts(&call.argument_list, version, artifacts)?;
+            parts = sprintf_parts(&call.argument_list, version, types)?;
         } else {
             let implode = name.eq_ignore_ascii_case(b"implode");
             if !implode && !name.eq_ignore_ascii_case(b"join") {
                 return None;
             }
-            let (prefix, shape) =
-                CallShape::literal_arguments(&call.argument_list, version, artifacts)?;
+            let (prefix, shape) = CallShape::known_arguments(&call.argument_list, version, types)?;
             let signature = Signature {
                 names: vec![b"separator".to_vec(), b"array".to_vec()],
                 required: vec![0],
                 variadic: false,
             };
             let slots = shape.bind(&prefix, &signature)?;
-            if !discarded_arguments_are_safe(&call.argument_list, &slots, artifacts) {
+            if !discarded_arguments_are_safe(&call.argument_list, &slots, types) {
                 return None;
             }
             let (pieces, two_arguments) = match slots.as_slice() {
                 [Some(pieces)] => (pieces, false),
                 [Some(separator), Some(pieces)] => {
-                    delimiter = literal(separator)?;
+                    delimiter = separator.key_string(types)?;
                     (pieces, true)
                 }
                 _ => return None,
             };
-            let elements = match pieces.unparenthesized() {
-                Expression::Array(array) => &array.elements,
-                Expression::LegacyArray(array) => &array.elements,
-                _ => return None,
+            let inferred = |source, ty: &TUnion| Some(ArgumentValue::Inferred(source, ty.clone()));
+            let array = match pieces {
+                ArgumentValue::Syntax(expression) => UnpackedArray::read(
+                    expression,
+                    version,
+                    types,
+                    &|expr| Some(ArgumentValue::Syntax(expr)),
+                    &inferred,
+                )?,
+                ArgumentValue::Inferred(source, ty) => {
+                    UnpackedArray::from_type(Some(ty), |ty| inferred(source, ty))?
+                }
             };
-            for element in elements {
-                let ArrayElement::Value(element) = element else {
+            if array.uncertain || !array.ordered {
+                return None;
+            }
+            let mut retained = BTreeSet::new();
+            for (_, value) in array.entries {
+                let value = value?;
+                if let Some(expr) = value.expression() {
+                    retained.insert(expr.span().to_offset_tuple());
+                }
+                parts.push(argument_part(&value, version, types)?);
+            }
+            if let Some(expression) = pieces.expression() {
+                let mut safe = true;
+                visit_array_values(expression, &mut |value| {
+                    safe &= retained.contains(&value.span().to_offset_tuple())
+                        || argument_value_is_safe(value, types);
+                });
+                if !safe {
                     return None;
-                };
-                parts.push(key_part(element.value)?);
+                }
             }
             // Preserve the original two-argument implode path for getter-only keys.
             requires_strings = !implode
@@ -1484,12 +1891,14 @@ fn key_expression(
                             StringPart::Literal(text) => {
                                 KeyPart::Literal(str::from_utf8(text.value?).ok()?.to_owned())
                             }
-                            StringPart::Expression(expr) => key_part(expr)?,
-                            StringPart::BracedExpression(expr) => key_part(expr.expression)?,
+                            StringPart::Expression(expr) => key_part(expr, version, types)?,
+                            StringPart::BracedExpression(expr) => {
+                                key_part(expr.expression, version, types)?
+                            }
                         });
                     }
                 }
-                other => parts.push(key_part(other)?),
+                other => parts.push(key_part(other, version, types)?),
             }
         }
         if parts.iter().all(|part| matches!(part, KeyPart::Literal(_))) {
