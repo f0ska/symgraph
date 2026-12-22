@@ -2,6 +2,9 @@ mod di;
 mod event_origins;
 mod facts;
 mod inputs;
+mod method_references;
+mod syntax;
+mod value_origins;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,6 +23,8 @@ use mago_prelude::Prelude;
 use mago_span::Span;
 use mago_syntax::parser::parse_file;
 use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
+
+use method_references::MethodReferences;
 
 pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
     extract_with_wiring(root, &Default::default())
@@ -128,12 +133,13 @@ pub fn extract_with_wiring(
         let editor = artifacts
             .editor_data(&file.contents, &metadata)
             .unwrap_or_default();
+        let methods = MethodReferences::new(&editor);
         let first_occurrence = evidence.occurrences.len();
         facts::extract_file(
             program,
             &names,
             &metadata,
-            (&editor, &artifacts),
+            (&editor, &artifacts, &methods),
             &paths[&file.id],
             scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
             (&mut evidence, &mut coverage.gaps, &mut origins),
@@ -155,8 +161,8 @@ pub fn extract_with_wiring(
             {
                 sites.annotate(
                     &metadata,
-                    &editor,
-                    &refined,
+                    &methods,
+                    &MethodReferences::new(&refined),
                     &mut evidence.occurrences[first_occurrence..],
                 );
             }

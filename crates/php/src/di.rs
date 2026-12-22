@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use mago_analyzer::artifacts::editor::{EditorFileData, MethodReference};
+use mago_analyzer::artifacts::editor::MethodReference;
 use mago_analyzer::plugin::{
     context::HookContext,
     hook::{ExpressionHook, HookResult},
@@ -14,6 +14,13 @@ use symgraph_graph::{
     ConstructorBinding, ConstructorSlot, ConstructorWiring, Locator, Relation, Resolution, Role,
     ScalarKind,
 };
+
+use crate::method_references::MethodReferences;
+use crate::syntax::{
+    assignment_statement, instance_call, simple_assignment, this_property, variable,
+};
+
+use crate::value_origins::{parameter_slot, promoted_property, write_property};
 
 type Offsets = (u32, u32);
 
@@ -78,12 +85,10 @@ impl Sites<'_> {
     pub(super) fn annotate(
         &self,
         metadata: &CodebaseMetadata,
-        baseline: &EditorFileData,
-        refined: &EditorFileData,
+        baseline: &MethodReferences<'_>,
+        refined: &MethodReferences<'_>,
         occurrences: &mut [symgraph_graph::Occurrence],
     ) {
-        let baseline = references(baseline);
-        let refined = references(refined);
         for occurrence in occurrences {
             let Locator::Php { start, end, .. } = occurrence.locator else {
                 continue;
@@ -96,8 +101,8 @@ impl Sites<'_> {
                 continue;
             };
             let (Some(original), Some(hooked)) = (
-                certain(baseline.get(&span), site.receiver),
-                certain(refined.get(&span), site.receiver),
+                certain(baseline.at(span), site.receiver),
+                certain(refined.at(span), site.receiver),
             ) else {
                 continue;
             };
@@ -149,22 +154,11 @@ impl Sites<'_> {
     }
 }
 
-fn references(editor: &EditorFileData) -> BTreeMap<Offsets, Vec<&MethodReference>> {
-    let mut result = BTreeMap::<_, Vec<_>>::new();
-    for reference in &editor.methods {
-        result
-            .entry(reference.expression_span)
-            .or_default()
-            .push(reference);
-    }
-    result
-}
-
 fn certain<'a>(
-    references: Option<&Vec<&'a MethodReference>>,
+    references: &[&'a MethodReference],
     receiver: Offsets,
 ) -> Option<&'a MethodReference> {
-    let [reference] = references?.as_slice() else {
+    let [reference] = references else {
         return None;
     };
     (reference.receiver_span == receiver
@@ -452,7 +446,7 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
                 };
                 let interface = self.names.resolve(hint)?;
                 let concrete = self.bindings.concrete(&owner, interface, slot)?;
-                Some((parameter.variable.name.strip_prefix(b"$")?, concrete))
+                Some((promoted_property(parameter)?, concrete))
             })
             .collect();
         if let MethodBody::Concrete(body) = &constructor.body {
@@ -581,12 +575,10 @@ impl<'a, 'arena> Classes<'a, '_, 'arena> {
             if parameter.is_reference() {
                 continue;
             }
-            if !parameter.is_variadic() {
+            if let Some(slot) = parameter_slot(slot, parameter) {
                 sources.locals.insert(parameter.variable.name, slot);
             }
-            if parameter.is_promoted_property()
-                && let Some(name) = parameter.variable.name.strip_prefix(b"$")
-            {
+            if let Some(name) = promoted_property(parameter) {
                 scan.fields.insert(name, parameter.hint.as_ref());
                 sources.fields.insert(name, Some(slot));
             }
@@ -738,10 +730,7 @@ impl<'arena> ConstructorScan<'_, 'arena> {
                     {
                         return Some(Flow::Throw);
                     }
-                    Expression::Assignment(copy) if copy.operator.is_assign() => {
-                        self.assign(copy, sources)?
-                    }
-                    _ => return None,
+                    _ => self.assign(simple_assignment(statement.expression)?, sources)?,
                 },
                 _ => return None,
             }
@@ -846,10 +835,7 @@ impl<'arena> ConstructorScan<'_, 'arena> {
                 _ => {}
             }
             // A replacement can release the previous object. A self-copy is safe.
-            if let Some(previous) = sources.fields.insert(name, slot)
-                && (slot.is_none() || previous != slot)
-            {
-                sources.fields.insert(name, None);
+            if !write_property(&mut sources.fields, name, slot) {
                 return None;
             }
         }
@@ -892,15 +878,13 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Reads<'_, 'a, 'are
 
     fn walk_in_block(&mut self, block: &'ast Block<'arena>, sites: &mut Sites<'a>) {
         for (assignment, next) in block.statements.iter().zip(block.statements.iter().skip(1)) {
-            let (Statement::Expression(assignment), Some(Expression::Call(call))) = (
-                assignment,
+            let (Some(assignment), Some(Expression::Call(call))) = (
+                assignment_statement(assignment),
                 statement_value(next).map(Expression::unparenthesized),
             ) else {
                 continue;
             };
-            if let Expression::Assignment(assignment) = assignment.expression.unparenthesized()
-                && assignment.operator.is_assign()
-                && let Some(local) = variable(assignment.lhs)
+            if let Some(local) = variable(assignment.lhs)
                 && local != b"$this"
                 && receiver(call).and_then(variable) == Some(local)
             {
@@ -944,35 +928,9 @@ fn guard_condition(expression: &Expression<'_>, sources: &Sources<'_>) -> bool {
     }
 }
 
-fn this_property<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
-    let Expression::Access(Access::Property(property)) = expression.unparenthesized() else {
-        return None;
-    };
-    let ClassLikeMemberSelector::Identifier(name) = &property.property else {
-        return None;
-    };
-    (variable(property.object) == Some(b"$this")).then_some(name.value)
-}
-
-fn variable<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
-    match expression.unparenthesized() {
-        Expression::Variable(Variable::Direct(variable)) => Some(variable.name),
-        _ => None,
-    }
-}
-
 fn receiver<'arena>(call: &Call<'arena>) -> Option<&'arena Expression<'arena>> {
-    match call {
-        Call::Method(call) if matches!(call.method, ClassLikeMemberSelector::Identifier(_)) => {
-            Some(call.object)
-        }
-        Call::NullSafeMethod(call)
-            if matches!(call.method, ClassLikeMemberSelector::Identifier(_)) =>
-        {
-            Some(call.object)
-        }
-        _ => None,
-    }
+    let (object, selector) = instance_call(call)?;
+    matches!(selector, ClassLikeMemberSelector::Identifier(_)).then_some(object)
 }
 
 fn statement_value<'arena>(statement: &Statement<'arena>) -> Option<&'arena Expression<'arena>> {

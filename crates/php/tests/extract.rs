@@ -44,8 +44,8 @@ class ChildRunner extends ParentRunner {}
 class GrandchildRunner extends ChildRunner {}
 class OverrideRunner extends ParentRunner { public function run(?string $value = null, ?string $detail = null): void {} }
 class OtherRunner implements Runner { public function run(?string $value = null, ?string $detail = null): void {} }
-function helper(string $value): void {}
-function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open): void {
+function helper(string $value, ?string $detail = null): void {}
+function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open, ChildRunner|GrandchildRunner $shared): void {
     $runner->run($selector, "first\n");
     $runner->run(value: "named");
     $runner->run(...);
@@ -53,11 +53,12 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     ChildRunner::staticRun("prefix", ...["unpacked"]);
     $runner->$selector();
     $known = "inferred";
-    helper($known);
+    helper($known, detail: "named");
     strlen('stub');
     (new ParentRunner())->run();
     (new ParentRunner())?->run("");
     $open->run();
+    $shared->run();
 }
 "#;
     let project = Project::new(source);
@@ -127,11 +128,12 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
             "$union->run()",
             r#"ChildRunner::staticRun("prefix", ...["unpacked"])"#,
             "$runner->$selector()",
-            "helper($known)",
+            r#"helper($known, detail: "named")"#,
             "strlen('stub')",
             "(new ParentRunner())->run()",
             r#"(new ParentRunner())?->run("")"#,
-            "$open->run()"
+            "$open->run()",
+            "$shared->run()"
         ]
     );
     for (index, expected) in [
@@ -174,6 +176,11 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
         );
     }
     assert_eq!(calls[2].targets.len(), 2);
+    let shared_declaration = &calls[10].targets[0];
+    assert_eq!(calls[10].targets.len(), 1);
+    assert_eq!(shared_declaration.identity.name, "Demo\\ParentRunner::run");
+    assert_eq!(shared_declaration.role, Some(Role::Declared));
+    assert_eq!(shared_declaration.resolution, Resolution::Possible);
     assert_eq!(
         calls[3].targets[0].identity.name,
         "Demo\\ParentRunner::staticRun"
@@ -658,6 +665,17 @@ final class Notice {
             fs::write(&event_path, promoted(&modifiers)).unwrap();
             assert_eq!(origin_total(), 4, "{modifiers}");
         }
+    }
+    for (writes, expected) in [
+        ("$this->Type = $Type;", 4),
+        ("$this->Type = $action; $this->Type = $Type;", 1),
+    ] {
+        let source = promoted("private").replace(
+            "$this->verb = $action;",
+            &format!("{writes} $this->verb = $action;"),
+        );
+        fs::write(&event_path, &source).unwrap();
+        assert_eq!(origin_total(), expected, "{writes}");
     }
     let mutable = promoted("public");
     let direct = event_source.replace("$this->category()", "$this->Type");
@@ -1196,6 +1214,7 @@ readonly class Consumer {
     }
     public function direct(): void { $this->operation->run(); }
     public function local(): void { $local = $this->operation; $local->run(); }
+    public function nullsafe(): void { ($this->operation)?->run(); }
     public function chained(): void { $this->operation->next()->run(); }
     public function concrete(): void { $this->concrete->run(); }
     public function dynamic(string $selector): void { $this->operation->$selector(); }
@@ -1530,6 +1549,7 @@ trait InnerCloneTrait {
             vec![
                 ("Demo\\Consumer::direct", "Demo\\Configured::run"),
                 ("Demo\\Consumer::local", "Demo\\Configured::run"),
+                ("Demo\\Consumer::nullsafe", "Demo\\Configured::run"),
                 ("Demo\\Consumer::chained", "Demo\\Configured::next"),
             ],
         ),

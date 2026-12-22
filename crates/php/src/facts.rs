@@ -10,7 +10,10 @@ use mago_syntax::cst::*;
 use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
-use crate::{event_origins::EventOrigins, locator};
+use crate::{
+    event_origins::EventOrigins, locator, method_references::MethodReferences,
+    syntax::dispatch_arguments,
+};
 
 pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
 
@@ -105,7 +108,7 @@ struct FileFacts<'data, 'arena> {
     names: &'data ResolvedNames<'arena>,
     metadata: &'data CodebaseMetadata,
     editor: &'data EditorFileData,
-    methods: BTreeMap<(u32, u32), Vec<&'data MethodReference>>,
+    methods: &'data MethodReferences<'data>,
     scopes: &'data [(Span, Span, Identity)],
     path: &'data str,
     excluded_names: BTreeSet<u32>,
@@ -118,18 +121,11 @@ pub(crate) fn extract_file<'arena>(
     program: &Program<'arena>,
     names: &ResolvedNames<'arena>,
     metadata: &CodebaseMetadata,
-    (editor, mut artifacts): (&EditorFileData, &AnalysisArtifacts),
+    (editor, mut artifacts, methods): (&EditorFileData, &AnalysisArtifacts, &MethodReferences<'_>),
     path: &str,
     scopes: &[(Span, Span, Identity)],
     (evidence, gaps, origins): (&mut Evidence, &mut Vec<Gap>, &mut EventOrigins),
 ) {
-    let mut methods = BTreeMap::<_, Vec<_>>::new();
-    for reference in &editor.methods {
-        methods
-            .entry(reference.expression_span)
-            .or_default()
-            .push(reference);
-    }
     let excluded_names = scopes
         .iter()
         .map(|(_, name, _)| name.start.offset)
@@ -268,11 +264,7 @@ impl FileFacts<'_, '_> {
         relation: Relation,
         instance_call: Option<(&Expression<'_>, &ArgumentList<'_>, &AnalysisArtifacts)>,
     ) {
-        let references = self
-            .methods
-            .get(&span.to_offset_tuple())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let references = self.methods.at(span.to_offset_tuple());
         let ambiguity = references.len() > 1;
         let mut targets = Vec::new();
         let mut is_dispatch = false;
@@ -402,39 +394,6 @@ pub(crate) fn function_candidates<'arena>(
     std::iter::once(name).chain(fallback)
 }
 
-pub(crate) fn positional_prefix<'a, 'arena>(
-    arguments: &'a ArgumentList<'arena>,
-) -> impl Iterator<Item = &'arena Expression<'arena>> + 'a {
-    arguments
-        .arguments
-        .iter()
-        .take_while(|argument| argument.is_positional() && !argument.is_unpacked())
-        .map(Argument::value)
-}
-
-pub(crate) fn dispatch_arguments<'arena>(
-    args: &ArgumentList<'arena>,
-) -> (
-    Option<&'arena Expression<'arena>>,
-    Option<&'arena Expression<'arena>>,
-    bool,
-) {
-    let mut event = None;
-    let mut name = None;
-    let mut unpacked = false;
-    for (index, argument) in args.arguments.iter().enumerate() {
-        match argument {
-            _ if argument.is_unpacked() => unpacked = true,
-            Argument::Positional(arg) if index == 0 => event = Some(arg.value),
-            Argument::Positional(arg) if index == 1 => name = Some(arg.value),
-            Argument::Named(arg) if arg.name.value == b"event" => event = Some(arg.value),
-            Argument::Named(arg) if arg.name.value == b"eventName" => name = Some(arg.value),
-            _ => {}
-        }
-    }
-    (event, name, unpacked)
-}
-
 fn exact_construction(mut receiver: &Expression<'_>) -> bool {
     while let Expression::Parenthesized(parenthesized) = receiver {
         receiver = parenthesized.expression;
@@ -503,13 +462,10 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 .and_then(|bytes| str::from_utf8(bytes).ok())
                 .map(str::to_owned)
         };
-        self.origins
-            .record_call(self.path, call, artifacts, string_value);
         // The invocation is recorded first, before any derived dispatch edge.
         self.evidence.occurrences[occurrence_index].call_arguments =
-            positional_prefix(call.get_argument_list())
-                .map(string_value)
-                .collect();
+            self.origins
+                .record_call(self.path, call, artifacts, string_value);
     }
 
     fn walk_in_method(&mut self, method: &'ast Method<'arena>, artifacts: &mut &AnalysisArtifacts) {

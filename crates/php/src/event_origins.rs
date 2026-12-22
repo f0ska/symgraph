@@ -17,8 +17,12 @@ use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
 use crate::{
-    facts::{dispatch_arguments, positional_prefix},
     locator,
+    syntax::{
+        assignment_statement, dispatch_arguments, instance_call, positional_prefix, this_property,
+        variable,
+    },
+    value_origins::{parameter_slot, promoted_property, write_property},
 };
 
 pub(crate) struct EventOrigins {
@@ -150,8 +154,33 @@ fn inferred_arguments(
 }
 
 impl<T: Default> CallShape<T> {
-    fn from_arguments<'arena>(
-        arguments: &ArgumentList<'arena>,
+    fn decompose<'ast, 'arena>(
+        arguments: &'ast ArgumentList<'arena>,
+        value: impl Fn(&Expression<'arena>) -> Option<T>,
+        tail: Option<(
+            PHPVersion,
+            &AnalysisArtifacts,
+            impl Fn(&Expression<'arena>) -> Option<UnpackedArray<T>>,
+        )>,
+    ) -> (Vec<Option<T>>, Self) {
+        let mut arguments = arguments.arguments.iter().peekable();
+        let mut positional = Vec::new();
+        while let Some(argument) =
+            arguments.next_if(|argument| argument.is_positional() && !argument.is_unpacked())
+        {
+            positional.push(value(argument.value()));
+        }
+        let shape = match tail {
+            Some((version, artifacts, spread)) => {
+                Self::from_tail(arguments, version, artifacts, value, spread)
+            }
+            None => Self::default(),
+        };
+        (positional, shape)
+    }
+
+    fn from_tail<'ast, 'arena: 'ast>(
+        arguments: impl Iterator<Item = &'ast Argument<'arena>>,
         version: PHPVersion,
         artifacts: &AnalysisArtifacts,
         value: impl Fn(&Expression<'arena>) -> Option<T>,
@@ -160,7 +189,7 @@ impl<T: Default> CallShape<T> {
         let mut shape = Self::default();
         let mut explicit_name = false;
         let mut unpacked = false;
-        for argument in &arguments.arguments {
+        for argument in arguments {
             match argument {
                 Argument::Named(argument) => {
                     explicit_name = true;
@@ -498,18 +527,21 @@ impl EventOrigins {
         call: &Call<'arena>,
         artifacts: &AnalysisArtifacts,
         string_value: impl Fn(&Expression<'arena>) -> Option<String>,
-    ) {
-        let args = call.get_argument_list();
-        if !matches!(call, Call::Function(_))
-            && positional_prefix(args).count() != args.arguments.len()
-        {
-            self.non_positional_calls.insert(
-                locator(path, call.span()),
-                CallShape::from_arguments(args, self.version, artifacts, string_value, |expr| {
-                    inferred_arguments(expr, artifacts)
-                }),
-            );
+    ) -> Vec<Option<String>> {
+        let (positional, shape) = CallShape::decompose(
+            call.get_argument_list(),
+            string_value,
+            (!matches!(call, Call::Function(_))).then_some((
+                self.version,
+                artifacts,
+                |expr: &Expression<'arena>| inferred_arguments(expr, artifacts),
+            )),
+        );
+        if shape.invalid || !shape.arguments.is_empty() {
+            self.non_positional_calls
+                .insert(locator(path, call.span()), shape);
         }
+        positional
     }
 
     pub(crate) fn record_method(
@@ -526,8 +558,12 @@ impl EventOrigins {
         };
         let parameters: Vec<_> = method.parameter_list.parameters.iter().collect();
         let position = |name: &[u8]| {
-            parameters.iter().position(|param| {
-                param.variable.name == name && !param.is_reference() && !param.is_variadic()
+            parameters.iter().enumerate().find_map(|(slot, parameter)| {
+                if parameter.variable.name == name {
+                    parameter_slot(slot, parameter)
+                } else {
+                    None
+                }
             })
         };
 
@@ -574,7 +610,7 @@ impl EventOrigins {
                 .is_none_or(|ty| accepts_string(&ty.hint));
             if let Some((class, _)) = identity.name.rsplit_once("::") {
                 let class = class.as_bytes();
-                summary.getter = property(value).map(|name| Getter {
+                summary.getter = this_property(value).map(|name| Getter {
                     property: name.to_vec(),
                     preserves_string: returns_string && string_field(metadata, class, name),
                 });
@@ -592,19 +628,15 @@ impl EventOrigins {
         if constructor && self.version.is_supported(Feature::PromotedProperties) {
             // PHP initializes promoted properties before the constructor body.
             for (slot, parameter) in parameters.iter().enumerate() {
-                if !parameter.is_promoted_property() {
-                    continue;
-                }
-                let Some(name) = parameter.variable.name.strip_prefix(b"$") else {
+                let Some(name) = promoted_property(parameter) else {
                     continue;
                 };
-                let direct = !parameter.is_reference()
-                    && !parameter.is_variadic()
-                    && parameter.hint.as_ref().is_none_or(accepts_string)
+                let direct = parameter.hint.as_ref().is_none_or(accepts_string)
                     && parameter.hooks.is_none()
                     && (self.version.is_supported(Feature::ReadonlyProperties)
                         || !parameter.modifiers.iter().any(Modifier::is_readonly));
-                assignments.insert(name.to_vec(), direct.then_some(slot));
+                let slot = parameter_slot(slot, parameter).filter(|_| direct);
+                assignments.insert(name, slot);
             }
             if !assignments.is_empty() {
                 // Reading or writing another property can run a hook that changes the key.
@@ -619,18 +651,11 @@ impl EventOrigins {
         for statement in &body.statements {
             if constructor
                 && !other_statement_seen
-                && let Some(assignment) = assignment(statement)
-                && let Some(name) = property(assignment.lhs)
+                && let Some(assignment) = assignment_statement(statement)
+                && let Some(name) = this_property(assignment.lhs)
                 && let Some(slot) = variable(assignment.rhs).and_then(position)
             {
-                assignments
-                    .entry(name.to_vec())
-                    .and_modify(|prior| {
-                        if *prior != Some(slot) {
-                            *prior = None;
-                        }
-                    })
-                    .or_insert(Some(slot));
+                write_property(&mut assignments, name, Some(slot));
             } else {
                 other_statement_seen = true;
                 summary.effects.walk_statement(statement, &mut ());
@@ -642,13 +667,13 @@ impl EventOrigins {
         };
         summary.constructor_slots = assignments
             .into_iter()
-            .filter_map(|(name, slot)| Some((name, string_binding(slot?))))
+            .filter_map(|(name, slot)| Some((name.to_vec(), string_binding(slot?))))
             .collect();
         self.methods
             .insert(identity.name.to_ascii_lowercase(), summary);
 
         let mut statements = body.statements.iter();
-        let Some(assignment) = statements.next().and_then(assignment) else {
+        let Some(assignment) = statements.next().and_then(assignment_statement) else {
             return;
         };
         let Some(object) = variable(assignment.lhs) else {
@@ -702,9 +727,11 @@ impl EventOrigins {
             }
             position(name).map(string_binding)
         };
-        let constructor_arguments: Vec<_> = positional_prefix(arguments).map(forwarded).collect();
-        let constructor_shape =
-            CallShape::from_arguments(arguments, self.version, artifacts, forwarded, |_| None);
+        let (constructor_arguments, constructor_shape) = CallShape::decompose(
+            arguments,
+            forwarded,
+            Some((self.version, artifacts, |_: &Expression<'_>| None)),
+        );
 
         let mut dispatches = Vec::new();
         for statement in statements {
@@ -976,10 +1003,8 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for PropertyEffects {
     }
 
     fn walk_in_call(&mut self, call: &'ast Call<'arena>, _: &mut ()) {
-        let (object, selector) = match call {
-            Call::Method(call) => (call.object, &call.method),
-            Call::NullSafeMethod(call) => (call.object, &call.method),
-            _ => return,
+        let Some((object, selector)) = instance_call(call) else {
+            return;
         };
         if variable(object) == Some(b"$this") {
             if let Some(selector) = method_name(selector) {
@@ -991,13 +1016,6 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for PropertyEffects {
     }
 }
 
-fn variable<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
-    match expression.unparenthesized() {
-        Expression::Variable(Variable::Direct(variable)) => Some(variable.name),
-        _ => None,
-    }
-}
-
 fn accepts_string(hint: &Hint<'_>) -> bool {
     match hint {
         Hint::String(_) | Hint::Mixed(_) => true,
@@ -1006,26 +1024,6 @@ fn accepts_string(hint: &Hint<'_>) -> bool {
         Hint::Union(union) => accepts_string(union.left) || accepts_string(union.right),
         _ => false,
     }
-}
-
-fn property<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
-    let Expression::Access(Access::Property(prop)) = expression.unparenthesized() else {
-        return None;
-    };
-    let ClassLikeMemberSelector::Identifier(name) = prop.property else {
-        return None;
-    };
-    (variable(prop.object) == Some(b"$this")).then_some(name.value)
-}
-
-fn assignment<'arena>(statement: &Statement<'arena>) -> Option<&'arena Assignment<'arena>> {
-    let Statement::Expression(statement) = statement else {
-        return None;
-    };
-    let Expression::Assignment(assignment) = statement.expression.unparenthesized() else {
-        return None;
-    };
-    assignment.operator.is_assign().then_some(assignment)
 }
 
 fn method_name(selector: &ClassLikeMemberSelector<'_>) -> Option<String> {
@@ -1081,7 +1079,7 @@ fn key_part(expression: &Expression<'_>) -> Option<KeyPart> {
     if let Some(text) = literal(expression) {
         return Some(KeyPart::Literal(text));
     }
-    if let Some(name) = property(expression) {
+    if let Some(name) = this_property(expression) {
         return Some(KeyPart::Property(name.to_vec()));
     }
     let Expression::Call(Call::Method(call)) = expression.unparenthesized() else {
