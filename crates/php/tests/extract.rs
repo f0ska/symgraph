@@ -571,6 +571,62 @@ final class Notice {
         }
     }
     let mutable = promoted("public");
+    let direct = event_source.replace("$this->category()", "$this->Type");
+    let alias_write = direct.replace(
+        "$this->verb = $action;",
+        "$this->verb = $action; $this->alias = $category;",
+    );
+    for source in [
+        direct.clone(),
+        promoted("private readonly")
+            .replace("$this->category()", "$this->Type")
+            .replace("$this->action()", "$this->verb"),
+        direct.replace(
+            "final class Notice {\n    private string $Type;",
+            "class Base { protected string $Type; } final class Notice extends Base {",
+        ),
+    ] {
+        fs::write(&event_path, &source).unwrap();
+        assert_eq!(origin_total(), 4, "{source}");
+    }
+    for source in [
+        direct.replace("$this->type = $value;", "$this->Type = $value;"),
+        direct.replace("private string $Type;", "private bool $Type;"),
+        direct.replace("string $category,", "bool $category,"),
+        direct.replace(
+            "private string $Type;",
+            "private string $Type { get => strtoupper($this->Type); }",
+        ),
+        alias_write.replace(
+            "final class Notice {",
+            "final class Notice { public function __set(string $key, mixed $value): void { $this->Type = strtoupper($value); }",
+        ),
+        alias_write.replace(
+            "final class Notice {",
+            "class Base { public string $alias { set { $this->rename($value); } } } final class Notice extends Base { public function rename(string $value): void { $this->Type = strtoupper($value); }",
+        ),
+        direct.replace(
+            "final class Notice {\n    private string $Type;",
+            "class Base { protected string $Type; protected function normalize(): void { $this->Type = strtoupper($this->Type); } } final class Notice extends Base {",
+        ).replace("$this->extra($unused);", "$this->normalize();"),
+        direct.replace("function action(): string", "function action(): bool"),
+    ] {
+        fs::write(&event_path, &source).unwrap();
+        assert_eq!(origin_total(), 1, "{source}");
+    }
+    fs::write(&caller_path, callers.replace("'Item'", "'42'")).unwrap();
+    fs::write(
+        &event_path,
+        event_source
+            .replace("string $category,", "int $category,")
+            .replace("private string $Type;", "private int $Type;"),
+    )
+    .unwrap();
+    let numeric_getter = Graph::new([extract(&project.0).unwrap()])
+        .answer(Query::References, "event:demo:42:changed", limit, 0, &[])
+        .map(|answer| answer.total);
+    fs::write(&caller_path, callers).unwrap();
+    assert_eq!(numeric_getter.unwrap(), 3);
     let setter = mutable.replace(
         "string $unused)",
         "public string $unused { set { $this->Type = 'Other'; $this->unused = $value; } })",

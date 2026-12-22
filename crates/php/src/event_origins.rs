@@ -27,21 +27,33 @@ pub(crate) struct EventOrigins {
 
 #[derive(Default)]
 struct MethodSummary {
-    getter: Option<Vec<u8>>,
+    getter: Option<Getter>,
     key: Option<KeyExpression>,
-    constructor_slots: BTreeMap<Vec<u8>, usize>,
+    constructor_slots: BTreeMap<Vec<u8>, PropertyBinding>,
     effects: PropertyEffects,
     signature: Signature,
+}
+
+struct Getter {
+    property: Vec<u8>,
+    preserves_string: bool,
+}
+
+struct PropertyBinding {
+    slot: usize,
+    preserves_string: bool,
 }
 
 struct KeyExpression {
     delimiter: String,
     parts: Vec<KeyPart>,
+    reads_directly: bool,
 }
 
 enum KeyPart {
     Literal(String),
     Getter(String),
+    Property(Vec<u8>),
 }
 
 struct Wrapper {
@@ -549,8 +561,14 @@ impl EventOrigins {
             && body.statements.len() == 1
             && let Some(value) = return_.value
         {
-            summary.getter = property(value).map(<[u8]>::to_vec);
-            summary.key = key_expression(value, names, metadata);
+            summary.getter = property(value).map(|name| Getter {
+                property: name.to_vec(),
+                preserves_string: method
+                    .return_type_hint
+                    .as_ref()
+                    .is_none_or(|ty| accepts_string(&ty.hint)),
+            });
+            summary.key = key_expression(value, identity, names, metadata);
         }
 
         let constructor = identity
@@ -607,7 +625,17 @@ impl EventOrigins {
         }
         summary.constructor_slots = assignments
             .into_iter()
-            .filter_map(|(name, slot)| Some((name, slot?)))
+            .filter_map(|(name, slot)| {
+                let slot = slot?;
+                let preserves_string = parameters[slot].hint.as_ref().is_none_or(accepts_string);
+                Some((
+                    name,
+                    PropertyBinding {
+                        slot,
+                        preserves_string,
+                    },
+                ))
+            })
             .collect();
         self.methods
             .insert(identity.name.to_ascii_lowercase(), summary);
@@ -821,20 +849,30 @@ impl EventOrigins {
         let parts = key
             .parts
             .iter()
-            .map(|part| match part {
-                KeyPart::Literal(value) => Some(BoundPart::Literal(value)),
-                KeyPart::Getter(method) => {
-                    let prop = self
-                        .methods
-                        .get(&format!("{class}::{method}"))?
-                        .getter
-                        .as_ref()?;
-                    if effects.dynamic_property || effects.properties.contains(prop) {
-                        return None;
+            .map(|part| {
+                let prop = match part {
+                    KeyPart::Literal(value) => return Some(BoundPart::Literal(value)),
+                    KeyPart::Property(name) => name,
+                    KeyPart::Getter(method) => {
+                        let getter = self
+                            .methods
+                            .get(&format!("{class}::{method}"))?
+                            .getter
+                            .as_ref()?;
+                        if key.reads_directly && !getter.preserves_string {
+                            return None;
+                        }
+                        &getter.property
                     }
-                    let ctor_slot = *constructor.constructor_slots.get(prop)?;
-                    Some(BoundPart::Slot(arguments.get(ctor_slot)?.copied()?))
+                };
+                if effects.dynamic_property || effects.properties.contains(prop) {
+                    return None;
                 }
+                let binding = constructor.constructor_slots.get(prop)?;
+                if key.reads_directly && !binding.preserves_string {
+                    return None;
+                }
+                Some(BoundPart::Slot(arguments.get(binding.slot)?.copied()?))
             })
             .collect::<Option<_>>()?;
         Some(BoundKey {
@@ -875,9 +913,12 @@ impl PropertyEffects {
         self.dynamic_property |= effects.dynamic_property;
         for call in &effects.calls {
             let method = format!("{class}::{call}");
-            if seen.insert(method.clone())
-                && let Some(summary) = methods.get(&method)
-            {
+            if seen.insert(method.clone()) {
+                let Some(summary) = methods.get(&method) else {
+                    // An inherited or otherwise unresolved method can write any property.
+                    self.dynamic_property = true;
+                    return;
+                };
                 self.properties
                     .extend(summary.constructor_slots.keys().cloned());
                 self.include(class, &summary.effects, methods, seen);
@@ -1013,6 +1054,7 @@ fn literal(expression: &Expression<'_>) -> Option<String> {
 
 fn key_expression(
     expression: &Expression<'_>,
+    identity: &Identity,
     names: &ResolvedNames<'_>,
     metadata: &CodebaseMetadata,
 ) -> Option<KeyExpression> {
@@ -1039,6 +1081,7 @@ fn key_expression(
         Expression::LegacyArray(array) => &array.elements,
         _ => return None,
     };
+    let class = identity.name.rsplit_once("::")?.0.as_bytes();
     let parts = elements
         .iter()
         .map(|element| {
@@ -1048,6 +1091,18 @@ fn key_expression(
             if let Some(text) = literal(element.value) {
                 return Some(KeyPart::Literal(text));
             }
+            if let Some(name) = property(element.value) {
+                // Mago indexes declarations with the leading '$' omitted by the selector.
+                let field = metadata.get_declaring_property(class, &[b"$", name].concat())?;
+                if field
+                    .type_declaration_metadata
+                    .as_ref()
+                    .is_some_and(|ty| !ty.type_union.has_string() && !ty.type_union.is_mixed())
+                {
+                    return None;
+                }
+                return Some(KeyPart::Property(name.to_vec()));
+            }
             let Expression::Call(Call::Method(call)) = element.value.unparenthesized() else {
                 return None;
             };
@@ -1056,6 +1111,27 @@ fn key_expression(
             }
             Some(KeyPart::Getter(method_name(&call.method)?))
         })
-        .collect::<Option<_>>()?;
-    Some(KeyExpression { delimiter, parts })
+        .collect::<Option<Vec<_>>>()?;
+    let reads_directly = parts
+        .iter()
+        .any(|part| matches!(part, KeyPart::Property(_)));
+    if reads_directly {
+        // Accessing a different field during construction can change the key.
+        let fields = &metadata.get_class_like(class)?.declaring_property_ids;
+        if fields.keys().any(|name| {
+            metadata
+                .get_declaring_property(class, name.as_bytes())
+                .is_none_or(|field| !field.hooks.is_empty())
+        }) || [b"__get", b"__set"]
+            .iter()
+            .any(|method| metadata.method_exists(class, *method))
+        {
+            return None;
+        }
+    }
+    Some(KeyExpression {
+        delimiter,
+        parts,
+        reads_directly,
+    })
 }
