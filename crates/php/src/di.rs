@@ -432,7 +432,7 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
             return;
         };
         let readonly = class.modifiers.iter().any(Modifier::is_readonly);
-        let properties: BTreeMap<_, _> = constructor
+        let mut properties: BTreeMap<_, _> = constructor
             .parameter_list
             .parameters
             .iter()
@@ -452,6 +452,9 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
                 Some((parameter.variable.name.strip_prefix(b"$")?, concrete))
             })
             .collect();
+        if let MethodBody::Concrete(body) = &constructor.body {
+            self.explicit_bindings(class, constructor, body, &owner, readonly, &mut properties);
+        }
         if properties.is_empty() {
             return;
         }
@@ -469,6 +472,369 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Classes<'a, '_, 'a
     }
 }
 
+impl<'a, 'arena> Classes<'a, '_, 'arena> {
+    fn explicit_bindings(
+        &self,
+        class: &Class<'arena>,
+        constructor: &Method<'arena>,
+        body: &Block<'arena>,
+        owner: &[u8],
+        readonly: bool,
+        properties: &mut BTreeMap<&'arena [u8], Binding<'a>>,
+    ) {
+        let mut scan = ConstructorScan {
+            names: self.names,
+            inputs: &constructor.parameter_list,
+            parameters: BTreeSet::new(),
+            fields: BTreeMap::new(),
+        };
+        let mut candidates = BTreeMap::new();
+        let supplied = self
+            .bindings
+            .metadata
+            .get_class_like(owner)
+            .into_iter()
+            .flat_map(|class| {
+                std::iter::once(class.name).chain(self.bindings.metadata.get_all_descendants(owner))
+            })
+            .filter_map(|name| self.bindings.bindings.get(name.as_ref()))
+            .flatten()
+            .filter_map(|binding| binding.slots.as_ref().map(Vec::len))
+            .max()
+            .unwrap_or_default();
+        let overridable = !class.modifiers.iter().any(Modifier::is_final)
+            && self
+                .bindings
+                .metadata
+                .get_all_descendants(owner)
+                .into_iter()
+                .any(|child| self.bindings.bindings.contains_key(child.as_ref()));
+        for member in &class.members {
+            let ClassLikeMember::Property(Property::Plain(property)) = member else {
+                continue;
+            };
+            // An inherited non-private property can have a setter in a subclass.
+            let private = property.modifiers.iter().any(Modifier::is_private);
+            if (!private && overridable && !property.modifiers.iter().any(Modifier::is_final))
+                || property.modifiers.iter().any(Modifier::is_static)
+            {
+                continue;
+            }
+            for item in &property.items {
+                let Some(name) = item.variable().name.strip_prefix(b"$") else {
+                    continue;
+                };
+                let hint = match &property.hint {
+                    Some(Hint::Nullable(nullable)) => Some(nullable.hint),
+                    hint => hint.as_ref(),
+                };
+                scan.fields.insert(name, hint);
+                if private
+                    && (readonly || property.modifiers.iter().any(Modifier::is_readonly))
+                    && let Some(Hint::Identifier(hint)) = hint
+                {
+                    candidates.insert(name, hint);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut sources = Sources::default();
+        for (slot, parameter) in constructor.parameter_list.parameters.iter().enumerate() {
+            // Promotion runs before the body. An overridable setter can initialize
+            // the explicit field and call methods even if construction later fails.
+            let hint = match &parameter.hint {
+                Some(Hint::Nullable(inner)) => Some(inner.hint),
+                hint => hint.as_ref(),
+            };
+            // Console keeps service references but erases scalar argument types.
+            // Weak coercion can call application code before the body runs.
+            if (slot < supplied
+                && matches!(
+                    hint,
+                    Some(Hint::String(_) | Hint::Integer(_) | Hint::Union(_))
+                ))
+                || parameter.hooks.is_some()
+                || parameter.default_value.as_ref().is_some_and(|default| {
+                    !simple_default(class, default.value, parameter.hint.as_ref())
+                })
+                || (overridable
+                    && parameter.is_promoted_property()
+                    && !parameter.modifiers.iter().any(Modifier::is_private))
+            {
+                return;
+            }
+            scan.parameters.insert(parameter.variable.name);
+            if parameter.ampersand.is_some() {
+                continue;
+            }
+            if parameter.ellipsis.is_none() {
+                sources.locals.insert(parameter.variable.name, slot);
+            }
+            if parameter.is_promoted_property()
+                && let Some(name) = parameter.variable.name.strip_prefix(b"$")
+            {
+                scan.fields.insert(name, parameter.hint.as_ref());
+                sources.fields.insert(name, Some(slot));
+            }
+        }
+        // Keep proven initializations before the first unknown effect.
+        let _ = scan.visit(body.statements.as_slice(), &mut sources);
+        for (name, hint) in candidates {
+            if let Some(Some(slot)) = sources.fields.get(name)
+                && let Some(interface) = self.names.resolve(hint)
+                && let Some(binding) =
+                    self.bindings
+                        .concrete(owner, &interface.to_ascii_lowercase(), *slot)
+            {
+                properties.insert(name, binding);
+            }
+        }
+    }
+}
+
+// A constant expression may still autoload a class or invoke an error handler.
+fn simple_default(class: &Class<'_>, value: &Expression<'_>, hint: Option<&Hint<'_>>) -> bool {
+    let hint = match hint {
+        Some(Hint::Nullable(inner)) => Some(inner.hint),
+        other => other,
+    };
+    match value.unparenthesized() {
+        Expression::Literal(literal) => matches!(
+            (hint, literal),
+            (None | Some(Hint::Mixed(_)), _)
+                | (_, Literal::Null(_))
+                | (Some(Hint::Integer(_)), Literal::Integer(_))
+                | (
+                    Some(Hint::Float(_)),
+                    Literal::Integer(_) | Literal::Float(_)
+                )
+                | (Some(Hint::String(_)), Literal::String(_))
+                | (Some(Hint::Bool(_)), Literal::True(_) | Literal::False(_))
+        ),
+        Expression::MagicConstant(_) => !matches!(hint, Some(Hint::Integer(_) | Hint::Union(_))),
+        Expression::Array(array) => array.elements.iter().all(|item| match item {
+            ArrayElement::KeyValue(pair) => {
+                matches!(
+                    pair.key.unparenthesized(),
+                    Expression::Literal(Literal::Integer(_) | Literal::String(_))
+                ) && simple_default(class, pair.value, None)
+            }
+            ArrayElement::Value(element) => simple_default(class, element.value, None),
+            _ => false,
+        }),
+        Expression::Access(Access::ClassConstant(access))
+            if matches!(access.class, Expression::Self_(_)) =>
+        {
+            let ClassLikeConstantSelector::Identifier(name) = &access.constant else {
+                return false;
+            };
+            class.members.iter().any(|member| matches!(member, ClassLikeMember::Constant(decl)
+                if decl.items.iter().any(|item| item.name.value == name.value && item.value.unparenthesized().is_literal() && simple_default(class, item.value, hint) && simple_default(class, item.value, decl.hint.as_ref()))))
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Default)]
+struct Sources<'arena> {
+    locals: BTreeMap<&'arena [u8], usize>,
+    // An entry without a slot prevents a later write from claiming a unique source.
+    fields: BTreeMap<&'arena [u8], Option<usize>>,
+}
+
+impl Sources<'_> {
+    fn merge(&mut self, other: Self) {
+        self.locals
+            .retain(|name, slot| other.locals.get(name) == Some(slot));
+        for (name, slot) in &mut self.fields {
+            if other.fields.get(name) != Some(slot) {
+                *slot = None;
+            }
+        }
+        for name in other.fields.into_keys() {
+            self.fields.entry(name).or_default();
+        }
+    }
+}
+
+struct ConstructorScan<'a, 'arena> {
+    inputs: &'a FunctionLikeParameterList<'arena>,
+    names: &'a ResolvedNames<'arena>,
+    parameters: BTreeSet<&'arena [u8]>,
+    fields: BTreeMap<&'arena [u8], Option<&'a Hint<'arena>>>,
+}
+
+enum Flow {
+    Continue,
+    Throw,
+}
+
+impl<'arena> ConstructorScan<'_, 'arena> {
+    fn visit(
+        &self,
+        statements: &[Statement<'arena>],
+        sources: &mut Sources<'arena>,
+    ) -> Option<Flow> {
+        for statement in statements {
+            match statement {
+                Statement::Noop(_) => {}
+                Statement::Block(block) => {
+                    if let Flow::Throw = self.visit(block.statements.as_slice(), sources)? {
+                        return Some(Flow::Throw);
+                    }
+                }
+                Statement::If(branch)
+                    if guard_condition(branch.condition, sources)
+                        && !branch.body.has_else_if_clauses() =>
+                {
+                    // Publish only evidence shared by both arms. A failed scan in
+                    // either arm must leave the outer prefix untouched.
+                    let mut yes = sources.clone();
+                    let mut no = sources.clone();
+                    let yes_flow = self.visit(branch.body.statements(), &mut yes)?;
+                    let no_flow = match branch.body.else_statements() {
+                        Some(otherwise) => self.visit(otherwise, &mut no)?,
+                        None => Flow::Continue,
+                    };
+                    *sources = match (yes_flow, no_flow) {
+                        (Flow::Throw, Flow::Throw) => return Some(Flow::Throw),
+                        (Flow::Throw, Flow::Continue) => no,
+                        (Flow::Continue, Flow::Throw) => yes,
+                        (Flow::Continue, Flow::Continue) => {
+                            yes.merge(no);
+                            yes
+                        }
+                    };
+                }
+                Statement::Expression(statement) => match statement.expression.unparenthesized() {
+                    Expression::Throw(rejection)
+                        if self.simple_rejection(rejection.exception, sources) =>
+                    {
+                        return Some(Flow::Throw);
+                    }
+                    Expression::Assignment(copy) if copy.operator.is_assign() => {
+                        self.assign(copy, sources)?
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(Flow::Continue)
+    }
+
+    fn simple_rejection(&self, exception: &Expression<'arena>, sources: &Sources<'arena>) -> bool {
+        if let Some(name) = variable(exception) {
+            return sources.locals.contains_key(name);
+        }
+        let Expression::Instantiation(new) = exception.unparenthesized() else {
+            return false;
+        };
+        let Expression::Identifier(class) = new.class else {
+            return false;
+        };
+        // A user-defined exception constructor can call back into the consumer.
+        let Some(name) = self.names.resolve(class) else {
+            return false;
+        };
+        if !matches!(
+            name.to_ascii_lowercase().as_slice(),
+            b"exception"
+                | b"invalidargumentexception"
+                | b"logicexception"
+                | b"runtimeexception"
+                | b"unexpectedvalueexception"
+        ) {
+            return false;
+        }
+        new.argument_list.as_ref().is_none_or(|args| {
+            args.arguments.iter().enumerate().all(|(position, arg)| {
+                let Argument::Positional(arg) = arg else {
+                    return false;
+                };
+                arg.ellipsis.is_none()
+                    && matches!(
+                        (position, arg.value.unparenthesized()),
+                        (0, Expression::Literal(Literal::String(_)))
+                            | (1, Expression::Literal(Literal::Integer(_)))
+                            | (2, Expression::Literal(Literal::Null(_)))
+                    )
+            })
+        })
+    }
+
+    fn assign(&self, copy: &Assignment<'arena>, sources: &mut Sources<'arena>) -> Option<()> {
+        let slot = if let Some(input) = variable(copy.rhs) {
+            Some(*sources.locals.get(input)?)
+        } else if let Some(field) = this_property(copy.rhs) {
+            Some((*sources.fields.get(field)?)?)
+        } else if copy.rhs.unparenthesized().is_literal() {
+            None
+        } else {
+            return None;
+        };
+        if let Some(local) = variable(copy.lhs) {
+            // Replacing a parameter can release the last reference to an object
+            // and run a destructor. Superglobals can change outside local scope.
+            if self.parameters.contains(local)
+                || matches!(
+                    local,
+                    b"$this"
+                        | b"$GLOBALS"
+                        | b"$_SESSION"
+                        | b"$_GET"
+                        | b"$_POST"
+                        | b"$_COOKIE"
+                        | b"$_SERVER"
+                        | b"$_ENV"
+                        | b"$_FILES"
+                        | b"$_REQUEST"
+                )
+            {
+                return None;
+            }
+            if let Some(slot) = slot {
+                sources.locals.insert(local, slot);
+            } else {
+                sources.locals.remove(local);
+            }
+        } else {
+            let name = this_property(copy.lhs)?;
+            let hint = match self.fields.get(name)? {
+                Some(Hint::Nullable(nullable)) => Some(nullable.hint),
+                hint => *hint,
+            };
+            // Coercion can invoke __toString or a user error handler.
+            match (hint, copy.rhs.unparenthesized()) {
+                (Some(Hint::String(_)), Expression::Literal(Literal::String(_)))
+                | (Some(Hint::Integer(_)), Expression::Literal(Literal::Integer(_))) => {}
+                (Some(Hint::String(_) | Hint::Integer(_)), _) => {
+                    let source = self.inputs.parameters[slot?].hint.as_ref();
+                    if !matches!(
+                        (hint, source),
+                        (Some(Hint::String(_)), Some(Hint::String(_)))
+                            | (Some(Hint::Integer(_)), Some(Hint::Integer(_)))
+                    ) {
+                        return None;
+                    }
+                }
+                (Some(Hint::Union(_)), _) => return None,
+                _ => {}
+            }
+            // A replacement can release the previous object. A self-copy is safe.
+            if let Some(previous) = sources.fields.insert(name, slot)
+                && (slot.is_none() || previous != slot)
+            {
+                sources.fields.insert(name, None);
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
 struct Reads<'w, 'a, 'arena> {
     properties: &'w BTreeMap<&'arena [u8], Binding<'a>>,
 }
@@ -479,16 +845,10 @@ impl<'a> Reads<'_, 'a, '_> {
             return;
         };
         let read = read.unparenthesized();
-        let Expression::Access(Access::Property(property)) = read else {
+        let Some(name) = this_property(read) else {
             return;
         };
-        if variable(property.object) != Some(b"$this") {
-            return;
-        }
-        let ClassLikeMemberSelector::Identifier(name) = &property.property else {
-            return;
-        };
-        if let Some(&binding) = self.properties.get(name.value) {
+        if let Some(&binding) = self.properties.get(name) {
             sites.0.insert(
                 call.span().to_offset_tuple(),
                 Site {
@@ -539,6 +899,37 @@ impl<'ast, 'arena, 'a> MutWalker<'ast, 'arena, Sites<'a>> for Reads<'_, 'a, 'are
             self.walk_partial_argument_list(arguments, sites);
         }
     }
+}
+
+fn guard_condition(expression: &Expression<'_>, sources: &Sources<'_>) -> bool {
+    match expression.unparenthesized() {
+        Expression::Variable(Variable::Direct(var)) => sources.locals.contains_key(var.name),
+        Expression::Literal(_) | Expression::Identifier(_) => true,
+        Expression::UnaryPrefix(unary) => {
+            matches!(unary.operator, UnaryPrefixOperator::Not(_))
+                && guard_condition(unary.operand, sources)
+        }
+        Expression::Binary(binary) => {
+            (matches!(
+                binary.operator,
+                BinaryOperator::Identical(_) | BinaryOperator::NotIdentical(_)
+            ) || binary.operator.is_logical()
+                || matches!(binary.operator, BinaryOperator::Instanceof(_)))
+                && guard_condition(binary.lhs, sources)
+                && guard_condition(binary.rhs, sources)
+        }
+        _ => false,
+    }
+}
+
+fn this_property<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
+    let Expression::Access(Access::Property(property)) = expression.unparenthesized() else {
+        return None;
+    };
+    let ClassLikeMemberSelector::Identifier(name) = &property.property else {
+        return None;
+    };
+    (variable(property.object) == Some(b"$this")).then_some(name.value)
 }
 
 fn variable<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {

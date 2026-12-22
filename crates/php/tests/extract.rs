@@ -644,6 +644,202 @@ readonly class Consumer {
     }
     public function callable(): void { $callable = $this->operation->run(...); }
 }
+readonly class ExplicitConsumer {
+    private Operation $service, $copy;
+    public function __construct(Operation $input) {
+        $this->service = $input;
+        $local = $input;
+        $this->copy = $local;
+    }
+    public function direct(): void { $this->service->run(); }
+    public function local(): void { $local = $this->copy; $local->run(); }
+}
+final class MixedConsumer {
+    private const DEFAULT_LIMIT = 10;
+    public int $counter;
+    private string $description;
+    private bool $enabled = false;
+    private ?Operation $label = null;
+    private readonly Operation $service;
+    public function __construct(?Operation $input, private Configured $other, int $limit = self::DEFAULT_LIMIT, string $description = 'default') {
+        $this->description = $description;
+        if ($input === null) { throw new \InvalidArgumentException(); } else { $valid = $input; }
+        if (!$other): throw new \InvalidArgumentException(); endif;
+        $this->counter = 1;
+        if ($other) { $this->enabled = true; }
+        $label = $other;
+        $this->label = $label;
+        $this->other = $other;
+        if ($other) { $copy = $valid; } else { $copy = $input; }
+        { $this->service = $copy; }
+    }
+    public function direct(): void { $this->service->run(); }
+}
+class CopiedConsumer {
+    private readonly Operation $service;
+    public function __construct(private readonly Operation $input) { $this->service = $this->input; }
+    public function direct(): void { $this->service->run(); }
+}
+class UnknownConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input) {
+        if ($undefined) {}
+        $this->service = $input;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class CustomRejection extends \RuntimeException {}
+class ThrowingConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, bool $reject) {
+        if ($reject) { throw new CustomRejection(); }
+        $this->service = $input;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class NullableConsumer {
+    private readonly ?Operation $service;
+    public function __construct(Operation $input) { $this->service = $input; }
+    public function direct(): void {
+        if ($this->service !== null) { $this->service->run(); }
+    }
+}
+class CoercingConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, bool $reject) {
+        if ($reject) { throw new \LogicException("fail", 1.5); }
+        $this->service = $input;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class ScalarConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, int $count) { $this->service = $input; }
+    public function run(): void { $this->service->run(); }
+}
+class CoercedDefaultConsumer {
+    private const LIMIT = 1.5;
+    private readonly Operation $service;
+    public function __construct(Operation $input, int $limit = self::LIMIT) {
+        $this->service = $input;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class ExternalConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, bool $flag = ExternalDefaults::FLAG) {
+        $this->service = $input;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class DefaultConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, Initializer $initializer = new Initializer()) {
+        $this->service = $input;
+    }
+    public function fallback(): void {
+        $this->service = new Competing();
+        $this->run();
+    }
+    private function run(): void { $this->service->run(); }
+}
+class Initializer {
+    public function __construct() {
+        debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT)[1]['object']->fallback();
+    }
+}
+class ReleaseConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, Release $release) {
+        $release = null;
+        $this->service = $input;
+    }
+    public function fallback(): void {
+        $this->service = new Competing();
+        $this->run();
+    }
+    private function run(): void { $this->service->run(); }
+}
+class Release {
+    public function __destruct() {
+        debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT)[1]['object']->fallback();
+    }
+}
+class HookConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, private Operation $other {
+        set {
+            $this->other = $value;
+            $this->service = $value;
+            $this->run();
+        }
+    }) { $this->service = $input; }
+    private function run(): void { $this->service->run(); }
+}
+class StringConsumer {
+    private string $label;
+    private readonly Operation $service;
+    public function __construct(Operation $input) {
+        $this->label = $this;
+        $this->service = $input;
+    }
+    public function __toString(): string {
+        $this->service = new Competing();
+        $this->run();
+        throw new \InvalidArgumentException();
+    }
+    private function run(): void { $this->service->run(); }
+}
+class RejectingConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, Operation $fallback, bool $reject) {
+        if ($reject) { throw $this->rejection($fallback); }
+        $this->service = $input;
+    }
+    private function rejection(Operation $fallback): \InvalidArgumentException {
+        $this->service = $fallback;
+        $this->service->run();
+        return new \InvalidArgumentException();
+    }
+}
+class ReferenceConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input, Operation $other, Operation &$a, Operation &$b) {
+        $a = $input;
+        $b = $other;
+        $this->service = $a;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class GlobalConsumer {
+    private readonly Operation $service;
+    public function __construct(Operation $input) {
+        $_GET = $input;
+        $this->service = $_GET;
+    }
+    public function run(): void { $this->service->run(); }
+}
+class UnsafeConsumer {
+    private Operation $mutable;
+    private readonly Operation $changed;
+    private readonly Operation $conditional;
+    private readonly Operation $replaced;
+    public function __construct(Operation $input, Configured $other, Operation $unwired) {
+        $this->mutable = $input;
+        $temp = $input;
+        $temp = $unwired;
+        $this->changed = $temp;
+        if ($input instanceof Competing) { $this->conditional = $input; }
+        if ($other) { $input = $unwired; }
+        $this->replaced = $input;
+    }
+    public function run(): void {
+        $this->mutable->run();
+        $this->changed->run();
+        $this->conditional->run();
+        $this->replaced->run();
+    }
+}
 readonly class ClonedConsumer {
     public function __clone(): void {
         $this->replace();
@@ -731,6 +927,24 @@ trait InnerCloneTrait {
         };
         let bindings = [
             "\\DEMO\\Consumer",
+            "Demo\\ExplicitConsumer",
+            "Demo\\MixedConsumer",
+            "Demo\\CopiedConsumer",
+            "Demo\\UnknownConsumer",
+            "Demo\\ThrowingConsumer",
+            "Demo\\CoercingConsumer",
+            "Demo\\ScalarConsumer",
+            "Demo\\CoercedDefaultConsumer",
+            "Demo\\ExternalConsumer",
+            "Demo\\DefaultConsumer",
+            "Demo\\NullableConsumer",
+            "Demo\\ReleaseConsumer",
+            "Demo\\HookConsumer",
+            "Demo\\StringConsumer",
+            "Demo\\RejectingConsumer",
+            "Demo\\ReferenceConsumer",
+            "Demo\\GlobalConsumer",
+            "Demo\\UnsafeConsumer",
             "Demo\\ClonedConsumer",
             "Demo\\InheritedClone",
             "Demo\\OverriddenClone",
@@ -742,7 +956,16 @@ trait InnerCloneTrait {
         .chain(child)
         .map(|class| ConstructorBinding {
             class: class.to_owned(),
-            slots: slots(),
+            slots: if matches!(class, "Demo\\ReleaseConsumer" | "Demo\\ScalarConsumer") {
+                Some(vec![Some(constructor_target("Demo\\Inherited")), None])
+            } else if matches!(
+                class,
+                "Demo\\DefaultConsumer" | "Demo\\ExternalConsumer" | "Demo\\CoercedDefaultConsumer"
+            ) {
+                Some(vec![Some(constructor_target("Demo\\Inherited"))])
+            } else {
+                slots()
+            },
         });
         let mut actual = extract_with_wiring(
             &project.0,
@@ -764,6 +987,16 @@ trait InnerCloneTrait {
                 }
             }
         }
+        let mut expected = expected;
+        expected.extend([
+            ("Demo\\ExplicitConsumer::direct", "Demo\\Configured::run"),
+            ("Demo\\NullableConsumer::direct", "Demo\\Configured::run"),
+            ("Demo\\CopiedConsumer::direct", "Demo\\Configured::run"),
+            ("Demo\\ExplicitConsumer::local", "Demo\\Configured::run"),
+            ("Demo\\MixedConsumer::direct", "Demo\\Configured::run"),
+        ]);
+        marked.sort();
+        expected.sort();
         assert_eq!(marked, expected);
         actual.occurrences.sort();
         assert_eq!(actual.occurrences, baseline.occurrences);

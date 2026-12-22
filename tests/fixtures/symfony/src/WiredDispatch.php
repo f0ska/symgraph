@@ -6,10 +6,14 @@ use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 
 final class WiredDispatch
 {
+    private readonly EventDispatcherInterface $separate;
+
     public function __construct(
         private readonly EventDispatcherInterface $default,
-        private readonly EventDispatcherInterface $separate,
-    ) {}
+        EventDispatcherInterface $secondary,
+    ) {
+        $this->separate = $secondary;
+    }
 
     public function direct(): void
     {

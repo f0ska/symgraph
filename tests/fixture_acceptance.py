@@ -628,8 +628,8 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertCountEqual(
             [location(fact) for fact in answer["occurrences"]],
             [("src/Processor.php", 16), ("src/Processor.php", 27),
-             ("src/WiredDispatch.php", 16), ("src/WiredDispatch.php", 18),
-             ("src/WiredDispatch.php", 24)],
+             ("src/WiredDispatch.php", 20), ("src/WiredDispatch.php", 22),
+             ("src/WiredDispatch.php", 28)],
         )
         wrapped, = [fact for fact in answer["occurrences"]
                     if fact["source"]["name"] == r"Fixture\WiredDispatch::throughWrapper"]
