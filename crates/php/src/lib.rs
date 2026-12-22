@@ -1,8 +1,11 @@
+mod arguments;
 mod di;
 mod event_origins;
 mod facts;
 mod inputs;
+mod messenger;
 mod method_references;
+mod resolution;
 mod syntax;
 mod value_origins;
 
@@ -112,6 +115,8 @@ pub fn extract_with_wiring(
     let mut evidence = Evidence::default();
     let scopes = facts::declarations(&metadata, &paths, &mut evidence);
     let mut origins = event_origins::EventOrigins::new(version);
+    let mut messenger = messenger::MessengerOrigins::default();
+    let mut signatures = BTreeMap::new();
     let plugins = PluginRegistry::with_library_providers();
     let bindings = di::Bindings::new(&metadata, wiring, clone_overrides);
     for file in application {
@@ -142,9 +147,12 @@ pub fn extract_with_wiring(
             &names,
             &metadata,
             (&editor, &artifacts, &methods),
-            &paths[&file.id],
-            scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-            (&mut evidence, &mut coverage.gaps, &mut origins),
+            (
+                &paths[&file.id],
+                scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+            ),
+            (&mut evidence, &mut coverage.gaps),
+            (&mut origins, &mut messenger, &mut signatures, version),
         );
         let sites = bindings.sites(program, &names);
         if let Some(refined_plugins) = sites.plugins() {
@@ -172,7 +180,8 @@ pub fn extract_with_wiring(
         }
     }
 
-    origins.extend(&mut evidence, &metadata);
+    messenger.extend(&mut evidence, &signatures, &metadata);
+    origins.extend(&mut evidence, &signatures);
 
     coverage
         .counts

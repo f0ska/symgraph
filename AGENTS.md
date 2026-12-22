@@ -15,3 +15,9 @@
 - Make each module’s contract clear enough for callers to use it without tracing its implementation.
 - Avoid layers that only forward calls.
 - Never split a file solely to meet a line count.
+
+## PHP analysis
+
+- Before adding or changing PHP analysis, check what the [pinned Mago version](crates/php/Cargo.toml) already provides through its APIs, analysis artifacts and hooks.
+- Reuse Mago’s results where available.
+- Limit custom analysis to confirmed gaps.

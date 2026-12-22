@@ -13,11 +13,16 @@ Graph coverage is the current priority. The [component inventory](feasibility.md
 7. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
 8. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
 
+## Planned maintenance
+
+- [ ] **Graph query decomposition** — Separate query responsibilities within `Graph::answer`.
+
 ## Implemented
 
 The [prototype specification](prototype.md) describes the supported queries and coverage limits.
 
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
+- [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
 - [x] **Symfony DI** — Resolve service definitions, aliases and dependencies from container exports.
 - [x] **EventDispatcher** — Link dispatches to listener registrations by event and dispatcher.
 - [x] **Event origins** — Trace possible dispatch origins through one PHP wrapper method.

@@ -2,30 +2,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mago_analyzer::artifacts::editor::ExpressionClasses;
+use mago_analyzer::artifacts::{
+    AnalysisArtifacts,
+    editor::{ExpressionClasses, MethodReference},
+};
 use mago_codex::{
     identifier::method::MethodIdentifier,
     metadata::{CodebaseMetadata, function_like::FunctionLikeMetadata},
     ttype::{
+        atomic::array::TArray,
         atomic::{TAtomic, object::TObject},
         comparator::{ComparisonResult, union_comparator},
         get_named_object,
         union::TUnion,
     },
 };
+use mago_names::ResolvedNames;
 use mago_php_version::PHPVersion;
 use mago_span::HasSpan;
 use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
-use super::{
-    ArgumentEffects, ArgumentTypes, ArgumentValue, BoundArguments, CallArgument, CallShape,
-    MethodSummary, Signature, UnpackedArray, constant_read_is_safe, discarded_arguments_are_safe,
-    first_arguments, visit_array_values,
-};
 use crate::{
-    facts, locator,
+    arguments::{
+        ArgumentEffects, ArgumentTypes, ArgumentValue, BoundArguments, CallArgument, CallShape,
+        Signature, UnpackedArray, argument_value_is_safe, constant_read_is_safe,
+        discarded_arguments_are_safe, metadata_signature, visit_array_values,
+    },
+    locator,
     method_references::MethodReferences,
+    resolution::method_overrides,
     syntax::{assignment_statement, instance_call, ordinary_local, statement_value, variable},
     value_origins::parameter_slot,
 };
@@ -56,7 +62,7 @@ struct MessageWrapper {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct MessageTargets {
+struct MessageTargets {
     pub classes: BTreeSet<Identity>,
     pub uncertain: bool,
 }
@@ -137,10 +143,7 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 result.uncertain |= classes.uncertain;
                 for class in classes.classes {
                     let actual = message_identity(self.metadata(), class.as_ref());
-                    let payload = if class
-                        .as_ref()
-                        .eq_ignore_ascii_case(facts::MESSENGER_ENVELOPE)
-                    {
+                    let payload = if class.as_ref().eq_ignore_ascii_case(MESSENGER_ENVELOPE) {
                         let parameter = match atomic {
                             TAtomic::Object(object) => {
                                 object.get_type_parameters().and_then(|p| p.first())
@@ -235,7 +238,7 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
             if input.unresolved_operation {
                 return unresolved();
             }
-            let Some(envelope) = self.metadata().get_class_like(facts::MESSENGER_ENVELOPE) else {
+            let Some(envelope) = self.metadata().get_class_like(MESSENGER_ENVELOPE) else {
                 return unresolved();
             };
             return MessageArgument {
@@ -276,7 +279,7 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 .actual
                 .name
                 .as_bytes()
-                .eq_ignore_ascii_case(facts::MESSENGER_ENVELOPE)
+                .eq_ignore_ascii_case(MESSENGER_ENVELOPE)
             {
                 alternative.payload = MessageTargets::unresolved();
                 escaped = true;
@@ -294,7 +297,10 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
         method: MethodIdentifier,
         args: &ArgumentList<'arena>,
     ) -> Option<Vec<Option<ArgumentValue<'arena>>>> {
-        let signature = facts::messenger_signature(self.metadata(), &method, self.version)?;
+        let signature = metadata_signature(
+            &self.metadata().get_method_by_id(&method)?.parameters,
+            self.version,
+        )?;
         let (prefix, shape) = if signature.names.is_empty() && signature.variadic {
             CallShape::decompose(
                 args,
@@ -329,7 +335,7 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                             .get(operand)
                             .filter(|ty| !ty.possibly_undefined())
                             .and_then(TUnion::get_single_array)
-                            .and_then(super::TArray::get_value_type)
+                            .and_then(TArray::get_value_type)
                             .zip(
                                 self.metadata()
                                     .get_method_by_id(&method)
@@ -372,7 +378,7 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
         Option<&'expr ArgumentList<'arena>>,
         Option<&'arena Expression<'arena>>,
     )> {
-        let envelope = facts::MESSENGER_ENVELOPE;
+        let envelope = MESSENGER_ENVELOPE;
         let (_, names, metadata) = self.types.scope?;
         let is_envelope = |class: &Expression<'arena>| {
             matches!(class.unparenthesized(), Expression::Identifier(name)
@@ -475,7 +481,56 @@ fn visit_method_inputs<'arena>(
 }
 
 impl MessengerOrigins {
-    pub(super) fn payload<'arena>(
+    pub(super) fn dispatch_targets<'arena>(
+        &self,
+        site: Locator,
+        args: &ArgumentList<'arena>,
+        version: PHPVersion,
+        (artifacts, names, metadata, methods): (
+            &AnalysisArtifacts,
+            &ResolvedNames<'arena>,
+            &CodebaseMetadata,
+            &MethodReferences<'_>,
+        ),
+        references: &[&MethodReference],
+    ) -> Option<(Vec<Target>, bool)> {
+        let declarations: BTreeSet<_> = references
+            .iter()
+            .filter(|reference| messenger_contract(metadata, reference))
+            .map(|reference| reference.method)
+            .collect();
+        if declarations.is_empty() {
+            return None;
+        }
+        let signatures = declarations.iter().map(|method| {
+            metadata_signature(&metadata.get_method_by_id(method)?.parameters, version)
+        });
+        let payload = self.payload(
+            site,
+            args,
+            version,
+            ArgumentTypes {
+                artifacts,
+                scope: Some((b"", names, metadata)),
+            },
+            methods,
+            signatures,
+        );
+        let targets: Vec<_> = payload
+            .classes
+            .into_iter()
+            .map(|identity| Target {
+                identity,
+                resolution: Resolution::Possible,
+                role: None,
+                di_supported: false,
+            })
+            .collect();
+        let partially_resolved = payload.uncertain && !targets.is_empty();
+        Some((targets, partially_resolved))
+    }
+
+    fn payload<'arena>(
         &self,
         site: Locator,
         args: &ArgumentList<'arena>,
@@ -507,10 +562,21 @@ impl MessengerOrigins {
         path: &str,
         call: &Call<'arena>,
         version: PHPVersion,
-        types: ArgumentTypes<'_, 'arena>,
-        methods: &MethodReferences<'_>,
+        (artifacts, names, metadata, methods): (
+            &AnalysisArtifacts,
+            &ResolvedNames<'arena>,
+            &CodebaseMetadata,
+            &MethodReferences<'_>,
+        ),
         excluded_overrides: BTreeSet<Identity>,
     ) {
+        if matches!(call, Call::Function(_)) {
+            return;
+        }
+        let types = ArgumentTypes {
+            artifacts,
+            scope: Some((b"", names, metadata)),
+        };
         let site = locator(path, call.span());
         let empty = BTreeMap::new();
         let locals = self.locals_at_call.get(&site).unwrap_or(&empty);
@@ -582,12 +648,26 @@ impl MessengerOrigins {
         method: &Method<'arena>,
         path: &str,
         version: PHPVersion,
-        types: ArgumentTypes<'_, 'arena>,
-        (metadata, methods): (&CodebaseMetadata, &MethodReferences<'_>),
+        (artifacts, names, metadata, methods): (
+            &AnalysisArtifacts,
+            &ResolvedNames<'arena>,
+            &CodebaseMetadata,
+            &MethodReferences<'_>,
+        ),
     ) {
         let MethodBody::Concrete(body) = &method.body else {
             return;
         };
+        let scope = identity
+            .name
+            .rsplit_once("::")
+            .map(|(owner, _)| (owner.as_bytes(), names, metadata));
+        let method_metadata =
+            scope.and_then(|(owner, _, metadata)| metadata.get_method(owner, method.name.value));
+        if !method_metadata.is_some_and(|method| !method.flags.has_yield()) {
+            return;
+        }
+        let types = ArgumentTypes { artifacts, scope };
         let resolver = PayloadResolver {
             types,
             methods,
@@ -650,13 +730,16 @@ impl MessengerOrigins {
                 let references = methods.at(call.span().to_offset_tuple());
                 let messenger = references
                     .iter()
-                    .filter(|reference| facts::messenger_contract(metadata, reference));
+                    .filter(|reference| messenger_contract(metadata, reference));
                 let candidates = first_arguments(
                     call.get_argument_list(),
                     version,
                     types.artifacts,
                     messenger.map(|reference| {
-                        facts::messenger_signature(metadata, &reference.method, version)
+                        metadata_signature(
+                            &metadata.get_method_by_id(&reference.method)?.parameters,
+                            version,
+                        )
                     }),
                 );
                 if !candidates.iter().any(Option::is_some) {
@@ -685,7 +768,7 @@ impl MessengerOrigins {
                     !reference.magic
                         && !reference.uncertain
                         && std::iter::once(reference.method)
-                            .chain(facts::method_overrides(metadata, reference, receiver))
+                            .chain(method_overrides(metadata, reference, receiver))
                             .all(|method| {
                                 metadata.get_method_by_id(&method).is_some_and(|method| {
                                     method
@@ -756,7 +839,7 @@ impl MessengerOrigins {
     pub(super) fn extend(
         &self,
         evidence: &mut Evidence,
-        methods: &BTreeMap<String, MethodSummary>,
+        signatures: &BTreeMap<String, Signature>,
         metadata: &CodebaseMetadata,
     ) {
         let direct: BTreeMap<_, _> = evidence
@@ -783,7 +866,7 @@ impl MessengerOrigins {
                 let Some(wrappers) = self.wrappers.get(&key) else {
                     continue;
                 };
-                let signature = &methods[&key].signature;
+                let signature = &signatures[&key];
                 let Some(bound) = call_arguments
                     .shape
                     .bind(&call_arguments.positional, signature)
@@ -994,7 +1077,41 @@ fn preserved_effects<'arena>(
         && new.argument_list.as_ref().is_none_or(|args| {
             args.arguments
                 .iter()
-                .all(|argument| super::argument_value_is_safe(argument.value(), types))
+                .all(|argument| argument_value_is_safe(argument.value(), types))
         });
     safe.then_some(effects)
+}
+
+pub(super) const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
+
+pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
+    !reference.magic
+        && reference.declaration.is_some()
+        && reference.method.get_method_name().as_ref() == b"dispatch"
+        && metadata.is_instance_of(
+            reference.receiver_class.as_ref(),
+            b"Symfony\\Component\\Messenger\\MessageBusInterface",
+        )
+}
+
+fn first_arguments<'arena>(
+    arguments: &ArgumentList<'arena>,
+    version: PHPVersion,
+    artifacts: &AnalysisArtifacts,
+    signatures: impl IntoIterator<Item = Option<Signature>>,
+) -> Vec<Option<ArgumentValue<'arena>>> {
+    let types = ArgumentTypes::new(artifacts);
+    let Some((prefix, shape)) = CallShape::known_arguments(arguments, version, types) else {
+        return vec![None];
+    };
+    signatures
+        .into_iter()
+        .map(|signature| {
+            let bound = shape.bind(&prefix, &signature?)?;
+            if !discarded_arguments_are_safe(arguments, &bound.explicit, types) {
+                return None;
+            }
+            bound.explicit.first()?.cloned()
+        })
+        .collect()
 }

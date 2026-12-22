@@ -132,8 +132,8 @@ impl Sites<'_> {
             }
             if occurrence.relation == Relation::DispatchesMessage {
                 if let Some(id) = site.binding.bus
-                    && super::facts::messenger_contract(metadata, original)
-                    && super::facts::messenger_contract(metadata, hooked)
+                    && super::messenger::messenger_contract(metadata, original)
+                    && super::messenger::messenger_contract(metadata, hooked)
                 {
                     occurrence.details.bus = Some(id.to_owned());
                     confirmed_buses.insert(span, id);
@@ -142,8 +142,8 @@ impl Sites<'_> {
             }
             if occurrence.relation == Relation::Dispatches {
                 if let Some((id, separate)) = site.binding.dispatcher
-                    && super::facts::dispatcher_contract(metadata, original)
-                    && super::facts::dispatcher_contract(metadata, hooked)
+                    && super::event_origins::dispatcher_contract(metadata, original)
+                    && super::event_origins::dispatcher_contract(metadata, hooked)
                 {
                     occurrence.details.dispatcher = Some(id.to_owned());
                     occurrence.details.separate_dispatcher = separate;

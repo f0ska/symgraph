@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_analyzer::artifacts::AnalysisArtifacts;
-use mago_analyzer::artifacts::editor::{EditorFileData, MethodReference};
+use mago_analyzer::artifacts::editor::EditorFileData;
 use mago_codex::{identifier::method::MethodIdentifier, metadata::CodebaseMetadata};
 use mago_database::file::FileId;
 use mago_names::ResolvedNames;
@@ -11,11 +11,12 @@ use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
 use crate::{
-    event_origins::{
-        DispatchArguments, DispatchSignature, EventOrigins, Signature, dispatch_arguments,
-    },
+    arguments::{Signature, call_strings, syntax_signature},
+    event_origins::{self, EventOrigins},
     locator,
+    messenger::MessengerOrigins,
     method_references::MethodReferences,
+    resolution::{function_candidates, is_private_method, method_overrides},
 };
 
 pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
@@ -142,6 +143,9 @@ struct FileFacts<'data, 'arena> {
     evidence: &'data mut Evidence,
     gaps: &'data mut Vec<Gap>,
     origins: &'data mut EventOrigins,
+    messenger: &'data mut MessengerOrigins,
+    signatures: &'data mut BTreeMap<String, Signature>,
+    version: mago_php_version::PHPVersion,
 }
 
 pub(crate) fn extract_file<'arena>(
@@ -149,9 +153,14 @@ pub(crate) fn extract_file<'arena>(
     names: &ResolvedNames<'arena>,
     metadata: &CodebaseMetadata,
     (editor, mut artifacts, methods): (&EditorFileData, &AnalysisArtifacts, &MethodReferences<'_>),
-    path: &str,
-    scopes: &[(Span, Span, Identity)],
-    (evidence, gaps, origins): (&mut Evidence, &mut Vec<Gap>, &mut EventOrigins),
+    (path, scopes): (&str, &[(Span, Span, Identity)]),
+    (evidence, gaps): (&mut Evidence, &mut Vec<Gap>),
+    (origins, messenger, signatures, version): (
+        &mut EventOrigins,
+        &mut MessengerOrigins,
+        &mut BTreeMap<String, Signature>,
+        mago_php_version::PHPVersion,
+    ),
 ) {
     let excluded_names = scopes
         .iter()
@@ -168,6 +177,9 @@ pub(crate) fn extract_file<'arena>(
         evidence,
         gaps,
         origins,
+        messenger,
+        signatures,
+        version,
     };
     facts.walk_program(program, &mut artifacts);
     for (start, end, name, _) in names.iter() {
@@ -295,8 +307,6 @@ impl FileFacts<'_, '_> {
         let references = self.methods.at(span.to_offset_tuple());
         let ambiguity = references.len() > 1;
         let mut targets = Vec::new();
-        let mut is_dispatch = false;
-        let mut messenger_methods = BTreeSet::new();
         let has_private_binding = instance_call.is_some()
             && references
                 .iter()
@@ -316,11 +326,7 @@ impl FileFacts<'_, '_> {
                 role: Some(Role::Declared),
                 di_supported: false,
             });
-            is_dispatch |= instance_call.is_some() && dispatcher_contract(self.metadata, reference);
             if let Some((object, _, _)) = instance_call {
-                if messenger_contract(self.metadata, reference) {
-                    messenger_methods.insert(reference.method);
-                }
                 let private_binding =
                     has_private_binding && is_private_method(self.metadata, &reference.method);
                 for method in method_overrides(self.metadata, reference, object) {
@@ -346,16 +352,33 @@ impl FileFacts<'_, '_> {
             Some(Kind::Method),
             None,
         );
-        if is_dispatch && let Some((object, args, artifacts)) = instance_call {
-            let binding = dispatch_arguments(args, self.origins.version(), artifacts, || {
-                dispatch_signature(self.metadata, references, object, self.origins.version())
-            });
-            self.dispatch(span, binding, artifacts);
-        }
-        if !messenger_methods.is_empty()
-            && let Some((_, args, artifacts)) = instance_call
-        {
-            self.dispatch_message(span, args, artifacts, messenger_methods);
+        if let Some((object, args, artifacts)) = instance_call {
+            if let Some(targets) = event_origins::dispatch_targets(
+                args,
+                self.version,
+                artifacts,
+                self.editor,
+                self.metadata,
+                references,
+                object,
+            ) {
+                self.record(
+                    Relation::Dispatches,
+                    span.to_offset_tuple(),
+                    targets,
+                    Some(Kind::Event),
+                    None,
+                );
+            }
+            if let Some((targets, partially_resolved)) = self.messenger.dispatch_targets(
+                locator(self.path, span),
+                args,
+                self.version,
+                (artifacts, self.names, self.metadata, self.methods),
+                references,
+            ) {
+                self.record_message(span, targets, partially_resolved);
+            }
         }
         override_eligibility
             .into_iter()
@@ -364,34 +387,7 @@ impl FileFacts<'_, '_> {
             .collect()
     }
 
-    fn dispatch_message(
-        &mut self,
-        span: Span,
-        args: &ArgumentList<'_>,
-        artifacts: &AnalysisArtifacts,
-        methods: BTreeSet<MethodIdentifier>,
-    ) {
-        let version = self.origins.version();
-        let signatures = methods
-            .iter()
-            .map(|method| messenger_signature(self.metadata, method, version));
-        let mut targets = Vec::new();
-        let payload = self.origins.messenger_payload(
-            self.path,
-            span,
-            args,
-            (artifacts, self.names, self.metadata, self.methods),
-            signatures,
-        );
-        for identity in payload.classes {
-            targets.push(Target {
-                identity,
-                resolution: Resolution::Possible,
-                role: None,
-                di_supported: false,
-            });
-        }
-        let partially_resolved = payload.uncertain && !targets.is_empty();
+    fn record_message(&mut self, span: Span, targets: Vec<Target>, partially_resolved: bool) {
         self.record(
             Relation::DispatchesMessage,
             span.to_offset_tuple(),
@@ -412,147 +408,6 @@ impl FileFacts<'_, '_> {
             });
         }
     }
-
-    fn dispatch(
-        &mut self,
-        span: Span,
-        binding: Option<DispatchArguments<'_>>,
-        artifacts: &AnalysisArtifacts,
-    ) {
-        let names = match binding {
-            Some((event, name)) if name.as_ref().is_none_or(|name| name.is_null(artifacts)) => {
-                event
-                    .map(|event| event.event_classes(self.editor))
-                    .unwrap_or_default()
-            }
-            Some((_, Some(name))) => name.string(artifacts).into_iter().collect(),
-            _ => Vec::new(),
-        };
-        self.record(
-            Relation::Dispatches,
-            span.to_offset_tuple(),
-            names
-                .into_iter()
-                .map(|name| Target {
-                    identity: Identity::new(Kind::Event, name),
-                    resolution: Resolution::Possible,
-                    role: None,
-                    di_supported: false,
-                })
-                .collect(),
-            Some(Kind::Event),
-            None,
-        );
-    }
-}
-
-pub(crate) fn function_candidates<'arena>(
-    names: &ResolvedNames<'arena>,
-    identifier: &Identifier<'arena>,
-) -> impl std::clone::Clone + Iterator<Item = &'arena [u8]> {
-    let raw = identifier.value();
-    let name = names.resolve(identifier).unwrap_or(raw);
-    let fallback = (!names.is_imported(identifier) && !raw.contains(&b'\\')).then_some(raw);
-    std::iter::once(name).chain(fallback)
-}
-
-fn is_private_method(metadata: &CodebaseMetadata, method: &MethodIdentifier) -> bool {
-    metadata
-        .get_method_visibility_by_id(method)
-        .is_some_and(|visibility| visibility.is_private())
-}
-
-pub(crate) fn method_overrides(
-    metadata: &CodebaseMetadata,
-    reference: &MethodReference,
-    object: &Expression<'_>,
-) -> Vec<MethodIdentifier> {
-    let receiver = reference.receiver_class;
-    if reference.static_access
-        || exact_construction(object)
-        || metadata
-            .get_class_like(receiver.as_ref())
-            .is_some_and(|class| class.flags.is_final())
-    {
-        return Vec::new();
-    }
-    let selector = reference.method.get_method_name();
-    metadata
-        .get_all_descendants(receiver.as_ref())
-        .into_iter()
-        .filter_map(|child| {
-            let declaring =
-                metadata.get_declaring_method_class(child.as_ref(), selector.as_ref())?;
-            let method = MethodIdentifier::new(declaring, selector);
-            (method != reference.method
-                && !metadata.method_is_abstract(child.as_ref(), selector.as_ref()))
-            .then_some(method)
-        })
-        .collect()
-}
-
-pub(super) fn dispatch_signature(
-    metadata: &CodebaseMetadata,
-    references: &[&MethodReference],
-    object: &Expression<'_>,
-    version: mago_php_version::PHPVersion,
-) -> Option<Vec<DispatchSignature>> {
-    if references.is_empty() {
-        return None;
-    }
-    let mut signatures = Vec::new();
-    for reference in references {
-        if reference.magic || reference.uncertain || reference.declaration.is_none() {
-            return None;
-        }
-        for method in
-            std::iter::once(reference.method).chain(method_overrides(metadata, reference, object))
-        {
-            let parameters = &metadata.get_method_by_id(&method)?.parameters;
-            let fixed: Vec<_> = parameters
-                .iter()
-                .take_while(|parameter| !parameter.flags.is_variadic())
-                .collect();
-            let names = fixed
-                .iter()
-                .map(|parameter| Some(parameter.name.0.as_ref().strip_prefix(b"$")?.to_vec()))
-                .collect::<Option<_>>()?;
-            signatures.push(DispatchSignature {
-                names,
-                event_optional: fixed
-                    .first()
-                    .is_some_and(|parameter| parameter.flags.has_default())
-                    && (version < mago_php_version::PHPVersion::PHP81
-                        || fixed.iter().all(|parameter| parameter.flags.has_default())),
-                name_defaults_to_null: fixed.get(1).is_some_and(|parameter| {
-                    parameter.flags.has_default()
-                        && parameter
-                            .default_type
-                            .as_ref()
-                            .is_some_and(|default| default.type_union.is_null())
-                }),
-            });
-        }
-    }
-    Some(signatures)
-}
-
-fn exact_construction(mut receiver: &Expression<'_>) -> bool {
-    while let Expression::Parenthesized(parenthesized) = receiver {
-        receiver = parenthesized.expression;
-    }
-    if let Expression::Instantiation(new) = receiver {
-        let mut class = new.class;
-        while let Expression::Parenthesized(parenthesized) = class {
-            class = parenthesized.expression;
-        }
-        // Late static binding and dynamic class expressions may construct subclasses.
-        return matches!(
-            class,
-            Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
-        );
-    }
-    matches!(receiver, Expression::AnonymousClass(_))
 }
 
 fn resolved(identity: Identity) -> Target {
@@ -562,62 +417,6 @@ fn resolved(identity: Identity) -> Target {
         role: None,
         di_supported: false,
     }
-}
-
-pub(super) fn messenger_signature(
-    metadata: &CodebaseMetadata,
-    method: &MethodIdentifier,
-    version: mago_php_version::PHPVersion,
-) -> Option<Signature> {
-    let parameters = &metadata.get_method_by_id(method)?.parameters;
-    let names: Vec<_> = parameters
-        .iter()
-        .take_while(|parameter| !parameter.flags.is_variadic())
-        .map(|parameter| Some(parameter.name.0.as_ref().strip_prefix(b"$")?.to_vec()))
-        .collect::<Option<_>>()?;
-    let required = parameters[..names.len()]
-        .iter()
-        .enumerate()
-        .filter(|(_, parameter)| !parameter.flags.has_default())
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let required = if version >= mago_php_version::PHPVersion::PHP81 {
-        required
-            .last()
-            .map_or_else(Vec::new, |last| (0..=*last).collect())
-    } else {
-        required
-    };
-    Some(Signature {
-        variadic: names.len() < parameters.len(),
-        names,
-        required,
-    })
-}
-
-pub(super) const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
-
-pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
-    !reference.magic
-        && reference.declaration.is_some()
-        && reference.method.get_method_name().as_ref() == b"dispatch"
-        && metadata.is_instance_of(
-            reference.receiver_class.as_ref(),
-            b"Symfony\\Component\\Messenger\\MessageBusInterface",
-        )
-}
-
-pub(super) fn dispatcher_contract(
-    metadata: &CodebaseMetadata,
-    reference: &MethodReference,
-) -> bool {
-    reference.method.get_method_name().as_ref() == b"dispatch"
-        && [
-            b"Symfony\\Contracts\\EventDispatcher\\EventDispatcherInterface".as_slice(),
-            b"Symfony\\Component\\EventDispatcher\\EventDispatcherInterface".as_slice(),
-        ]
-        .into_iter()
-        .any(|interface| metadata.is_instance_of(reference.receiver_class.as_ref(), interface))
 }
 
 impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_, 'arena> {
@@ -640,25 +439,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             ),
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         };
-        let string_value = |expression: &Expression<'_>| {
-            let value = match expression.unparenthesized() {
-                Expression::Literal(Literal::String(literal)) => literal.value,
-                _ => artifacts
-                    .get_expression_type(expression.unparenthesized())
-                    .and_then(|ty| ty.get_single_literal_string_value()),
-            };
-            value
-                .and_then(|bytes| str::from_utf8(bytes).ok())
-                .map(str::to_owned)
-        };
-        // The invocation is recorded first, before any derived dispatch edge.
-        self.evidence.occurrences[occurrence_index].call_arguments = self.origins.record_call(
+        self.messenger.record_call(
             self.path,
             call,
-            artifacts,
-            (self.names, self.metadata, self.methods, excluded_overrides),
-            string_value,
+            self.version,
+            (artifacts, self.names, self.metadata, self.methods),
+            excluded_overrides,
         );
+        let (positional, shape) = call_strings(call, self.version, artifacts);
+        self.origins
+            .record_call(locator(self.path, call.span()), shape);
+        // The invocation is recorded first, before any derived dispatch edge.
+        self.evidence.occurrences[occurrence_index].call_arguments = positional;
     }
 
     fn walk_in_method(&mut self, method: &'ast Method<'arena>, artifacts: &mut &AnalysisArtifacts) {
@@ -667,6 +459,19 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             .iter()
             .find(|(_, name, identity)| *name == method.name.span && identity.kind == Kind::Method)
         {
+            if matches!(method.body, MethodBody::Concrete(_)) {
+                self.signatures.insert(
+                    identity.name.to_ascii_lowercase(),
+                    syntax_signature(method, self.version),
+                );
+            }
+            self.messenger.record_method(
+                identity,
+                method,
+                self.path,
+                self.version,
+                (artifacts, self.names, self.metadata, self.methods),
+            );
             self.origins.record_method(
                 identity,
                 method,
