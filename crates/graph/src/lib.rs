@@ -11,6 +11,7 @@ pub enum Kind {
     Function,
     Service,
     Event,
+    Message,
     File,
 }
 
@@ -73,12 +74,15 @@ pub enum Relation {
     Calls,
     CreatedBy,
     Dispatches,
+    DispatchesMessage,
     Extends,
+    HandledBy,
     Implements,
     Injects,
     InstanceOf,
     ListenedBy,
     References,
+    RoutedTo,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -127,6 +131,16 @@ pub struct Details {
     pub dispatcher: Option<String>,
     #[serde(skip)]
     pub separate_dispatcher: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attribute_fallback: bool,
 }
 
 impl Details {
@@ -136,6 +150,11 @@ impl Details {
             && self.dispatch_path.is_empty()
             && self.factory_method.is_none()
             && self.dispatcher.is_none()
+            && self.bus.is_none()
+            && self.handler_service.is_none()
+            && self.from_transport.is_none()
+            && self.transport.is_none()
+            && !self.attribute_fallback
     }
 }
 
@@ -166,6 +185,8 @@ pub struct Gap {
     /// None means unknown. An empty list means no named incoming target.
     #[serde(skip)]
     pub possible_targets: Option<Vec<Identity>>,
+    #[serde(skip)]
+    pub bus: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -188,6 +209,7 @@ pub struct ConstructorWiring {
     pub bindings: Vec<ConstructorBinding>,
     pub default_dispatcher: Option<String>,
     pub separate_dispatchers: std::collections::BTreeSet<String>,
+    pub messenger_buses: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug)]

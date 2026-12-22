@@ -27,12 +27,16 @@ Use the same selection for queries, rebuild and daemon stop.
   symgraph references <subject>     Find uses, registrations and possible event origins
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
-  symgraph origins <callable>       Find dispatches and registrations linked by dispatcher and event key
+  symgraph origins <callable>       Find dispatches for registered listeners and message handlers
 
-Use a fully qualified PHP name, 'service:<id>' or 'event:<key>'.
+Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
 The 'event:<key>' subject selects the default dispatcher.
 Each indexed additional dispatcher costs one extra Console export per build.
-To find dispatch sites for a listener in one query, use its PHP name.
+Message references show direct dispatches across buses.
+Message dependencies show configured handlers and sender routes.
+Messenger origins require an exact message key and a confirmed matching bus.
+Messenger facts describe dispatch sites and configuration. Runtime delivery requires separate evidence.
+Use the PHP callable name to find dispatch sites for a listener or message handler.
   symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
 

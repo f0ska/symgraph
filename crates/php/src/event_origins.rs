@@ -97,10 +97,10 @@ struct Wrapper {
 }
 
 #[derive(Default)]
-struct Signature {
-    names: Vec<Vec<u8>>,
-    required: Vec<usize>,
-    variadic: bool,
+pub(super) struct Signature {
+    pub(super) names: Vec<Vec<u8>>,
+    pub(super) required: Vec<usize>,
+    pub(super) variadic: bool,
 }
 
 // Named values are build-local. The graph's callers filter still sees only the
@@ -251,14 +251,24 @@ impl<'arena> ArgumentValue<'arena> {
                 })
                 .flat_map(|row| row.classes.iter().map(ToString::to_string))
                 .collect(),
-            Self::Inferred(_, ty) => {
-                ExpressionClasses::from_union(self.source().span().to_offset_tuple(), ty)
-                    .into_iter()
-                    .flat_map(|row| row.classes.into_vec())
-                    .map(|class| class.to_string())
-                    .collect()
-            }
+            Self::Inferred(_, ty) => self
+                .classes_from_union(ty)
+                .into_iter()
+                .flat_map(|row| row.classes.into_vec())
+                .map(|class| class.to_string())
+                .collect(),
         }
+    }
+
+    pub(super) fn object_classes(
+        &self,
+        artifacts: &AnalysisArtifacts,
+    ) -> Option<ExpressionClasses> {
+        self.classes_from_union(self.ty(artifacts)?)
+    }
+
+    fn classes_from_union(&self, ty: &TUnion) -> Option<ExpressionClasses> {
+        ExpressionClasses::from_union(self.source().span().to_offset_tuple(), ty)
     }
 
     fn key_string(&self, types: ArgumentTypes<'_, 'arena>) -> Option<String> {
@@ -447,6 +457,28 @@ impl<'arena> CallShape<ArgumentValue<'arena>> {
                 .any(|argument| matches!(argument, CallArgument::UnknownSpread)))
         .then_some((prefix, shape))
     }
+}
+
+pub(super) fn first_arguments<'arena>(
+    arguments: &ArgumentList<'arena>,
+    version: PHPVersion,
+    artifacts: &AnalysisArtifacts,
+    signatures: impl IntoIterator<Item = Option<Signature>>,
+) -> Vec<Option<ArgumentValue<'arena>>> {
+    let types = ArgumentTypes::new(artifacts);
+    let Some((prefix, shape)) = CallShape::known_arguments(arguments, version, types) else {
+        return vec![None];
+    };
+    signatures
+        .into_iter()
+        .map(|signature| {
+            let bound = shape.bind(&prefix, &signature?)?;
+            if !discarded_arguments_are_safe(arguments, &bound.explicit, types) {
+                return None;
+            }
+            bound.explicit.first()?.cloned()
+        })
+        .collect()
 }
 
 pub(super) type DispatchArguments<'arena> =

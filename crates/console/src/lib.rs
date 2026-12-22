@@ -1,3 +1,4 @@
+mod messenger;
 mod wiring;
 
 use std::{
@@ -178,6 +179,7 @@ impl<'a> Collector<'a> {
         possible_targets: Option<Vec<Identity>>,
     ) {
         self.coverage.gaps.push(Gap {
+            bus: None,
             reason,
             locator: Some(self.export.locator(path)),
             owner: owner.cloned(),
@@ -312,7 +314,7 @@ fn read_containers(
     let mut hidden = ContainerRecords::parse(hidden, HIDDEN_CONTAINER)?;
     ordinary.exclude_duplicates(&hidden.ids(), false);
     hidden.exclude_duplicates(&ordinary.ids(), true);
-    let wiring = wiring::collect([&ordinary, &hidden]);
+    let wiring = wiring::collect([&ordinary, &hidden], evidence);
     read_container(
         ordinary,
         CONTAINER,
@@ -358,14 +360,14 @@ fn read_container(
             .get("arguments")
             .filter(|value| value.is_array() || value.is_object())
         {
-            visit_argument(
-                &mut facts,
-                &source,
-                &pointer(&path, "arguments"),
-                arguments,
-                false,
-            );
-        } else {
+            let path = pointer(&path, "arguments");
+            for (key, argument) in entries(arguments).into_iter().flatten() {
+                if key == "0" && messenger::is_receiver_locator(&id, record) {
+                    continue;
+                }
+                visit_argument(&mut facts, &source, &pointer(&path, &key), argument, true);
+            }
+        } else if !messenger::is_receiver_locator(&id, record) {
             facts.gap(
                 Some(&source),
                 Relation::Injects,

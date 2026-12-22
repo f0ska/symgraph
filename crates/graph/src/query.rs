@@ -13,6 +13,8 @@ struct GapScope {
     target_kind: Option<Kind>,
     possible_targets: Option<BTreeSet<Key>>,
     dispatcher: Option<String>,
+    bus: Option<String>,
+    origins_only: bool,
 }
 
 fn key(identity: &Identity) -> Key {
@@ -192,7 +194,7 @@ impl Graph {
                 Some((&occurrence.locator, occurrence.details.dispatcher.as_ref()?))
             })
             .collect();
-        let gap_scopes = coverage
+        let mut gap_scopes: BTreeSet<_> = coverage
             .iter()
             .flat_map(|source| {
                 source.gaps.iter().map(|gap| GapScope {
@@ -207,6 +209,8 @@ impl Graph {
                         None
                     },
                     producer: source.producer,
+                    bus: gap.bus.clone(),
+                    origins_only: false,
                     relation: gap.relation,
                     owner: gap.owner.as_ref().map(key),
                     target_kind: gap.target_kind.clone(),
@@ -214,7 +218,7 @@ impl Graph {
                         let mut keys = BTreeSet::new();
                         for target in targets {
                             let target = key(target);
-                            if gap.relation == Some(Relation::ListenedBy)
+                            if gap.relation.is_some_and(is_registration)
                                 && let Some(declaration) = inherited_by_receiver.get(&target)
                             {
                                 keys.insert(declaration.clone());
@@ -226,6 +230,31 @@ impl Graph {
                 })
             })
             .collect();
+        gap_scopes.extend(occurrences.iter().filter_map(|occurrence| {
+            if occurrence.producer != Producer::Php
+                || occurrence.relation != Relation::DispatchesMessage
+                || occurrence.details.bus.is_some()
+                || occurrence.targets.is_empty()
+            {
+                return None;
+            }
+            Some(GapScope {
+                producer: Producer::Php,
+                relation: Some(Relation::DispatchesMessage),
+                owner: Some(key(&occurrence.source)),
+                target_kind: Some(Kind::Message),
+                possible_targets: Some(
+                    occurrence
+                        .targets
+                        .iter()
+                        .map(|target| key(&target.identity))
+                        .collect(),
+                ),
+                dispatcher: None,
+                bus: None,
+                origins_only: true,
+            })
+        }));
         let coverage = coverage
             .into_iter()
             .map(|mut source| {
@@ -250,10 +279,18 @@ impl Graph {
 
     fn target_declaration(&self, occurrence: &Occurrence, target: &Target) -> &Declaration {
         let identity = key(&target.identity);
-        if occurrence.relation == Relation::ListenedBy
+        if is_registration(occurrence.relation)
             && let Some(declaration) = self.inherited_methods.get(&identity)
         {
             return &self.identities[declaration];
+        }
+        if target.identity.kind == Kind::Message
+            && let Some(declaration) =
+                self.identities
+                    .get(&(Kind::Class, target.identity.name.to_ascii_lowercase(), None))
+            && declaration.identity.name == target.identity.name
+        {
+            return declaration;
         }
         &self.identities[&identity]
     }
@@ -270,6 +307,17 @@ impl Graph {
             vec![(Kind::Service, name.to_owned(), None)]
         } else if let Some(name) = subject.strip_prefix("event:") {
             vec![(Kind::Event, name.to_owned(), None)]
+        } else if let Some(name) = subject.strip_prefix("message:") {
+            let exact = (Kind::Message, name.to_owned(), None);
+            if self.identities.contains_key(&exact) {
+                vec![exact]
+            } else {
+                vec![(
+                    Kind::Message,
+                    name.trim_start_matches('\\').to_owned(),
+                    None,
+                )]
+            }
         } else {
             let name = subject.trim_start_matches('\\').to_ascii_lowercase();
             [Kind::Class, Kind::Method, Kind::Function]
@@ -300,27 +348,40 @@ impl Graph {
         let matches_subject = |occurrence: &Occurrence, target: &Target| {
             &target.identity == subject
                 || (matches!(query, Query::References | Query::Origins)
-                    && occurrence.relation == Relation::ListenedBy
+                    && is_registration(occurrence.relation)
                     && &self.target_declaration(occurrence, target).identity == subject)
         };
         let mut registrations = Vec::new();
         let mut events = BTreeSet::new();
+        let mut messages = BTreeSet::new();
         if query == Query::Origins {
             for occurrence in &self.occurrences {
-                if occurrence.relation == Relation::ListenedBy
+                if is_registration(occurrence.relation)
                     && occurrence
                         .targets
                         .iter()
                         .any(|target| matches_subject(occurrence, target))
                 {
-                    events.insert(&occurrence.source);
+                    if occurrence.relation == Relation::ListenedBy {
+                        events.insert(&occurrence.source);
+                    } else if let Some(bus) = occurrence.details.bus.as_deref() {
+                        messages.insert((&occurrence.source, bus));
+                    }
                     registrations.push(occurrence);
                 }
             }
         }
         let matches_target = |occurrence: &Occurrence, target: &Target| {
             if query == Query::Origins {
-                events.contains(&target.identity)
+                match occurrence.relation {
+                    Relation::Dispatches => events.contains(&target.identity),
+                    Relation::DispatchesMessage => occurrence
+                        .details
+                        .bus
+                        .as_deref()
+                        .is_some_and(|bus| messages.contains(&(&target.identity, bus))),
+                    _ => false,
+                }
             } else {
                 matches_subject(occurrence, target)
             }
@@ -342,11 +403,7 @@ impl Graph {
                         .any(|target| matches_target(occurrence, target))
                 };
                 match query {
-                    Query::Origins => {
-                        occurrence.producer == Producer::Php
-                            && occurrence.relation == Relation::Dispatches
-                            && includes_subject()
-                    }
+                    Query::Origins => occurrence.producer == Producer::Php && includes_subject(),
                     Query::References => includes_subject(),
                     Query::Dependencies => &occurrence.source == subject,
                     Query::Callers => {
@@ -400,13 +457,29 @@ impl Graph {
             })
             .collect();
         if !registrations.is_empty() {
-            let page_events: BTreeSet<_> = matches
+            let page_targets: BTreeSet<_> = matches
                 .iter()
-                .flat_map(|item| item.targets.iter().map(|target| &target.target.identity))
+                .flat_map(|item| {
+                    item.targets
+                        .iter()
+                        .map(|target| (&target.target.identity, item.details.bus.as_deref()))
+                })
                 .collect();
-            registrations.retain(|item| page_events.contains(&item.source));
+            registrations.retain(|item| {
+                let bus = match item.relation {
+                    Relation::HandledBy => {
+                        let Some(bus) = item.details.bus.as_deref() else {
+                            return false;
+                        };
+                        Some(bus)
+                    }
+                    _ => None,
+                };
+                page_targets.contains(&(&item.source, bus))
+            });
             registrations.sort_by_key(|item| {
                 (
+                    item.relation,
                     item.targets
                         .iter()
                         .find(|target| matches_subject(item, target))
@@ -422,9 +495,14 @@ impl Graph {
             .collect();
         let subject_key = key(subject);
         let event_keys: BTreeSet<_> = events.into_iter().map(key).collect();
+        let message_keys: Vec<_> = messages
+            .into_iter()
+            .map(|(message, bus)| (key(message), bus))
+            .collect();
         let incomplete_sources = self
             .gap_scopes
             .iter()
+            .filter(|scope| query == Query::Origins || !scope.origins_only)
             .filter(|scope| {
                 matches!(query, Query::Dependencies | Query::Origins)
                     || scope
@@ -443,10 +521,17 @@ impl Graph {
                                 matches!(subject.kind, Kind::Class | Kind::Method | Kind::Function)
                             }
                             Producer::Container => {
-                                subject.kind == Kind::Service
-                                    && !(alias_only
-                                        && scope.owner.is_none()
-                                        && scope.relation == Some(Relation::Injects))
+                                if matches!(
+                                    scope.relation,
+                                    Some(Relation::HandledBy | Relation::RoutedTo)
+                                ) {
+                                    subject.kind == Kind::Message
+                                } else {
+                                    subject.kind == Kind::Service
+                                        && !(alias_only
+                                            && scope.owner.is_none()
+                                            && scope.relation == Some(Relation::Injects))
+                                }
                             }
                             Producer::EventDispatcher => subject.kind == Kind::Event,
                         }
@@ -490,9 +575,33 @@ impl Graph {
                                     .as_ref()
                                     .is_none_or(|targets| !targets.is_disjoint(&event_keys))
                         }
+                        Some(Relation::DispatchesMessage) => {
+                            scope
+                                .target_kind
+                                .as_ref()
+                                .is_none_or(|kind| *kind == Kind::Message)
+                                && message_keys.iter().any(|(message, bus)| {
+                                    scope.bus.as_deref().is_none_or(|known| known == *bus)
+                                        && scope
+                                            .possible_targets
+                                            .as_ref()
+                                            .is_none_or(|targets| targets.contains(message))
+                                })
+                        }
                         _ => false,
                     },
-                    Producer::Container => false,
+                    Producer::Container => {
+                        scope.relation == Some(Relation::HandledBy)
+                            && subject.kind == Kind::Method
+                            && scope
+                                .target_kind
+                                .as_ref()
+                                .is_none_or(|kind| kind == &subject.kind)
+                            && scope
+                                .possible_targets
+                                .as_ref()
+                                .is_none_or(|targets| targets.contains(&subject_key))
+                    }
                 },
                 Query::References => {
                     (scope.relation != Some(Relation::Dispatches)
@@ -505,7 +614,11 @@ impl Graph {
                             scope.producer == Producer::Php
                                 && matches!(
                                     subject.kind,
-                                    Kind::Class | Kind::Method | Kind::Function | Kind::Event
+                                    Kind::Class
+                                        | Kind::Method
+                                        | Kind::Function
+                                        | Kind::Event
+                                        | Kind::Message
                                 ),
                             |relation| relation_can_target(relation, &subject.kind),
                         )
@@ -578,10 +691,18 @@ impl Graph {
     }
 }
 
+fn is_registration(relation: Relation) -> bool {
+    matches!(relation, Relation::ListenedBy | Relation::HandledBy)
+}
+
 fn relation_can_target(relation: Relation, kind: &Kind) -> bool {
     match relation {
-        Relation::Aliases | Relation::CreatedBy | Relation::Injects => *kind == Kind::Service,
+        Relation::Aliases | Relation::CreatedBy | Relation::Injects | Relation::RoutedTo => {
+            *kind == Kind::Service
+        }
         Relation::Dispatches => *kind == Kind::Event,
+        Relation::DispatchesMessage => *kind == Kind::Message,
+        Relation::HandledBy => *kind == Kind::Method,
         Relation::Extends | Relation::Implements | Relation::InstanceOf => *kind == Kind::Class,
         Relation::Calls | Relation::ListenedBy => matches!(kind, Kind::Method | Kind::Function),
         Relation::References => matches!(kind, Kind::Class | Kind::Method | Kind::Function),

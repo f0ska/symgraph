@@ -5,9 +5,9 @@ use symgraph_graph::{
     ConstructorBinding, ConstructorSlot, ConstructorTarget, ConstructorWiring, ScalarKind,
 };
 
-use super::{ContainerRecords, field, php_identifier, php_name};
+use super::{ContainerRecords, Evidence, field, messenger, php_identifier, php_name};
 
-enum Service<'a> {
+pub(super) enum Service<'a> {
     Definition(&'a Value),
     Alias(&'a Value),
     Opaque,
@@ -15,6 +15,7 @@ enum Service<'a> {
 
 pub(super) fn collect(
     containers: [&ContainerRecords<'_>; 2],
+    evidence: &mut Evidence,
 ) -> (ConstructorWiring, BTreeMap<String, String>) {
     let mut ids = BTreeMap::new();
     for records in containers {
@@ -35,6 +36,7 @@ pub(super) fn collect(
                 .or_insert(service);
         }
     }
+    let messenger_buses = messenger::collect(containers, &ids, evidence);
     let locator = dispatcher_locator(&ids);
     let default = locator.and_then(|entries| default_dispatcher(&ids, entries));
     let separate_dispatchers: BTreeSet<_> = default
@@ -101,13 +103,14 @@ pub(super) fn collect(
         ConstructorWiring {
             bindings,
             default_dispatcher: default.map(|(id, _)| id.to_owned()),
+            messenger_buses,
             separate_dispatchers,
         },
         selectors,
     )
 }
 
-fn ordinary(record: &Value) -> bool {
+pub(super) fn ordinary(record: &Value) -> bool {
     ordinary_with_calls(record, &[])
 }
 
@@ -145,7 +148,7 @@ fn ordinary_with_calls(record: &Value, allowed: &[&str]) -> bool {
             })
 }
 
-type Services<'a> = BTreeMap<&'a str, Service<'a>>;
+pub(super) type Services<'a> = BTreeMap<&'a str, Service<'a>>;
 
 const DISPATCHER: &str = r"Symfony\Component\EventDispatcher\EventDispatcher";
 
@@ -159,14 +162,14 @@ fn stock_dispatcher(record: &Value) -> bool {
     field(record, "class") == Some(DISPATCHER) && dispatcher_definition(record)
 }
 
-fn reference_id(argument: &Value) -> Option<&str> {
+pub(super) fn reference_id(argument: &Value) -> Option<&str> {
     if field(argument, "type") != Some("service") || argument.as_object()?.len() != 2 {
         return None;
     }
     field(argument, "id")
 }
 
-fn resolve<'a>(id: &str, ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
+pub(super) fn resolve<'a>(id: &str, ids: &Services<'a>) -> Option<(&'a str, &'a Value)> {
     let mut visited = BTreeSet::new();
     let mut entry = ids.get_key_value(id)?;
     loop {

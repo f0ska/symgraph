@@ -616,3 +616,206 @@ fn dispatcher_wiring_requires_default_command_locator_agreement() {
         }
     }
 }
+
+#[test]
+fn compiled_messenger_tables_keep_independent_evidence_across_container_views() {
+    let bus = json!({
+        "class": r"Symfony\Component\Messenger\MessageBus",
+        "synthetic": false, "abstract": false, "lazy": false, "shared": true,
+        "arguments": [], "tags": [{"name": "messenger.bus"}],
+    });
+    let mut decorated = bus.clone();
+    decorated["decoration_stack"] = json!("bus");
+    let reference = |id: &str| json!({"type": "service", "id": id});
+    let debug_arguments = json!([{
+        "command.bus": {
+            r"App\Job": [
+                ["handler.alias", {"method": "run", "priority": 7, "from_transport": "async"}],
+                ["handler.default", []],
+                ["handler.default", {}],
+                ["handler.missing", {"method": "run"}]
+            ]
+        },
+        "query.bus": {r"App\Broken": "unusable"}
+    }]);
+    let mut ordinary = json!({
+        "definitions": {
+            "command.bus": bus,
+            "decorated.bus": decorated,
+            "console.command.messenger_debug": {
+                "class": r"Symfony\Component\Messenger\Command\DebugCommand",
+                "arguments": debug_arguments
+            },
+            "messenger.senders_locator": {
+                "class": r"Symfony\Component\Messenger\Transport\Sender\SendersLocator",
+                "arguments": [{r"App\Job": ["async", "missing"]}, reference(".senders.alias")]
+            },
+            "messenger.receiver_locator": {
+                "class": r"Symfony\Component\DependencyInjection\ServiceLocator",
+                "arguments": [{
+                    "failed/~": reference("transport.failed"),
+                    "broken": {"type": "service", "id": false}
+                }]
+            },
+            "handler.default": {"class": r"App\AutoHandler", "arguments": []},
+            "transport.async": {"class": r"App\Transport", "arguments": []},
+            "transport.failed": {"class": r"App\Transport", "arguments": []},
+            "transport.attribute": {"class": r"App\Transport", "arguments": []},
+            "unrelated": {"class": "Unrelated", "arguments": [{r"App\Unrelated": ["async"]}]},
+        },
+        "aliases": {"handler.alias": {"service": ".handler"}},
+        "services": []
+    });
+    let hidden = json!({
+        "definitions": {
+            ".handler": {"class": r"App\Handler", "arguments": []},
+            ".senders": {
+                "class": r"Symfony\Component\DependencyInjection\ServiceLocator",
+                "arguments": [{
+                    "async": reference("transport.async"),
+                    "attribute": reference("transport.attribute")
+                }]
+            }
+        },
+        "aliases": {".senders.alias": {"service": ".senders"}},
+        "services": []
+    });
+
+    for with_fallbacks in [false, true] {
+        if with_fallbacks {
+            ordinary["definitions"]["console.command.messenger_debug"]["arguments"] = json!([
+                debug_arguments[0], [], [],
+                {r"App\Job": ["attribute"], r"App\AttributeOnly": ["attribute"]}
+            ]);
+        }
+        let mut evidence = Evidence::default();
+        let (wiring, _) = read_containers(&ordinary, &hidden, &mut evidence).unwrap();
+        assert_eq!(
+            wiring.messenger_buses,
+            BTreeSet::from(["command.bus".to_owned()])
+        );
+        let occurrences = |relation| {
+            evidence
+                .occurrences
+                .iter()
+                .filter(move |fact| fact.relation == relation)
+        };
+        let handlers: Vec<_> = occurrences(Relation::HandledBy).collect();
+        assert_eq!(handlers.len(), 4);
+        assert_eq!(handlers[0].source, Identity::new(Kind::Message, r"App\Job"));
+        assert_eq!(
+            handlers[0].targets[0].identity,
+            Identity::new(Kind::Method, r"App\Handler::run")
+        );
+        assert_eq!(
+            handlers[0].details,
+            Details {
+                bus: Some("command.bus".to_owned()),
+                handler_service: Some("handler.alias".to_owned()),
+                priority: Some(7),
+                position: Some(0),
+                from_transport: Some("async".to_owned()),
+                ..Details::default()
+            }
+        );
+        for (position, handler) in handlers.iter().enumerate().take(3).skip(1) {
+            assert_eq!(
+                handler.targets[0].identity,
+                Identity::new(Kind::Method, r"App\AutoHandler::__invoke")
+            );
+            assert_eq!(handler.details.position, Some(position));
+            assert_eq!(handler.details.priority, Some(0));
+        }
+        assert!(handlers[3].targets.is_empty());
+        assert_eq!(
+            handlers[3].details.handler_service.as_deref(),
+            Some("handler.missing")
+        );
+
+        let routes: Vec<_> = occurrences(Relation::RoutedTo).collect();
+        assert_eq!(routes.len(), if with_fallbacks { 4 } else { 2 });
+        let direct = routes
+            .iter()
+            .find(|fact| fact.details.transport.as_deref() == Some("async"))
+            .unwrap();
+        assert_eq!(
+            direct.targets[0].identity,
+            Identity::new(Kind::Service, "transport.async")
+        );
+        let missing = routes
+            .iter()
+            .find(|fact| fact.details.transport.as_deref() == Some("missing"))
+            .unwrap();
+        assert!(missing.targets.is_empty());
+        assert_eq!(missing.source, Identity::new(Kind::Message, r"App\Job"));
+        let fallbacks: Vec<_> = routes
+            .iter()
+            .filter(|fact| fact.details.attribute_fallback)
+            .collect();
+        if with_fallbacks {
+            assert_eq!(
+                fallbacks
+                    .iter()
+                    .map(|fact| fact.source.clone())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    Identity::new(Kind::Message, r"App\Job"),
+                    Identity::new(Kind::Message, r"App\AttributeOnly"),
+                ])
+            );
+            assert!(fallbacks.iter().all(|fact| fact.targets[0].identity
+                == Identity::new(Kind::Service, "transport.attribute")));
+        } else {
+            assert!(fallbacks.is_empty());
+        }
+
+        let receivers: Vec<_> = occurrences(Relation::Injects)
+            .filter(|fact| {
+                fact.source == Identity::new(Kind::Service, "messenger.receiver_locator")
+            })
+            .collect();
+        assert_eq!(receivers.len(), 2);
+        let failed = receivers
+            .iter()
+            .find(|fact| fact.details.transport.as_deref() == Some("failed/~"))
+            .unwrap();
+        assert_eq!(
+            failed.targets[0].identity,
+            Identity::new(Kind::Service, "transport.failed")
+        );
+        assert_eq!(
+            failed.locator,
+            CONTAINER.locator("/definitions/messenger.receiver_locator/arguments/0/failed~1~0")
+        );
+        assert!(
+            receivers
+                .iter()
+                .any(|fact| fact.details.transport.as_deref() == Some("broken")
+                    && fact.targets.is_empty())
+        );
+
+        let messenger = evidence
+            .coverage
+            .iter()
+            .find(|coverage| coverage.roots == ["compiled Messenger configuration"])
+            .unwrap();
+        assert_eq!(messenger.gaps.len(), 4);
+        assert!(
+            messenger
+                .gaps
+                .iter()
+                .any(|gap| gap.relation == Some(Relation::HandledBy)
+                    && gap.owner == Some(Identity::new(Kind::Message, r"App\Broken"))
+                    && gap.bus.as_deref() == Some("query.bus"))
+        );
+    }
+
+    let mut evidence = Evidence::default();
+    read_containers(&empty_container(), &empty_container(), &mut evidence).unwrap();
+    assert!(
+        evidence
+            .coverage
+            .iter()
+            .all(|coverage| coverage.roots != ["compiled Messenger configuration"])
+    );
+}

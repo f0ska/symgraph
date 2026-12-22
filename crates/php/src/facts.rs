@@ -11,7 +11,10 @@ use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
 use crate::{
-    event_origins::{DispatchArguments, DispatchSignature, EventOrigins, dispatch_arguments},
+    event_origins::{
+        DispatchArguments, DispatchSignature, EventOrigins, Signature, dispatch_arguments,
+        first_arguments,
+    },
     locator,
     method_references::MethodReferences,
 };
@@ -186,6 +189,7 @@ impl FileFacts<'_, '_> {
         };
         if targets.is_empty() {
             self.gaps.push(Gap {
+                bus: None,
                 reason: "php_target_unresolved",
                 locator: Some(locator.clone()),
                 owner: Some(source.clone()),
@@ -269,6 +273,7 @@ impl FileFacts<'_, '_> {
         let ambiguity = references.len() > 1;
         let mut targets = Vec::new();
         let mut is_dispatch = false;
+        let mut messenger_methods = BTreeSet::new();
         for reference in references {
             if reference.magic || reference.declaration.is_none() {
                 continue;
@@ -285,6 +290,9 @@ impl FileFacts<'_, '_> {
             });
             is_dispatch |= instance_call.is_some() && dispatcher_contract(self.metadata, reference);
             if let Some((object, _, _)) = instance_call {
+                if messenger_contract(self.metadata, reference) {
+                    messenger_methods.insert(reference.method);
+                }
                 for method in method_overrides(self.metadata, reference, object) {
                     targets.push(Target {
                         identity: method_identity(self.metadata, method),
@@ -307,6 +315,100 @@ impl FileFacts<'_, '_> {
                 dispatch_signature(self.metadata, references, object, self.origins.version())
             });
             self.dispatch(span, binding, artifacts);
+        }
+        if !messenger_methods.is_empty()
+            && let Some((_, args, artifacts)) = instance_call
+        {
+            self.dispatch_message(span, args, artifacts, messenger_methods);
+        }
+    }
+
+    fn dispatch_message(
+        &mut self,
+        span: Span,
+        args: &ArgumentList<'_>,
+        artifacts: &AnalysisArtifacts,
+        methods: BTreeSet<MethodIdentifier>,
+    ) {
+        let version = self.origins.version();
+        let signatures = methods.iter().map(|method| {
+            let parameters = &self.metadata.get_method_by_id(method)?.parameters;
+            let names: Vec<_> = parameters
+                .iter()
+                .take_while(|parameter| !parameter.flags.is_variadic())
+                .map(|parameter| Some(parameter.name.0.as_ref().strip_prefix(b"$")?.to_vec()))
+                .collect::<Option<_>>()?;
+            if names.is_empty() {
+                return None;
+            }
+            let required = parameters[..names.len()]
+                .iter()
+                .enumerate()
+                .filter(|(_, parameter)| !parameter.flags.has_default())
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            let required = if version >= mago_php_version::PHPVersion::PHP81 {
+                required
+                    .last()
+                    .map_or_else(Vec::new, |last| (0..=*last).collect())
+            } else {
+                required
+            };
+            Some(Signature {
+                variadic: names.len() < parameters.len(),
+                names,
+                required,
+            })
+        });
+        let mut targets = Vec::new();
+        let mut incomplete = false;
+        for argument in first_arguments(args, version, artifacts, signatures) {
+            let Some(classes) = argument.and_then(|argument| argument.object_classes(artifacts))
+            else {
+                incomplete = true;
+                continue;
+            };
+            incomplete |= classes.uncertain;
+            for class in classes.classes {
+                if self
+                    .metadata
+                    .is_instance_of(class.as_ref(), MESSENGER_ENVELOPE)
+                    || class.as_ref().eq_ignore_ascii_case(MESSENGER_ENVELOPE)
+                {
+                    incomplete = true;
+                    continue;
+                }
+                let name = self
+                    .metadata
+                    .get_class_like(class.as_ref())
+                    .map_or(class, |metadata| metadata.original_name);
+                targets.push(Target {
+                    identity: Identity::new(Kind::Message, name.to_string()),
+                    resolution: Resolution::Possible,
+                    role: None,
+                    di_supported: false,
+                });
+            }
+        }
+        let partially_resolved = incomplete && !targets.is_empty();
+        self.record(
+            Relation::DispatchesMessage,
+            span.to_offset_tuple(),
+            targets,
+            Some(Kind::Message),
+            None,
+        );
+        if partially_resolved {
+            let occurrence = self.evidence.occurrences.last().unwrap();
+            self.gaps.push(Gap {
+                bus: None,
+                reason: "php_target_unresolved",
+                locator: Some(occurrence.locator.clone()),
+                owner: Some(occurrence.source.clone()),
+                relation: Some(Relation::DispatchesMessage),
+                target_kind: Some(Kind::Message),
+                possible_targets: None,
+            });
         }
     }
 
@@ -453,6 +555,18 @@ fn resolved(identity: Identity) -> Target {
         role: None,
         di_supported: false,
     }
+}
+
+const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
+
+pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
+    !reference.magic
+        && reference.declaration.is_some()
+        && reference.method.get_method_name().as_ref() == b"dispatch"
+        && metadata.is_instance_of(
+            reference.receiver_class.as_ref(),
+            b"Symfony\\Component\\Messenger\\MessageBusInterface",
+        )
 }
 
 pub(super) fn dispatcher_contract(

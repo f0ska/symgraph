@@ -668,6 +668,7 @@ final class DefaultNotice {
             ]),
         }],
         default_dispatcher: Some("default".to_owned()),
+        messenger_buses: Default::default(),
         separate_dispatchers: ["Demo\\ConcreteDispatcher".to_owned()].into(),
     };
     let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
@@ -2619,5 +2620,137 @@ fn target(class: &str) -> ConstructorTarget {
         id: class.to_owned(),
         class: class.to_owned(),
         ordinary: true,
+    }
+}
+
+#[test]
+fn messenger_dispatches_use_declared_parameters_and_confirmed_bus_ids() {
+    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
+    use symgraph_php::extract_with_wiring;
+
+    let source = r#"<?php
+namespace Symfony\Component\Messenger {
+    final class Envelope {}
+    interface MessageBusInterface {
+        public function dispatch(object $message, array $stamps = []): Envelope;
+    }
+    final class MessageBus implements MessageBusInterface {
+        public function dispatch(object $message, array $stamps = []): Envelope { return new Envelope(); }
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\{Envelope, MessageBusInterface};
+    final class Job {}
+    final class OtherJob {}
+    final class Renamed implements MessageBusInterface {
+        public function dispatch(object $payload, array $stamps = []): Envelope { return new Envelope(); }
+    }
+    final class Unrelated {
+        public function dispatch(object $message): void {}
+    }
+    final class Consumer {
+        public function __construct(private readonly MessageBusInterface $bus) {}
+        public function send(object $opaque, array $arguments, Job|OtherJob $either, Job|Envelope $wrapped): void {
+            $this->bus->dispatch(new job());
+            $this->bus?->dispatch(stamps: [new OtherJob()], message: new Job());
+            $this->bus->dispatch(...['message' => new Job()]);
+            $this->bus->dispatch($either);
+            $this->bus->dispatch($wrapped);
+            $this->bus->dispatch(new Envelope());
+            $this->bus->dispatch($opaque);
+            $this->bus->dispatch(...$arguments);
+            (new Renamed())->dispatch(payload: new Job());
+            (new Unrelated())->dispatch(new Job());
+            $this->bus->dispatch(...);
+        }
+    }
+}
+"#;
+    let project = Project::new(source);
+    let binding = |id: &str| ConstructorBinding {
+        class: "Demo\\Consumer".into(),
+        slots: Some(vec![ConstructorSlot::Service(ConstructorTarget {
+            class: "Symfony\\Component\\Messenger\\MessageBus".into(),
+            id: id.into(),
+            ordinary: true,
+        })]),
+    };
+    let expected_targets = [
+        &["Demo\\Job"][..],
+        &["Demo\\Job"],
+        &["Demo\\Job"],
+        &["Demo\\Job", "Demo\\OtherJob"],
+        &["Demo\\Job"],
+        &[],
+        &[],
+        &[],
+        &["Demo\\Job"],
+    ];
+    for (bindings, expected_bus) in [
+        (
+            vec![binding("command.bus"), binding("command.bus")],
+            Some("command.bus"),
+        ),
+        (vec![binding("command.bus"), binding("query.bus")], None),
+        (vec![binding("ineligible.bus")], None),
+    ] {
+        let evidence = extract_with_wiring(
+            &project.0,
+            &ConstructorWiring {
+                bindings,
+                messenger_buses: ["command.bus".into(), "query.bus".into()].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sites: Vec<_> = evidence
+            .occurrences
+            .iter()
+            .filter(|site| site.relation == Relation::DispatchesMessage)
+            .collect();
+        assert_eq!(sites.len(), expected_targets.len());
+        assert!(
+            !evidence
+                .occurrences
+                .iter()
+                .any(|site| site.relation == Relation::Dispatches)
+        );
+        for (index, (site, targets)) in sites.iter().zip(expected_targets).enumerate() {
+            assert_eq!(
+                site.targets
+                    .iter()
+                    .map(|target| {
+                        assert_eq!(target.identity.kind, Kind::Message);
+                        assert_eq!(target.resolution, Resolution::Possible);
+                        target.identity.name.as_str()
+                    })
+                    .collect::<Vec<_>>(),
+                targets,
+                "{:?}",
+                site.locator
+            );
+            assert_eq!(
+                site.details.bus.as_deref(),
+                if index < 8 { expected_bus } else { None }
+            );
+            assert!(
+                evidence
+                    .occurrences
+                    .iter()
+                    .any(|call| call.relation == Relation::Calls && call.locator == site.locator)
+            );
+            let gaps: Vec<_> = evidence.coverage[0]
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.relation == Some(Relation::DispatchesMessage)
+                        && gap.locator.as_ref() == Some(&site.locator)
+                })
+                .collect();
+            assert_eq!(gaps.len(), usize::from((4..8).contains(&index)));
+            if let Some(gap) = gaps.first() {
+                assert_eq!(gap.bus.as_deref(), expected_bus);
+            }
+        }
     }
 }

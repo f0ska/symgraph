@@ -216,6 +216,7 @@ fn scopes_incomplete_sources_before_sampling() {
         .collect();
     let mut gaps = vec![
         Gap {
+            bus: None,
             reason: "a_problem",
             locator: None,
             owner: Some(id(Kind::Event, "another.event")),
@@ -226,6 +227,7 @@ fn scopes_incomplete_sources_before_sampling() {
         50
     ];
     gaps.push(Gap {
+        bus: None,
         reason: "z_problem",
         locator: None,
         owner: Some(event),
@@ -443,6 +445,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         )
     };
     let gap = |relation, possible: &[&Identity]| Gap {
+        bus: None,
         reason: "test_gap",
         locator: None,
         owner: None,
@@ -616,4 +619,185 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
             Some(expected)
         );
     }
+}
+
+#[test]
+fn messenger_joins_inherited_handlers_by_exact_message_and_bus() {
+    let parent = id(Kind::Method, "ParentHandler::run");
+    let child = id(Kind::Method, "ChildHandler::run");
+    let other = id(Kind::Method, "OtherHandler::run");
+    let publisher = id(Kind::Function, "publish");
+    let job = id(Kind::Message, r"App\Job");
+    let event = id(Kind::Event, "event");
+    let sender = id(Kind::Service, "messenger.transport.async");
+    let edge = |source: &Identity, relation, start, targets: &[&Identity], bus: Option<&str>| {
+        let mut edge = occurrence(
+            source.clone(),
+            relation,
+            start,
+            targets
+                .iter()
+                .map(|identity| Target {
+                    identity: (*identity).clone(),
+                    resolution: if relation == Relation::DispatchesMessage {
+                        Resolution::Possible
+                    } else {
+                        Resolution::Resolved
+                    },
+                    role: None,
+                    di_supported: false,
+                })
+                .collect(),
+        );
+        edge.details.bus = bus.map(str::to_owned);
+        edge.producer = match relation {
+            Relation::HandledBy | Relation::RoutedTo => Producer::Container,
+            Relation::ListenedBy => Producer::EventDispatcher,
+            _ => Producer::Php,
+        };
+        edge
+    };
+    let gap = |relation, possible_targets, bus: Option<&str>| Gap {
+        reason: "test_gap",
+        locator: None,
+        owner: None,
+        relation: Some(relation),
+        target_kind: None,
+        possible_targets,
+        bus: bus.map(str::to_owned),
+    };
+    let coverage = |producer, gaps| Coverage {
+        producer,
+        gaps,
+        roots: vec![],
+        counts: Default::default(),
+    };
+    let mut route = edge(&job, Relation::RoutedTo, 2, &[&sender], None);
+    route.details.transport = Some("async".to_owned());
+    route.details.attribute_fallback = true;
+    let mut registration = edge(&job, Relation::HandledBy, 3, &[&child], Some("command"));
+    registration.details.handler_service = Some("handler".to_owned());
+    registration.details.from_transport = Some("async".to_owned());
+    let graph = Graph::new([Evidence {
+        declarations: vec![Declaration {
+            identity: parent.clone(),
+            locator: Some(site(1)),
+        }],
+        inherited_methods: vec![InheritedMethod {
+            receiver: child.clone(),
+            declaration: parent.clone(),
+        }],
+        occurrences: vec![
+            edge(&publisher, Relation::Dispatches, 10, &[&event], None),
+            edge(
+                &publisher,
+                Relation::DispatchesMessage,
+                20,
+                &[&job],
+                Some("command"),
+            ),
+            edge(
+                &publisher,
+                Relation::DispatchesMessage,
+                30,
+                &[&job],
+                Some("query"),
+            ),
+            edge(&publisher, Relation::DispatchesMessage, 40, &[&job], None),
+            edge(
+                &publisher,
+                Relation::DispatchesMessage,
+                50,
+                &[],
+                Some("unrelated"),
+            ),
+            edge(&event, Relation::ListenedBy, 60, &[&parent], None),
+            registration,
+            edge(&job, Relation::HandledBy, 70, &[&other], Some("query")),
+            route,
+        ],
+        coverage: vec![
+            coverage(
+                Producer::Php,
+                vec![gap(
+                    Relation::DispatchesMessage,
+                    Some(vec![id(Kind::Message, "Missing")]),
+                    Some("unrelated"),
+                )],
+            ),
+            coverage(
+                Producer::Container,
+                vec![
+                    gap(Relation::Injects, None, None),
+                    gap(
+                        Relation::HandledBy,
+                        Some(vec![other.clone()]),
+                        Some("query"),
+                    ),
+                ],
+            ),
+        ],
+    }]);
+    for (offset, location, relation) in
+        [(0, 10, Relation::ListenedBy), (1, 20, Relation::HandledBy)]
+    {
+        let answer = graph
+            .answer(Query::Origins, &parent.name, limit(1), offset, &[])
+            .unwrap();
+        assert_eq!(answer.total, 2);
+        assert_eq!(answer.occurrences[0].locator, &site(location));
+        assert_eq!(answer.registrations.len(), 1);
+        assert_eq!(answer.registrations[0].relation, relation);
+        assert_eq!(answer.incomplete_sources, [Producer::Php]);
+    }
+    let empty = graph
+        .answer(Query::Origins, &parent.name, limit(1), 2, &[])
+        .unwrap();
+    assert!(empty.occurrences.is_empty() && empty.registrations.is_empty() && !empty.truncated);
+    assert_eq!(empty.incomplete_sources, [Producer::Php]);
+    let other_origins = graph
+        .answer(Query::Origins, &other.name, limit(1), 0, &[])
+        .unwrap();
+    assert_eq!(other_origins.occurrences[0].locator, &site(30));
+    assert_eq!(
+        other_origins.incomplete_sources,
+        [Producer::Php, Producer::Container]
+    );
+    let references = graph
+        .answer(Query::References, &parent.name, limit(10), 0, &[])
+        .unwrap();
+    let handler = references
+        .occurrences
+        .iter()
+        .find(|edge| edge.relation == Relation::HandledBy)
+        .unwrap();
+    assert_eq!(handler.targets[0].target.identity, child);
+    assert_eq!(handler.targets[0].declaration, Some(&site(1)));
+    assert_eq!(
+        serde_json::to_value(handler).unwrap()["details"]["from_transport"],
+        "async"
+    );
+    assert!(references.incomplete_sources.is_empty());
+    let incoming = graph
+        .answer(Query::References, r"message:\App\Job", limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(incoming.total, 3);
+    assert!(incoming.incomplete_sources.is_empty());
+    assert!(matches!(
+        graph.answer(Query::References, r"message:App\job", limit(10), 0, &[]),
+        Err(LookupError::Unknown)
+    ));
+    let dependencies = graph
+        .answer(Query::Dependencies, r"message:App\Job", limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(dependencies.total, 3);
+    let route = serde_json::to_value(&dependencies.occurrences[2]).unwrap();
+    assert_eq!(
+        route["details"],
+        serde_json::json!({"transport": "async", "attribute_fallback": true})
+    );
+    let callers = graph
+        .answer(Query::Callers, &parent.name, limit(10), 0, &[])
+        .unwrap();
+    assert_eq!(callers.total, 0);
 }

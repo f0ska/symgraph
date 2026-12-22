@@ -4,6 +4,10 @@ use Fixture\Alternate;
 use Fixture\ConfiguredOperation;
 use Fixture\ConflictingOperation;
 use Fixture\ConflictingDispatch;
+use Fixture\AutoHandler;
+use Fixture\Job;
+use Fixture\JobHandler;
+use Fixture\Publisher;
 use Fixture\Inherited;
 use Fixture\InlineOperation;
 use Fixture\Listener;
@@ -18,8 +22,26 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\inline_se
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
 return static function (ContainerConfigurator $container): void {
-    $container->extension('framework', ['http_method_override' => false]);
+    $container->extension('framework', [
+        'http_method_override' => false,
+        'messenger' => [
+            'default_bus' => 'command.bus',
+            'buses' => ['command.bus' => [], 'query.bus' => []],
+            'transports' => ['async' => 'in-memory://'],
+            'routing' => [Job::class => 'async'],
+        ],
+    ]);
     $services = $container->services();
+    $services->set(AutoHandler::class)->autoconfigure();
+    $services->set('fixture.handler', JobHandler::class)->tag('messenger.message_handler', [
+        'bus' => 'command.bus',
+        'method' => 'run',
+        'from_transport' => 'async',
+        'priority' => 7,
+    ]);
+    $services->set(Publisher::class)
+        ->args([service('messenger.default_bus'), service('query.bus')])
+        ->public();
     $services->set('.fixture.store', Store::class)->public();
     $services->set('fixture.visible_store', Store::class)->public();
     $services->set('.fixture.store.second', Store::class)->public();

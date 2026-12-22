@@ -52,6 +52,59 @@ class Acceptance(unittest.TestCase):
         path = FIXTURE / locator["path"]
         return path.read_bytes()[locator["start"]:locator["end"]].decode()
 
+    def test_linked_messenger_queries(self):
+        message = r"message:Fixture\Job"
+        incoming = self.facts("references", message, "dispatches_message")
+        self.assertCountEqual(
+            [fact["details"]["bus"] for fact in incoming], ["command.bus", "query.bus"],
+        )
+        dispatches = {fact["details"]["bus"]: fact for fact in incoming}
+        route, = self.facts("dependencies", message, "routed_to")
+        self.assertEqual(names(route), {"messenger.transport.async"})
+        self.assertEqual(route["details"]["transport"], "async")
+        self.assertEqual(
+            self.facts("references", "service:messenger.transport.async", "routed_to"),
+            [route],
+        )
+
+        registrations = self.facts("dependencies", message, "handled_by")
+        self.assertEqual(len(registrations), 2)
+        for bus, action, expression, handler, file, options in (
+            (
+                "command.bus", "command", "$this->commandBus->dispatch(new Job())",
+                r"Fixture\JobHandler::run", "src/JobHandler.php",
+                {"handler_service": "fixture.handler", "priority": 7, "from_transport": "async"},
+            ),
+            (
+                "query.bus", "query", "$this->queryBus->dispatch(message: new Job())",
+                r"Fixture\AutoHandler::__invoke", "src/AutoHandler.php",
+                {"handler_service": r"Fixture\AutoHandler", "priority": 0},
+            ),
+        ):
+            with self.subTest(bus=bus):
+                publisher = rf"Fixture\Publisher::{action}"
+                dispatch, = self.facts("dependencies", publisher, "dispatches_message")
+                self.assertEqual(dispatches[bus], dispatch)
+                self.assertEqual(names(dispatch), {r"Fixture\Job"})
+                self.assertEqual(self.source_text(dispatch), expression)
+
+                registration, = [fact for fact in registrations if names(fact) == {handler}]
+                self.assertEqual(registration["details"], dict(options, bus=bus, position=0))
+                locator = registration["locator"]
+                self.assertEqual(locator["command"], "debug:container")
+                self.assertEqual(
+                    locator["path"],
+                    rf"/definitions/console.command.messenger_debug/arguments/0/{bus}/Fixture\Job/0",
+                )
+                self.assertEqual(registration["targets"][0]["declaration"]["path"], file)
+                self.assertEqual(self.facts("references", handler, "handled_by"), [registration])
+
+                origins = self.query("origins", handler)
+                self.assertEqual(origins["total"], 1)
+                self.assertEqual(origins["occurrences"], [dispatch])
+                self.assertEqual(origins["registrations"], [registration])
+                self.assertEqual(self.query("callers", handler)["total"], 0)
+
     def test_linked_event_queries(self):
         dispatch, = self.facts("dependencies", PROCESS, "dispatches")
         self.assertEqual(names(dispatch), {"fixture.named"})

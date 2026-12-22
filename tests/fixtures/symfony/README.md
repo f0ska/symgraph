@@ -8,7 +8,7 @@ cargo build
 python3 tests/fixture_acceptance.py target/debug/symgraph
 ```
 
-The fixture pins Symfony FrameworkBundle and Console to 8.2.2. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
+The fixture pins Symfony FrameworkBundle, Console and Messenger to 8.2.2. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
 
 ## PHP answer key
 
@@ -29,6 +29,16 @@ The fixture pins Symfony FrameworkBundle and Console to 8.2.2. Composer resolves
 | `WiredDispatch::direct` | Both dispatchers emit `fixture.named`. The default is reached through a configured alias. The separate dispatcher is copied from the second constructor parameter into an explicitly declared private readonly property. The container also supplies the string `'42'` and the integer `10`. Both match their parameter types, so the separate dispatcher keeps its identity. Event references select the default. Listener origins include both dispatchers. The separate dispatcher's `fixture.separate` appears in callable dependencies. |
 | `WiredDispatch::throughWrapper` | The wrapper call and event construction both use named arguments. The wrapper emits through both dispatchers. Event references include the default path. Listener origins include both paths. Callable dependencies contain its PHP call to the wrapper. |
 | `ConflictingDispatch::dispatch` | The visible and hidden consumer bindings agree on concrete class and disagree on terminal ID. The dispatch stays possible with no dispatcher ID. |
+
+## Messenger answer key
+
+| Query | Expected evidence |
+| --- | --- |
+| `references message:Fixture\Job` | Direct dispatches from `Publisher::command` on `command.bus` and `Publisher::query` on `query.bus`. |
+| `dependencies message:Fixture\Job` | Two registered handlers and a sender route to `messenger.transport.async`. |
+| `origins Fixture\JobHandler::run` | The positional dispatch on `command.bus`. The explicit tag in `config/services.php` sets priority 7 and `from_transport: async`. |
+| `origins Fixture\AutoHandler::__invoke` | The named dispatch on `query.bus`. The attribute in `src/AutoHandler.php` selects the bus. |
+| `callers` on either handler | Zero direct invocations. |
 
 ## Framework answer key
 

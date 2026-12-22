@@ -1,6 +1,6 @@
 ---
 name: symgraph
-description: Use the symgraph CLI to trace PHP callers, Symfony service wiring and event listeners when investigating a change in a Symfony application.
+description: Use the symgraph CLI to trace PHP callers, Symfony service wiring, event listeners and Messenger handlers when investigating a change in a Symfony application.
 ---
 
 # SymGraph
@@ -18,6 +18,7 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 - PHP symbol → use its fully qualified name, including `::method` for a method.
 - Service → use `service:<exact ID>`.
 - Event → use `event:<exact default-dispatcher key>`.
+- Messenger message → use `message:<exact case-sensitive key>`.
 
 | Question | Query |
 | --- | --- |
@@ -29,6 +30,9 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 | Where are the events for this listener dispatched? | `origins` on the callable |
 | Where is this event dispatched? | `references` on the event |
 | Which listeners are registered for this event? | `dependencies` on the event |
+| Where is this Messenger message dispatched? | `references` on the message |
+| Which handlers and senders are configured for this Messenger message? | `dependencies` on the message |
+| Where are messages for this handler dispatched on its registered buses? | `origins` on the callable |
 
 ### How do I trace an event from a listener?
 
@@ -39,6 +43,18 @@ description: Use the symgraph CLI to trace PHP callers, Symfony service wiring a
 
 - SymGraph can recover a key formed with built-in `implode` from positional strings passed through one wrapper, a local event object's constructor assignments and its simple getters.
 - Possible origins do not establish runtime delivery.
+
+### How do I trace a Messenger handler?
+
+1. Run `references` on the handler to find its `handled_by` registrations.
+2. Run `origins` on the handler to find direct `dispatches_message` sites with the same exact message key and confirmed `details.bus`.
+3. Run `dependencies` on the message to find `routed_to` evidence for the sender service.
+
+- Read `details.handler_service`, `details.priority`, `details.position` and optional `details.from_transport` as registration evidence.
+- Read `details.transport` as the configured sender name on `routed_to`.
+- Read `details.attribute_fallback` as a declaration subject to override by an explicit sender map.
+- Verify runtime delivery separately.
+- Inspect code and configuration separately for polymorphic or wildcard matching, wrapper paths, envelope payloads, stamps and middleware.
 
 ### How do I narrow callers by argument?
 

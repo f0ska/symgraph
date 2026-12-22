@@ -11,8 +11,8 @@ use mago_names::ResolvedNames;
 use mago_span::HasSpan;
 use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::{
-    ConstructorBinding, ConstructorSlot, ConstructorWiring, Locator, Relation, Resolution, Role,
-    ScalarKind,
+    ConstructorBinding, ConstructorSlot, ConstructorWiring, Gap, Locator, Relation, Resolution,
+    Role, ScalarKind,
 };
 
 use crate::method_references::MethodReferences;
@@ -37,6 +37,7 @@ struct Binding<'a> {
     concrete: &'a [u8],
     ordinary: bool,
     dispatcher: Option<(&'a str, bool)>,
+    bus: Option<&'a str>,
 }
 
 struct Hook(BTreeMap<Offsets, Vec<u8>>);
@@ -89,12 +90,17 @@ impl Sites<'_> {
         baseline: &MethodReferences<'_>,
         refined: &MethodReferences<'_>,
         occurrences: &mut [symgraph_graph::Occurrence],
+        gaps: &mut [Gap],
     ) {
+        let mut confirmed_buses = BTreeMap::new();
         for occurrence in occurrences {
             let Locator::Php { start, end, .. } = occurrence.locator else {
                 continue;
             };
-            if !matches!(occurrence.relation, Relation::Calls | Relation::Dispatches) {
+            if !matches!(
+                occurrence.relation,
+                Relation::Calls | Relation::Dispatches | Relation::DispatchesMessage
+            ) {
                 continue;
             }
             let span = (start, end);
@@ -124,6 +130,16 @@ impl Sites<'_> {
             {
                 continue;
             }
+            if occurrence.relation == Relation::DispatchesMessage {
+                if let Some(id) = site.binding.bus
+                    && super::facts::messenger_contract(metadata, original)
+                    && super::facts::messenger_contract(metadata, hooked)
+                {
+                    occurrence.details.bus = Some(id.to_owned());
+                    confirmed_buses.insert(span, id);
+                }
+                continue;
+            }
             if occurrence.relation == Relation::Dispatches {
                 if let Some((id, separate)) = site.binding.dispatcher
                     && super::facts::dispatcher_contract(metadata, original)
@@ -150,6 +166,14 @@ impl Sites<'_> {
                 {
                     target.di_supported = true;
                 }
+            }
+        }
+        for gap in gaps {
+            if gap.relation == Some(Relation::DispatchesMessage)
+                && let Some(Locator::Php { start, end, .. }) = gap.locator
+                && let Some(id) = confirmed_buses.get(&(start, end))
+            {
+                gap.bus = Some((*id).to_owned());
             }
         }
     }
@@ -268,7 +292,8 @@ impl<'a> Bindings<'a> {
             }
         }
         // Word stores an interned name with static lifetime.
-        let dispatcher = common_id.filter(|_| ids_agree).and_then(|id| {
+        let common_id = common_id.filter(|_| ids_agree);
+        let dispatcher = common_id.and_then(|id| {
             if self.wiring.default_dispatcher.as_deref() == Some(id) {
                 Some((id, false))
             } else if self.wiring.separate_dispatchers.contains(id) {
@@ -281,6 +306,7 @@ impl<'a> Bindings<'a> {
             concrete: concrete?,
             ordinary,
             dispatcher,
+            bus: common_id.filter(|id| self.wiring.messenger_buses.contains(*id)),
         })
     }
 }

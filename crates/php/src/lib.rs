@@ -78,6 +78,7 @@ pub fn extract_with_wiring(
             let program = parse_file(&arena, &file);
             if program.has_errors() {
                 coverage.gaps.push(Gap {
+                    bus: None,
                     reason: "php_parse_error",
                     locator: Some(Locator::Php {
                         path: paths[&file.id].clone(),
@@ -135,6 +136,7 @@ pub fn extract_with_wiring(
             .unwrap_or_default();
         let methods = MethodReferences::new(&editor);
         let first_occurrence = evidence.occurrences.len();
+        let first_gap = coverage.gaps.len();
         facts::extract_file(
             program,
             &names,
@@ -164,6 +166,7 @@ pub fn extract_with_wiring(
                     &methods,
                     &MethodReferences::new(&refined),
                     &mut evidence.occurrences[first_occurrence..],
+                    &mut coverage.gaps[first_gap..],
                 );
             }
         }

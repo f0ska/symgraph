@@ -147,6 +147,7 @@ fn php_path(path: &Path) -> bool {
 
 fn missing(coverage: &mut Coverage, reason: &'static str) {
     coverage.gaps.push(Gap {
+        bus: None,
         reason,
         locator: None,
         owner: None,
