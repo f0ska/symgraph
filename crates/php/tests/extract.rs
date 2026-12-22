@@ -745,6 +745,38 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     let (_, lines) = event_sites(variable_calls);
     assert_eq!(lines, [5, 7, 23, 27]);
     set_platform("8.1.0");
+    let returned_arrays = r#"<?php
+namespace Demo;
+final class Arguments {
+    /** @return array{type: 'Item', verb: 'changed', required: string} */
+    public function named(): array { return ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok']; }
+    /** @return list{'changed', 'Item', 'ok'} */
+    public static function ordered(): array { return ['changed', 'Item', 'ok']; }
+}
+/** @return array{type: 'Item', verb: 'changed', required: 'ok'} */
+function namedArgs(): array { return ['type' => 'Item', 'verb' => 'changed', 'required' => 'ok']; }
+function unknownArgs(): array { return ['changed', 'Item', 'ok']; }
+function emit(Publisher $publisher, Arguments $args): void {
+    $publisher->publish(...$args->named());
+    $publisher->publish(...namedArgs());
+    $publisher->publish(...[...namedArgs(), 'required' => 'other']);
+    $publisher->publish(...Arguments::ordered());
+    $publisher->publish(...unknownArgs());
+    $publisher->publish(...namedArgs(), verb: 'other');
+    $publisher->publish(...[...$args->named(), 'type' => 'Other']);
+    $publisher->publish(...openArgs());
+    $publisher->publish(...optionalArgs());
+    $ordered = Arguments::ordered();
+    $publisher->publish(...$ordered);
+}
+/** @return list{'changed', 'Item', 'ok', ...<string>} */
+function openArgs(): array { return ['changed', 'Item', 'ok']; }
+/** @return array{type: 'Item', verb: 'changed', required?: string} */
+function optionalArgs(): array { return ['type' => 'Item', 'verb' => 'changed']; }
+"#;
+    fs::write(&caller_path, returned_arrays).unwrap();
+    let (_, lines) = event_sites(returned_arrays);
+    assert_eq!(lines, [13, 14, 15, 16, 23]);
     let named_calls = r#"<?php
 namespace Demo;
 function emit(Publisher $publisher, string $unknown, array $extra): void {

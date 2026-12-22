@@ -75,9 +75,9 @@ enum CallArgument<T> {
     UnknownSpread,
 }
 
-// A variable's inferred array can provide strings at a wrapper call. It
+// An inferred array can provide strings at a wrapper call. It
 // cannot identify which wrapper parameter supplied a constructor argument.
-fn variable_arguments(
+fn inferred_arguments(
     expression: &Expression<'_>,
     artifacts: &AnalysisArtifacts,
 ) -> Option<UnpackedArray<String>> {
@@ -94,11 +94,16 @@ fn variable_arguments(
             .map(str::to_owned)
     };
     let mut arguments = UnpackedArray::default();
-    match ty.get_single_array()? {
+    let array = ty.get_single_array()?;
+    match array {
         TArray::List(list) => {
             let elements = list.known_elements.as_ref()?;
-            if list.known_count != Some(elements.len()) {
-                return None;
+            // Mago records PHPDoc list shapes without a count. A sealed
+            // shape has no additional elements beyond the declared entries.
+            match list.known_count {
+                Some(count) if count == elements.len() => {}
+                None if array.is_sealed() => {}
+                _ => return None,
             }
             for (position, (&index, (optional, value))) in elements.iter().enumerate() {
                 if index != position || *optional || value.possibly_undefined() {
@@ -262,8 +267,10 @@ impl<T: Default> UnpackedArray<T> {
         value: &impl Fn(&Expression<'arena>) -> Option<T>,
         spread: &impl Fn(&Expression<'arena>) -> Option<Self>,
     ) -> Option<Self> {
-        if variable(expression).is_some()
-            && let Some(array) = spread(expression)
+        if matches!(
+            expression.unparenthesized(),
+            Expression::Variable(Variable::Direct(_)) | Expression::Call(_)
+        ) && let Some(array) = spread(expression)
         {
             return Some(array);
         }
@@ -483,7 +490,7 @@ impl EventOrigins {
             self.non_positional_calls.insert(
                 locator(path, call.span()),
                 CallShape::from_arguments(args, self.version, artifacts, string_value, |expr| {
-                    variable_arguments(expr, artifacts)
+                    inferred_arguments(expr, artifacts)
                 }),
             );
         }
