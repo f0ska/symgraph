@@ -558,6 +558,32 @@ impl EventOrigins {
             .to_ascii_lowercase()
             .ends_with("::__construct");
         let mut assignments = BTreeMap::new();
+        if constructor && self.version >= PHPVersion::PHP80 {
+            // PHP initializes promoted properties before the constructor body.
+            for (slot, parameter) in parameters.iter().enumerate() {
+                if !parameter.is_promoted_property() {
+                    continue;
+                }
+                let Some(name) = parameter.variable.name.strip_prefix(b"$") else {
+                    continue;
+                };
+                let direct = !parameter.is_reference()
+                    && !parameter.is_variadic()
+                    && parameter.hint.as_ref().is_none_or(accepts_string)
+                    && parameter.hooks.is_none()
+                    && (self.version >= PHPVersion::PHP81
+                        || !parameter.modifiers.iter().any(Modifier::is_readonly));
+                assignments.insert(name.to_vec(), direct.then_some(slot));
+            }
+            if !assignments.is_empty() {
+                // Reading or writing another property can run a hook that changes the key.
+                summary.effects.dynamic_property = identity
+                    .name
+                    .rsplit_once("::")
+                    .and_then(|(class, _)| metadata.get_class_like(class.as_bytes()))
+                    .is_none_or(|class| class.properties.values().any(|p| !p.hooks.is_empty()));
+            }
+        }
         let mut other_statement_seen = false;
         for statement in &body.statements {
             if constructor
@@ -903,6 +929,16 @@ fn variable<'arena>(expression: &Expression<'arena>) -> Option<&'arena [u8]> {
     match expression.unparenthesized() {
         Expression::Variable(Variable::Direct(variable)) => Some(variable.name),
         _ => None,
+    }
+}
+
+fn accepts_string(hint: &Hint<'_>) -> bool {
+    match hint {
+        Hint::String(_) | Hint::Mixed(_) => true,
+        Hint::Nullable(inner) => accepts_string(inner.hint),
+        Hint::Parenthesized(inner) => accepts_string(inner.hint),
+        Hint::Union(union) => accepts_string(union.left) || accepts_string(union.right),
+        _ => false,
     }
 }
 

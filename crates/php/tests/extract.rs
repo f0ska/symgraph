@@ -557,6 +557,58 @@ final class Notice {
             .total
     };
     let caller_path = project.0.join("src/app.php");
+    let promoted = |modifiers: &str| {
+        event_source
+            .replace("    private string $Type;\n", "")
+            .replace("string $category,", &format!("{modifiers} string $Type,"))
+            .replace("        $this->Type = $category;\n", "")
+    };
+    for visibility in ["private", "protected", "public"] {
+        for suffix in ["", " readonly"] {
+            let modifiers = format!("{visibility}{suffix}");
+            fs::write(&event_path, promoted(&modifiers)).unwrap();
+            assert_eq!(origin_total(), 4, "{modifiers}");
+        }
+    }
+    let mutable = promoted("public");
+    let setter = mutable.replace(
+        "string $unused)",
+        "public string $unused { set { $this->Type = 'Other'; $this->unused = $value; } })",
+    );
+    let coerced = mutable
+        .replace("public string $Type,", "public bool $Type,")
+        .replace("function category(): string", "function category(): bool");
+    let getter = mutable
+        .replace(
+            "string $unused)",
+            "public string $unused { get { $this->Type = 'Other'; return $this->unused; } })",
+        )
+        .replace("$this->extra($unused)", "$this->extra($this->unused)");
+    let explicit_setter = mutable.replace(
+        "private string $verb;",
+        "private string $verb { set { $this->Type = 'Other'; $this->verb = $value; } }",
+    );
+    let changed_keys = [setter, coerced, getter, explicit_setter].map(|source| {
+        fs::write(&event_path, source).unwrap();
+        origin_total()
+    });
+    assert_eq!(changed_keys, [1, 1, 1, 1]);
+    for changed in [
+        mutable.replace(
+            "$this->verb = $action;",
+            "$this->Type = $unused; $this->verb = $action;",
+        ),
+        mutable.replace("$this->type = $value;", "$this->Type = $value;"),
+        mutable.replace("public string $Type,", "public string &$Type,"),
+        mutable.replace(
+            "public string $Type,",
+            "public string $Type { get => strtoupper($this->Type); },",
+        ),
+    ] {
+        fs::write(&event_path, changed).unwrap();
+        assert_eq!(origin_total(), 1);
+    }
+    fs::write(&event_path, &event_source).unwrap();
     let constructor = |arguments: &str| {
         fs::write(
             &publisher_path,
