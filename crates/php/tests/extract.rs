@@ -264,6 +264,263 @@ class Worker { public function work(): void {} }
 }
 
 #[test]
+fn composer_application_roots_select_body_occurrences_across_mapping_forms() {
+    let project = Project::new("<?php namespace Ignored; function hidden() { strlen('src'); }");
+    let files = [
+        ("bundles/first/src/body.php", "First"),
+        ("bundles/first/src/deep/body.inc", "FirstNested"),
+        ("bundles/second/src/body.php", "Second"),
+        ("legacy/body.php", "Legacy"),
+        ("library/direct.inc", "Direct"),
+        ("bootstrap", "Bootstrap"),
+        ("manual/body.php", "Manual"),
+        ("bundles/no-src/body.php", "Unmatched"),
+        ("dev/body.php", "Dev"),
+    ];
+    for (path, namespace) in files {
+        let path = project.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            format!("<?php namespace {namespace}; function run() {{ strlen('body'); }}"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        project.0.join("composer.json"),
+        r#"{"autoload":{
+            "psr-4":{"Unrelated":["bundles/first/src","manual"],"":"legacy"},
+            "psr-0":{"Other":"legacy"},
+            "classmap":["bundles/*/src","missing/*/src","library/direct.inc","../outside",42],
+            "files":["bootstrap"],
+            "exclude-from-classmap":["**"]
+        },"autoload-dev":{"psr-4":{"":"dev"}}}"#,
+    )
+    .unwrap();
+    let expected = [
+        "bootstrap",
+        "bundles/first/src",
+        "bundles/second/src",
+        "legacy",
+        "library/direct.inc",
+        "manual",
+    ];
+    for remove_src in [false, true] {
+        if remove_src {
+            fs::remove_dir_all(project.0.join("src")).unwrap();
+        }
+        let evidence = extract(&project.0).unwrap();
+        let coverage = &evidence.coverage[0];
+        assert_eq!(coverage.roots, expected);
+        assert_eq!(coverage.counts["application_files"], 7);
+        assert_eq!(
+            coverage
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.reason == "composer_application_root_unavailable" && gap.locator.is_none()
+                })
+                .count(),
+            3
+        );
+        assert!(
+            !coverage
+                .gaps
+                .iter()
+                .any(|gap| gap.reason == "missing_src_root")
+        );
+        let mut paths = call_paths(&evidence);
+        paths.sort_unstable();
+        let mut expected_files: Vec<_> = files[..7].iter().map(|(path, _)| *path).collect();
+        expected_files.sort_unstable();
+        assert_eq!(paths, expected_files);
+    }
+}
+
+fn call_paths(evidence: &symgraph_graph::Evidence) -> Vec<&str> {
+    evidence
+        .occurrences
+        .iter()
+        .filter_map(|item| match &item.locator {
+            Locator::Php { path, .. } if item.relation == Relation::Calls => Some(path.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn composer_broad_root_keeps_installed_packages_vendor_until_explicitly_mapped() {
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new(
+        "<?php namespace Demo; function run(\\Vendor\\Worker $worker) { $worker->work(); }",
+    );
+    for parent in [
+        "deps/composer",
+        "deps/vendor",
+        "bundles/local/src",
+        "bundles/local/extra",
+    ] {
+        fs::create_dir_all(project.0.join(parent)).unwrap();
+    }
+    symlink("../../bundles/local", project.0.join("deps/vendor/local")).unwrap();
+    symlink("deps/vendor/local", project.0.join("package-alias")).unwrap();
+    fs::write(
+        project.0.join("deps/composer/installed.json"),
+        r#"{"packages":[{"name":"vendor/local","autoload":{"psr-4":{"Vendor":["src","extra"]}}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("bundles/local/src/work.php"),
+        r"<?php namespace Vendor; class Worker { function work() { strlen('work'); } }",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("bundles/local/extra/sibling.php"),
+        r"<?php namespace Vendor; function sibling() { strlen('sibling'); }",
+    )
+    .unwrap();
+    symlink("bundles/local/extra", project.0.join("local-alias")).unwrap();
+    for explicit in [None, Some("bundles/local/src"), Some("bundles")] {
+        let mut paths = vec![".", "deps/vendor/local/src", "package-alias/src", "missing"];
+        if let Some(root) = explicit {
+            paths.push(root);
+        }
+        let manifest =
+            serde_json::json!({"config":{"vendor-dir":"deps"},"autoload":{"psr-4":{"":paths}}});
+        fs::write(project.0.join("composer.json"), manifest.to_string()).unwrap();
+        let evidence = extract(&project.0).unwrap();
+        let coverage = &evidence.coverage[0];
+        let mut expected_roots = vec!["."];
+        let mut expected_paths = vec!["src/app.php"];
+        if let Some(root) = explicit {
+            expected_roots.push(root);
+            expected_paths.insert(0, "bundles/local/src/work.php");
+        }
+        if explicit == Some("bundles") {
+            expected_paths.insert(0, "bundles/local/extra/sibling.php");
+        }
+        let mut actual_paths = call_paths(&evidence);
+        actual_paths.sort_unstable();
+        assert_eq!(actual_paths, expected_paths);
+        assert_eq!(coverage.roots, expected_roots);
+        assert_eq!(coverage.counts["application_files"], expected_paths.len());
+        assert_eq!(coverage.counts["vendor_files"], 3 - expected_paths.len());
+        assert!(evidence.occurrences.iter().any(|item| {
+            item.relation == Relation::Calls
+                && item
+                    .targets
+                    .iter()
+                    .any(|target| target.identity.name == "Vendor\\Worker::work")
+        }));
+    }
+}
+
+#[test]
+fn composer_fallback_src_can_also_be_an_installed_package() {
+    let project = Project::new("<?php function run() { strlen('src'); }");
+    fs::write(project.0.join("composer.json"), "{}").unwrap();
+    let composer = project.0.join("vendor/composer");
+    fs::create_dir_all(&composer).unwrap();
+    fs::write(
+        composer.join("installed.json"),
+        r#"[{"install-path":"../../src"}]"#,
+    )
+    .unwrap();
+    let evidence = extract(&project.0).unwrap();
+    let coverage = &evidence.coverage[0];
+    assert_eq!(call_paths(&evidence), ["src/app.php"]);
+    assert_eq!(coverage.roots, ["src"]);
+    assert_eq!(coverage.counts["vendor_files"], 0);
+    assert!(
+        coverage
+            .gaps
+            .iter()
+            .all(|gap| gap.reason != "missing_src_root")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn composer_mapped_directory_follows_bounded_descendant_links() {
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new("<?php function unrelated() { strlen('src'); }");
+    let outside = Project::new("<?php function external() { strlen('external'); }");
+    for directory in ["mapped-file", "mapped-directory", "shared/nested", "vendor"] {
+        fs::create_dir_all(project.0.join(directory)).unwrap();
+    }
+    fs::write(
+        project.0.join("composer.json"),
+        r#"{"autoload":{
+            "psr-4":{"":["mapped-file","mapped-directory"]},
+            "classmap":["mapped-directory","direct.inc"]
+        }}"#,
+    )
+    .unwrap();
+    for (path, function) in [
+        ("shared/Worker.source", "worker"),
+        ("shared/nested/Helper.php", "helper"),
+        ("shared/Direct.source", "direct"),
+        ("shared/Recursive.source", "recursive"),
+        ("shared/Hidden.php", "hidden"),
+        ("vendor/Dependency.php", "dependency"),
+    ] {
+        fs::write(
+            project.0.join(path),
+            format!("<?php function {function}() {{ strlen('call'); }}"),
+        )
+        .unwrap();
+    }
+    for (target, link) in [
+        ("../shared/Worker.source", "mapped-file/Worker.php"),
+        ("shared/Direct.source", "direct.inc"),
+        (
+            "../shared/Recursive.source",
+            "mapped-directory/recursive.inc",
+        ),
+        ("../shared/Hidden.php", "mapped-directory/hidden.txt"),
+        ("../shared/nested", "mapped-directory/nested"),
+        ("../../mapped-directory", "shared/nested/back"),
+        ("../vendor", "mapped-directory/vendor"),
+        ("../absent", "mapped-directory/dangling"),
+        ("loop", "mapped-directory/loop"),
+    ] {
+        symlink(target, project.0.join(link)).unwrap();
+    }
+    symlink(
+        outside.0.join("src"),
+        project.0.join("mapped-directory/external"),
+    )
+    .unwrap();
+
+    let evidence = extract(&project.0).unwrap();
+    let mut paths = call_paths(&evidence);
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "shared/Direct.source",
+            "shared/Recursive.source",
+            "shared/Worker.source",
+            "shared/nested/Helper.php",
+        ]
+    );
+    assert_eq!(
+        evidence.coverage[0].roots,
+        ["mapped-directory", "mapped-file", "shared/Direct.source"]
+    );
+    assert_eq!(evidence.coverage[0].counts["application_files"], 4);
+    assert!(
+        !evidence.coverage[0]
+            .gaps
+            .iter()
+            .any(|gap| gap.reason == "composer_application_root_unavailable")
+    );
+}
+
+#[test]
 fn unresolved_named_php_uses_scope_incoming_gaps() {
     use std::num::NonZeroUsize;
     use symgraph_graph::{Graph, Producer, Query};

@@ -4,20 +4,20 @@ Graph coverage is the current priority. The [component inventory](feasibility.md
 
 ## Next in priority order
 
-1. [ ] **Composer application roots** — Discover application code from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
-2. [ ] **Messenger stamps** — Account for visible transport overrides and received-message stamps when identifying possible senders and handlers.
-3. [ ] **Routing** — Link loaded route names and defaults to controller callables.
-4. [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
-5. [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
-6. [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
-7. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
-8. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
+1. [ ] **Messenger stamps** — Account for visible transport overrides and received-message stamps when identifying possible senders and handlers.
+2. [ ] **Routing** — Link loaded route names and defaults to controller callables.
+3. [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
+4. [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
+5. [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
+6. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
+7. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
 
 ## Implemented
 
 The [prototype specification](prototype.md) describes the supported queries and coverage limits.
 
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
+- [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
 - [x] **Symfony DI** — Resolve service definitions, aliases and dependencies from container exports.
 - [x] **EventDispatcher** — Link dispatches to listener registrations by event and dispatcher.
