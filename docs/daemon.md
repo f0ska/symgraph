@@ -1,6 +1,6 @@
 # SymGraph daemon and CLI
 
-Run SymGraph on Linux with an installed executable and the prerequisites in the [prototype specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the prototype's extraction, lookup and JSON result contracts.
+Run SymGraph on Linux with an installed executable and the prerequisites in the [CLI specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the CLI’s extraction, lookup and JSON result contracts.
 
 ```sh
 symgraph references 'App\EventListener\OrderListener::onOrderCreated'
@@ -22,7 +22,7 @@ Each selection option may appear once, in either `--option value` or `--option=v
 
 The default query starts the daemon on demand. A daemon holds one graph in RAM for its canonical Symfony directory, effective Console arguments and the fixed dev environment. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A matching tree can reuse the graph. Different commits with the same tree can share it.
 
-An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached graph. After local edits, run `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
+An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached graph. PHP line numbers and byte ranges refer to the indexed files and can drift from the working copy. After local edits, run `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
 
 Missing Git or an unavailable committed tree, including an unborn HEAD, sends queries through standalone and makes rebuild fail with a sanitized error. This also applies when the admitted tree becomes unavailable at the daemon's recheck. Automatic fallback is reported on successful queries only with `--diagnostics`.
 
@@ -38,13 +38,13 @@ The daemon rechecks the admitted tree after reader drain and graph release, imme
 
 A private owner-only runtime directory contains a stable Unix socket endpoint per user, canonical Symfony directory, effective Console arguments and dev environment. The default Console arguments retain the legacy root-only endpoint, including when supplied explicitly. Client coordination serializes startup, comparison, replacement, stop and admission for each selection. The client rechecks the endpoint under coordination and releases coordination before waiting for query or build results.
 
-The framed protocol begins with a stable compatibility and drain exchange. Both the protocol version and an embedded build ID sensitive to binary, graph, producer and locked dependency changes must match before application traffic. On mismatch, one client drains the previous daemon, waits for ownership release, starts the current executable with detached user streams and verifies readiness. Before initiating a mismatch drain or startup, that client verifies that its running executable still matches the installed executable. An inconclusive check fails without taking the lifecycle action. This prevents a delayed client from displacing the daemon after an atomic binary update. Stale endpoint recovery requires establishing that no live daemon owns it.
+The framed protocol begins with a stable compatibility and drain exchange. Both the protocol version and an embedded build ID sensitive to binary, graph, producer, embedded skill and locked dependency changes must match before application traffic. On mismatch, one client drains the previous daemon, waits for ownership release, starts the current executable with detached user streams and verifies readiness. Before initiating a mismatch drain or startup, that client verifies that its running executable still matches the installed executable. An inconclusive check fails without taking the lifecycle action. This prevents a delayed client from displacing the daemon after an atomic binary update. Stale endpoint recovery requires establishing that no live daemon owns it.
 
 Stop drains the daemon for the selected application and Console command even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched.
 
 The daemon exits after 15 continuous minutes of idle time. The interval begins at readiness and starts again after the last admitted work finishes, including queued builds and response delivery attempts. The daemon defers expiry while a client holds coordination for the selection. The next daemon-backed operation starts a new daemon and extracts the current working files.
 
-The CLI is the agent interface. This release excludes service installation, MCP, file watching, local change tracking and persistent cache storage. The agent skill follows CLI stabilization.
+The CLI is the agent interface. This release excludes service installation, MCP, file watching, local change tracking and persistent cache storage. Run `symgraph --skill` to read the [embedded agent instructions](../skills/symgraph/SKILL.md) without starting a daemon.
 
 ## Command output
 

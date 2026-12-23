@@ -1,10 +1,10 @@
 # SymGraph feasibility study
 
-**Decision — proceed with a CLI experiment.** PHP symbol analysis and Symfony's effective configuration can be joined deterministically for a fixed application snapshot. The open questions are coverage, cold build cost and whether agents make better decisions with the results. The [prototype specification](prototype.md) defines the narrower first experiment. The service design below remains a hypothesis.
+This study records the initial design and alternatives. The [current CLI](prototype.md) combines Mago and Symfony Console evidence and reuses snapshots through a [local daemon](daemon.md). See the [measurements and agent trials](experiment.md) for results and the [backlog](backlog.md) for remaining work.
 
 SymGraph serves coding agents investigating large Symfony applications before changing code. It should answer questions such as “which configured listener could react to this dispatch, and where is the evidence?” A language model participates only as a consumer. Parsing, linking and queries use deterministic code.
 
-**Evidence boundary.** Source observations below use Mago 1.68.0, Symfony 8.1 and 8.2, Twig 3.x and the linked analyzer versions. Branch links can move. Public APIs and source inspection establish candidate integration points. No integrated build, large-project benchmark, recall study or agent trial has run. The small token comparison is the only measurement here.
+**Evidence boundary.** Source observations below use Mago 1.68.0, Symfony 8.1 and 8.2, Twig 3.x and the linked analyzer versions. Branch links can move. Public APIs and source inspection establish candidate integration points. At the time of this study, the only measurement was the small token comparison below.
 
 ## PHP analysis
 
@@ -38,7 +38,7 @@ The documented reference kinds cover bodies, signatures, overrides, function-lik
 | [Byte-Kitsune Symfony Wiring](https://github.com/Byte-Kitsune/mago-symfony-wiring/blob/main/README.md#L29-L63) | Uses two dev Console views, ordinary services and types, to prepare sanitized wiring evidence. Contributes proven autowiring references. Relevant precedent for the plugin route. |
 | [FriendsOfMago Symfony](https://github.com/FriendsOfMago/mago-symfony/blob/main/README.md#L12-L54) | Provides Symfony type inference and diagnostics with optional container XML. Check target Symfony compatibility before reuse. |
 
-Use the Rust binary to join two independent inputs first. Revisit a plugin if Symfony evidence needs to change inferred PHP types during analysis, or if Mago's own unused-symbol checks should recognize framework entry points. Compare coverage on the same fixtures before adding either extension.
+The Rust binary now joins both inputs. The [PHP adapter](../crates/php/src/di.rs) uses an in-process Mago expression hook to check candidate implementations against visible constructor wiring. The external worker approach above remains an alternative.
 
 ### Alternatives
 
@@ -101,11 +101,11 @@ Report coverage by source and any truncation. An empty result cannot prove absen
 
 ### Agent interface and longer-term service
 
-Return bounded results. References cover incoming uses, callers and callees restrict traversal to calls, dependencies show direct outgoing edges, listeners and handlers show registrations. Bound impact by depth and edge kinds to prevent shared utilities from dominating the result. Path queries should show each supporting edge.
+The CLI exposes four [queries](prototype.md#example-invocations). Use `references` for incoming uses, `callers` for direct PHP calls, `dependencies` for outgoing edges including listener and handler registrations, and `origins` for dispatches that could reach a listener or handler. Future impact queries could limit depth and edge kinds to prevent shared utilities from dominating the result.
 
 A CLI fits an existing dev container. A future HTTP service could amortize builds across agents. Unix sockets need shared filesystem access. [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) can expose the same operations later. No service is required for the first experiment.
 
-For a future service, build once on first demand, coalesce concurrent builds, publish immutable snapshots and include snapshot identity in every response. On a clean checkout, [Git tree identity](https://git-scm.com/docs/git-rev-parse) tracks committed content across equivalent commits. [Working tree status](https://git-scm.com/docs/git-status) and a second identity check reduce races. Strict reproducibility requires fixed inputs throughout analysis. Vendor, ignored files, runtime, environment and tool versions must also stay fixed or trigger invalidation. Measure status cost and peak memory during replacement before introducing a watcher, incremental index or persistent cache.
+The daemon builds on first demand and coalesces compatible requests. Including snapshot identity in every response remains a design option. On a clean checkout, [Git tree identity](https://git-scm.com/docs/git-rev-parse) tracks committed content across equivalent commits. [Working tree status](https://git-scm.com/docs/git-status) and a second identity check reduce races. Strict reproducibility requires fixed inputs throughout analysis. Vendor, ignored files, runtime, environment and tool versions must also stay fixed or trigger invalidation. Measure status cost and peak memory during replacement before introducing a watcher, incremental index or persistent cache.
 
 ### Token experiment
 

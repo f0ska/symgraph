@@ -13,7 +13,7 @@ Graph coverage is the current priority. The [component inventory](feasibility.md
 
 ## Implemented
 
-The [prototype specification](prototype.md) describes the supported queries and coverage limits.
+The [CLI specification](prototype.md) describes the supported queries and coverage limits.
 
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
@@ -39,6 +39,10 @@ The [prototype specification](prototype.md) describes the supported queries and 
 ### Messenger
 
 - [ ] Trace middleware effects such as trusted redispatch and outbox forwarding.
+
+### Agent evaluation
+
+- [ ] Extend the [fixture trials](experiment.md#agent-trials) to matched investigations with and without SymGraph on a representative application. Compare answer completeness, unsupported conclusions, tool calls, token use and elapsed time.
 
 ### Performance
 

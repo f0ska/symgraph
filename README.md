@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for exploring a Symfony application before changing it. It combines PHP analysis from Mago with service wiring and event registrations from Symfony Console in the **dev** environment. Queries return relationships and source locations as JSON. Event references include possible origins through a PHP wrapper.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations.
 
 ## Build and run
 
@@ -12,15 +12,22 @@ cargo build --release --locked
 
 Put `target/release/symgraph` on the development container's PATH. Run it from the root of a trusted Symfony application with Composer dependencies installed, PHP CLI available and a writable dev cache. Indexing runs the application's Console commands.
 
-~~~sh
-symgraph callers 'App\Repository\OrderRepository::save' --limit 10 --offset 10
-symgraph references 'service:app.order_repository'
-symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
-symgraph references 'event:kernel.request'
-symgraph dependencies 'event:kernel.request'
-symgraph dependencies 'message:App\Message\ShipOrder'
-symgraph origins 'App\MessageHandler\ShipOrderHandler::__invoke'
-~~~
+## Choose a query
+
+Substitute your project's fully qualified PHP names and exact Symfony keys. Application code can use any Composer namespace.
+
+| Question | Command |
+| --- | --- |
+| Where does PHP directly call this method? | `symgraph callers 'App\Repository\OrderRepository::save'` |
+| Which services use this service? | `symgraph references 'service:app.order_repository'` |
+| Which factory creates this service and which methods are configured? | `symgraph dependencies 'service:app.order_repository'` |
+| Which listeners are registered for an event? | `symgraph dependencies 'event:kernel.request'` |
+| Where is the event dispatched? | `symgraph references 'event:kernel.request'` |
+| Which events is a listener registered for? | `symgraph references 'App\EventListener\OrderListener::onOrderCreated'` |
+| Which dispatches could reach that listener? | `symgraph origins 'App\EventListener\OrderListener::onOrderCreated'` |
+| Which handlers and transports are configured for a message? | `symgraph dependencies 'message:App\Message\ShipOrder'` |
+| Where is the message dispatched? | `symgraph references 'message:App\Message\ShipOrder'` |
+| Which dispatches could reach a handler on its bus? | `symgraph origins 'App\MessageHandler\ShipOrderHandler::__invoke'` |
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
@@ -28,7 +35,17 @@ The default Console command is `php bin/console`. Use `--console "'bin/custom co
 
 If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`) replaced by a single backslash (`\`). Exact service, event and message keys take priority.
 
-Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains.
+## Read the result
+
+Use a PHP occurrence’s `locator.path` and one-based `locator.line` to open the indexed site. The `start` and `end` fields are byte offsets. A target’s optional `declaration` points to its definition. A Console locator identifies the export command and a JSON Pointer into its output.
+
+For service dependencies, `created_by` identifies a factory service, static method or function. Each `configured_call` records a position in the service’s method list. Use `references` on the factory service ID or PHP callable to find its consumers. Only direct PHP invocations appear in `callers`.
+
+Read `resolved` within the scope of its source. A `possible` target is a candidate. An `unresolved` occurrence can still carry useful details. For example, an anonymous event listener can have `details.callable_type` set to `closure` and a known priority even when it has no named PHP target.
+
+Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains. When `incomplete_sources` lists a source, use the reported matches and check that source before claiming an exhaustive list or absence of uses.
+
+### Events and Messenger
 
 Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration in `registrations` by exact dispatcher scope and event key. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible origin describes a static call path. Runtime delivery requires separate evidence.
 
@@ -49,4 +66,6 @@ The first query starts a local daemon over a Unix socket. It keeps one graph per
 
 Run `symgraph --help` or `symgraph -h` for a command summary. For coding agents, `symgraph --skill` prints the full [SKILL.md](skills/symgraph/SKILL.md) embedded in this build. These commands work offline outside an application.
 
-For automatic discovery, copy the [symgraph skill directory](skills/symgraph/) to your agent's skills directory. See the [query contract](docs/prototype.md#output), [daemon lifecycle](docs/daemon.md) and [acceptance tests](tests/fixtures/symfony/README.md).
+For automatic discovery, copy the [symgraph skill directory](skills/symgraph/) to your agent's skills directory. Refresh that copy when updating the binary. You can compare the installed skill with `symgraph --skill`.
+
+See the [query contract](docs/prototype.md#output), [daemon lifecycle](docs/daemon.md), [fixture answer key](tests/fixtures/symfony/README.md) and [agent trials](docs/experiment.md#agent-trials).

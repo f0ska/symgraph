@@ -14,7 +14,7 @@ The fixture pins Symfony FrameworkBundle, Console and Messenger to 8.2.2. Compos
 
 | Query or site | Expected evidence |
 | --- | --- |
-| `callers Fixture\Store::save` | Two invocations in `Processor::process`. The following first-class callable expression contributes no invocation. |
+| `callers Fixture\Store::save` | Two invocations in `Processor::process` at `src/Processor.php:13` and `src/Processor.php:14`. The following first-class callable expression contributes no invocation. |
 | `dependencies Fixture\Processor::process` | The dispatcher contract call emits `fixture.named`. The call to `Processor::dispatch` contributes only a PHP call. |
 | `dependencies Fixture\Processor::processByClass` | The event argument identifies `Fixture\Event` when the event name is omitted. |
 | `$contract->run()` in `probe` | Declared target `Operation::run`. Implementations must be distinguished from the declaration where justified. |
@@ -41,6 +41,21 @@ The fixture pins Symfony FrameworkBundle, Console and Messenger to 8.2.2. Compos
 | `origins Fixture\AutoHandler::__invoke` | The named dispatch on `query.bus`. The attribute in `src/AutoHandler.php` selects the bus. |
 | `callers` on either handler | Zero direct invocations. |
 
+## Console callable answer key
+
+Run these queries from the fixture root with the built executable on `PATH`.
+
+| Query | Expected evidence |
+| --- | --- |
+| `symgraph dependencies 'event:fixture.named'` | Two registrations. The anonymous listener at priority -3 has `details.callable_type` set to `closure`, an empty target list and `resolution` set to `unresolved`. |
+| `symgraph dependencies 'service:cache.system'` | A `created_by` target of `Symfony\Component\Cache\Adapter\AbstractAdapter::createSystemCache` with the exported class and method in `details`. |
+| `symgraph dependencies 'service:messenger.transport.native_php_serializer'` | A `created_by` target of kind `function` named `current`. |
+| `symgraph dependencies 'service:.fixture.configured_second'` | A `configured_call` for `Fixture\ConfiguredOperation::configure` at position 0 in the hidden export. |
+| `symgraph references 'Fixture\ConfiguredOperation::configure'` | The same configuration occurrence, with the Console pointer `/definitions/.fixture.configured_second/calls/0`. |
+| `symgraph callers 'Fixture\ConfiguredOperation::configure'` | Only direct PHP invocations qualify. The configured call contributes none. |
+
+The fixture registers the anonymous closure at [bin/console:15](bin/console#L15). The Console export identifies its type and priority but supplies no PHP location. A configured method can have a PHP declaration location even though its registration comes from Console.
+
 ## Framework answer key
 
 The table records fixture wiring and what survives the prescribed commands on Symfony 8.2.2. Source locators use JSON Pointers rooted at each command's JSON document.
@@ -51,7 +66,7 @@ The table records fixture wiring and what survives the prescribed commands on Sy
 | `.fixture.store.alias` aliases `.fixture.store` | `/aliases/.fixture.store.alias` names the target. |
 | `.fixture.processor` takes a nested reference to `.fixture.store` | Typed service reference at `/definitions/.fixture.processor/arguments/0/nested/store`. |
 | `fixture.factory_product` is configured with `.fixture.store::create` | The ordinary export names `.fixture.store` at `/definitions/fixture.factory_product/factory_service` and gives `create` as the factory method. The product has one outgoing `created_by` occurrence and the factory has the same incoming occurrence. |
-| The same argument includes a scalar equal to `.fixture.store.second` | The scalar contributes zero injection edges. |
+| The nested argument of `.fixture.processor` includes a scalar equal to `.fixture.store.second` | The scalar contributes zero injection edges. |
 | `fixture.visible_store` also binds to `Fixture\Store` | The ordinary export includes this binding. The `--show-hidden` export selects only dot-prefixed IDs. |
 | `fixture.listener` subscribes `Fixture\Listener::onEvent` to `fixture.named` | `/fixture.named/0` gives class, method and priority 11. The export supplies no subscriber origin. The ordinary container export also binds the service ID to `Fixture\Listener`. |
 | `fixture.separate_listener` registers the same method for `fixture.named` on the separate dispatcher. | Its listener export gives priority 37. The registration source and the matching direct and wrapper targets carry `dispatcher: fixture.separate_dispatcher`. |

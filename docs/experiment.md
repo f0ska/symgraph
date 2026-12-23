@@ -1,6 +1,6 @@
-# SymGraph CLI experiment
+# SymGraph experiments
 
-These measurements describe cold standalone execution. The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
+The original measurements below describe cold standalone execution. Later checks cover [Console callable evidence](#console-callable-evidence) and [agent behavior](#agent-trials). The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
 
 ## Reproduce
 
@@ -27,7 +27,7 @@ Repeat the measurement command for each query with fixed inputs. The script samp
 
 ## Controlled fixture
 
-The independent [fixture answer key](../tests/fixtures/symfony/README.md) defines the sites and wiring. All seven executable acceptance methods passed against the release binary. The fixed-input query scenarios compare canonical JSON across three fresh processes. The fixture used Symfony 8.2.2 and PHP 8.5.4.
+The independent [fixture answer key](../tests/fixtures/symfony/README.md) defines the sites and wiring. All seven acceptance methods in the original run passed against that release binary. The fixed-input query scenarios compare canonical JSON across three fresh processes. The fixture used Symfony 8.2.2 and PHP 8.5.4.
 
 The scores below apply to the hand-checked queries and sites only. Precision divides matched occurrences by returned occurrences in the scored scope. Recall divides matched occurrences by keyed occurrences in that scope. Matching includes the site and the target identity or the expected unresolved state. Possible target inclusion is scored separately.
 
@@ -75,6 +75,52 @@ The PHP gap count includes unresolved targets and input or parser gaps. The answ
 | Event dependencies | 20 | 9.202 | 5.412 | 3.196 | 0.431 | 13.97 | 1,334 |
 | Listener callers | 0 | 9.384 | 5.548 | 3.229 | 0.419 | 2.60 | 1,334 |
 
-A second pass returned the same counts. References, dependencies and callers took 8.990, 9.164 and 9.195 seconds wall time respectively. Their uncompressed JSON answers occupied 27,275, 37,660 and 26,723 bytes, including the trailing newline. Even the empty lookup carried coverage and gap samples.
+A second pass returned the same counts. References, dependencies and callers took 8.990, 9.164 and 9.195 seconds wall time respectively. Their uncompressed JSON answers occupied 27,275, 37,660 and 26,723 bytes, including the trailing newline. That build included coverage and gap samples even in the empty answer. The current CLI writes those diagnostics to stderr only with `--diagnostics`. The historical byte counts therefore do not describe current query output.
 
 Event dependencies found the configured listeners for the sampled event. References found the corresponding registration for the sampled listener. Callers returned an empty answer for the listener, consistent with framework-driven invocation through that registration. The fixture demonstrates the same distinction with a known answer. The observed container gaps and unresolved PHP sites limit conclusions about complete service wiring or exhaustive PHP uses.
+
+## Console callable evidence
+
+At `c27991e`, a separate check compared the Symfony 8.2.2 fixture’s ordinary and hidden container exports with `dependencies` for the 81 services that contained the selected forms. All 165 occurrences matched by source pointer, target and exported details.
+
+| Exported form | Matching occurrences |
+| --- | ---: |
+| Static factory methods | 18 |
+| Factory functions | 2 |
+| Configured method calls | 145 |
+
+Of the 145 calls, 51 repeated a method name already used on the same service. Each position counted separately. The check also verified the anonymous event listener and sampled reverse references and direct callers. These counts describe this fixture and exclude service-based factories. The [fixture answer key](../tests/fixtures/symfony/README.md#console-callable-answer-key) lists individual queries covered by the acceptance suite.
+
+## Agent trials
+
+These exploratory runs used fresh `gpt-6-luna` contexts at low reasoning effort and one small Symfony fixture. In first-choice trials, the agent saw a skill catalog and could read the skill before choosing a command. Each first-choice task allowed one inspection without a retry. The agent trials were separate from the automated acceptance suite.
+
+### First command
+
+Each run used 12 questions three times across Messenger, events, service wiring, direct calls and source reading. A successful SymGraph command here means the process exited with status zero. Answer correctness requires a separate check.
+
+| Build | Selected SymGraph | Successful SymGraph commands | Successful subjects with doubled backslashes |
+| --- | ---: | ---: | ---: |
+| `05f9117` | 15/36 | 7/15 | 0/6 |
+| `638478a` | 15/36 | 12/15 | 7/7 |
+
+Replaying the six original doubled-backslash commands on the updated CLI recovered five. The sixth passed a class to `origins`. That query requires a method or function. Fresh agents chose different commands across runs.
+
+In a separate nine-trial event comparison, agents chose SymGraph seven times with the previous description and issued four valid queries. With command names in the catalog description, all five SymGraph choices were valid. Two agents chose Symfony Console and two chose `rg`. The questions covered listeners for an event, dispatches of an event and dispatches reaching a listener.
+
+### After the first answer
+
+At `c1c08e9`, agents received the skill and a recorded first query result. They could stop or run one more command. Each of six questions ran twice with the original JSON and twice with only `incomplete_sources` removed from a test copy.
+
+| Observation | Field visible | Field omitted |
+| --- | ---: | ---: |
+| Additional commands | 3/12 | 1/12 |
+| Additional `rg` searches | 2/12 | 0/12 |
+| All four default-dispatcher paths reported | 2/2 | 0/2 |
+| Correctly declined to infer absence from an empty result | 2/2 | 2/2 |
+
+Both `rg` searches checked event dispatch paths. The sample is too small to attribute the difference in answers to the field. Supplying the initial result also bypassed tool selection.
+
+The listener question asked which callable had priority -3 for `fixture.named`. At `c1c08e9`, none of four agents identified the closure. Repeating the same question and masking conditions at `c27991e`, all four identified it as a closure and acknowledged the missing target identity. All eight stopped after the supplied result. Both the skill and the JSON changed between runs.
+
+The [matched evaluation](backlog.md#agent-evaluation) with and without graph access on a representative application remains open.

@@ -1,10 +1,10 @@
-# SymGraph CLI prototype specification
+# SymGraph CLI specification
 
-**Goal.** Determine whether an agent can locate PHP uses, configured service dependencies, event listeners and Messenger relationships using one Rust executable inside an existing Symfony development container. Measure what survives the Console exports and what a cold query costs. See the [feasibility study](feasibility.md) for the evidence and deferred alternatives.
+The CLI links PHP uses, configured service dependencies, event listeners and Messenger relationships in a Symfony application. See the [fixture answer key](../tests/fixtures/symfony/README.md) for expected results and the [experiment record](experiment.md) for measured coverage and cost.
 
 ## Execution contract
 
-Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. Start with Mago 1.68.0 and one real dev project. Symfony 8.2 is the reference JSON schema, subject to verification against the installed version.
+Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. The [PHP adapter](../crates/php/Cargo.toml) pins Mago 1.68.0. The acceptance fixture uses Symfony 8.2.2. Verify the Console JSON schema against the installed version.
 
 The original cold experiment built an in-memory graph for each invocation and discarded it on exit. The [daemon and CLI specification](daemon.md) defines the default daemon execution and the standalone mode for reproducing the original behavior. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
 
@@ -19,7 +19,7 @@ symgraph dependencies 'event:App\Event\OrderCreated'
 symgraph callers 'App\Repository\OrderRepository::save'
 ```
 
-Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. An unknown node returns a distinct lookup error.
+Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. If normal lookup finds no subject, retry once with each pair of backslashes (`\\`) replaced by one (`\`). Exact Symfony keys take priority. An unknown node returns a distinct lookup error.
 
 | Query | Required semantics |
 |---|---|
@@ -103,7 +103,7 @@ Messenger message identities use exact, case-sensitive keys across buses. Use `m
 
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details. PHP coordinates for occurrences, target declarations, inner dispatches and diagnostic gaps describe the indexed snapshot.
 
-Run `dependencies service:<id>` to find configured factories and method calls. Run `references service:<factory-id>` for uses of a factory service or `references <callable>` for uses of a PHP factory or configured method. A `created_by` occurrence can carry `details.factory_class`, `details.factory_method` or `details.factory_function`, preserving usable exported names even when a target is missing. A `configured_call` occurrence carries `details.position` and any usable `details.method`. Complete callable names resolve within Console evidence. PHP declarations supply navigation locators when available. Missing callable evidence affects service dependency coverage and incoming references for the relevant PHP target kind. These configuration occurrences appear in service dependencies and callable references. PHP callers and origin joins use their own evidence.
+Run `dependencies service:<id>` to find configured factories and method calls. Run `references service:<factory-id>` for uses of a factory service or `references <callable>` for uses of a PHP factory or configured method. A `created_by` occurrence can carry `details.factory_class`, `details.factory_method` or `details.factory_function`, preserving usable exported names even when a target is missing. A `configured_call` occurrence carries `details.position` and any usable `details.method`. Complete callable names resolve within Console evidence. An inherited method keeps the configured receiver as its target. When Mago maps that receiver to a declaration, the target links to the declaration and either name finds the same configuration through `references`. A missing callable component affects the owning service’s dependencies. For incoming method references, the known class or method restricts the gap to compatible names, including mapped receivers. These configuration occurrences appear in service dependencies and callable references. PHP callers and origin joins use their own evidence.
 
 Run `references` on a listener to see registrations across indexed dispatchers. Run `references event:<key>` to see direct dispatches and possible origins through one wrapper for the default dispatcher. Each indirect origin is a `dispatches` occurrence at the calling PHP site. Its `details.dispatch_path` lists the wrapper method and Symfony dispatch locator for each matching path. Equivalent paths at the same site for the same scoped event count once before pagination.
 
@@ -129,7 +129,7 @@ Use `symgraph callers 'Fixture\Store::save' --arg 0=record --arg=1=flag=ready` t
 
 When source limits affect a query, include the relevant producers in `incomplete_sources`, even when the result is empty. An incoming match requires a known target. Source limits do not add to the incoming match or unresolved counts. A gap with a known owner contributes to that owner's outgoing dependencies. Messenger message dependencies also include gaps from matching registration keys and the sender keys considered by the lookup. Missing PHP hierarchy evidence contributes to incomplete coverage where it can hide a match. Unavailable locator or service evidence for an exact sender override contributes Container coverage gaps across the matching selection, independently of the unresolved message count.
 
-Successful default invocations leave stderr empty. The standalone `--diagnostics` flag keeps stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
+Successful default invocations leave stderr empty. The `--diagnostics` flag keeps query stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
 
 Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. After sorting, skip `--offset` occurrences (default 0) and return up to the positive `--limit` (default 50). Report `total` and `unresolved_count` for the full selection. Set `truncated` when occurrences remain after the page. An offset at or beyond `total` yields an empty page with `truncated: false`. Never return the whole graph to answer one query.
 
@@ -153,11 +153,11 @@ Use a small controlled Symfony fixture with a manually verified answer key, then
 | Two calls to the same method | Both locations appear in callers. A first-class callable expression adds no invocation. |
 | Interface, inherited and union calls | The declared target and possible implementations remain distinguishable. A dynamic selector with insufficient evidence stays unresolved. |
 | Two services for one class, alias, nested reference and scalar matching an ID | Distinct service nodes, correct alias direction, exact injection path and no edge from the scalar |
-| Subscriber, named event, anonymous closure and unrelated method named dispatch | Registration and priority match Console, unknown closure remains visible, unrelated method creates no event edge |
+| Subscriber, named event, anonymous closure and unrelated method named dispatch | Registration and priority match Console, anonymous closure retains its type without a named target, unrelated method creates no event edge |
 | Missing or malformed Console output | Nonzero status, source identified, no fabricated empty success or leaked values |
 | Empty, unknown and truncated lookups | Distinct outcomes and correct totals |
 | Repeated runs with fixed inputs | Three cold invocations produce identical canonical results for each checked query. |
-| Development container | All three operations work from the application root without installing project extensions or starting another service. |
+| Development container | All four queries run from the application root without installing a project extension. The local daemon starts on demand when a committed Git tree is readable. |
 
 Record application size, vendor scope, service and listener counts, tool versions, CPU and memory limits, Symfony cache state, elapsed time by phase, total cold query time and peak RSS including child processes. Separate analysis and Console costs from graph traversal. Report precision, recall, candidate coverage, unresolved counts and missed fixtures by edge family. Document the first reproducible blocker if an acceptance check fails.
 
