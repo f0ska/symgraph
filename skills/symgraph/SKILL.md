@@ -6,6 +6,8 @@ description: >-
   Find event dispatch sites with symgraph references event:KEY.
   Find possible dispatch sites for a listener or handler with symgraph origins CALLABLE.
   Check edited code for route names that are not loaded and listeners of unconfigured workflows or never constructed event classes with symgraph analyze.
+  Find entity properties and getters that reject a null their Doctrine mapping allows with symgraph analyze.
+  Find PHP that certainly throws, such as a missing class, a missing argument or a method call on null, with symgraph analyze.
   Find deprecated PHP in application code and tests with symgraph analyze.
 ---
 
@@ -77,6 +79,12 @@ description: >-
 - `subject` in the answer names another class → the method is declared there, and the answer covers every class that shares the declaration.
 - Only calls on the class you asked about matter → check the receiver at each `locator`.
 
+### How do I find every use of a class?
+
+- Run `symgraph references '<class>'` for the sites that name the class: injections, `new`, inheritance, trait use and constants.
+- Run `symgraph callers '<class>::<method>'` for each public method, inherited ones included, because a call does not name the class.
+- Search by text for tests and for reads and writes of public properties, because queries cover neither.
+
 ### How do I narrow callers by argument?
 
 - Add `--arg INDEX=VALUE` to `callers` for each required positional string, counting from zero.
@@ -96,14 +104,21 @@ description: >-
 - The workflow check covers application listeners registered for `workflow.*` events on every exported dispatcher.
 - The event class check covers application listeners whose first parameter is an application class.
 - The deprecation check covers deprecated symbols, functions and syntax in application PHP and in the Composer `autoload-dev` paths, such as tests.
+- The entity nullability check covers application properties mapped with the Doctrine attributes `Column`, `ManyToOne` and `OneToOne`, and getters that only return them.
+- The entity nullability check does not read XML, PHP or annotation mappings.
+- The certain error check covers four shapes in application PHP: a constant of a missing class, a missing argument, a literal `null` argument and a method call on null.
+- The certain error check reports only expressions that throw whenever they run. It does not check whether anything reaches them.
+- The certain error check uses the `autoload-dev` paths only to remove findings.
 - The other checks and all queries skip the `autoload-dev` paths.
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
 - Another target PHP version → add `--php-version X.Y`.
-- PHP type errors, missing templates and other Twig errors → use the project's own tools.
+- Other PHP type errors, missing templates and other Twig errors → use the project's own tools.
 
 ### How do I act on an analyze report?
 
-- `level: confirmed` → treat the finding as an error and fix the name at `locator` or the configuration.
+- `level: confirmed` → treat the finding as an error.
+- `level: confirmed` with a `subject` → fix the name at `locator` or the configuration.
+- `check: certain_errors` → read `message` and fix the code at `locator`. The finding has no `subject`.
 - `workflow_not_configured`, `workflow_place_not_configured` or `workflow_transition_not_configured` → compare the event key in `subject` with the workflow configuration.
 - `registration` → the Console record of the listener.
 - `locator` with kind `console` → the listener has no usable PHP name.
@@ -111,18 +126,25 @@ description: >-
 - `level: possible` → read `doubt` and search the code before acting on the finding.
 - `event_class_not_constructed` → search for the class in `subject`, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
 - `event_class_not_constructed` and the search finds no construction → report the listener as probably unused.
+- `property_rejects_null` → the mapping of the property in `subject` allows null and its native type rejects it.
+- `getter_rejects_null` → the mapping and the property in `subject` allow null and the native return type of the getter in `source` rejects it.
+- `property_rejects_null` or `getter_rejects_null` → find out whether the column can hold null, then correct either the mapping or the PHP type.
 - `level: deprecated` → the code works now and must change in a later PHP migration.
 - `level: deprecated` in code that you wrote or changed → replace the deprecated use.
 - `level: deprecated` elsewhere → leave the code and mention the finding.
 - `level: deprecated` → read `message` for the deprecated symbol. The finding has no `subject`.
 - `event_class_unknown` in `undecided` → the first listener parameter has no single class type. This includes listeners without parameters.
+- `mapping_nullable_unknown` in `undecided` → the mapping has an argument that Mago cannot read. Read the attribute at the listed site.
+- `class_declaration_unread` in `undecided` → unread PHP can declare a class that decides. Read the listed site and search for the class and its descendants.
+- `property_hook` in `undecided` → a property hook can replace null. Read the hook.
 - `status: unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
 - `status: complete` → the configuration was read.
 - `status: complete` with entries in `undecided` → the check did not cover those entries.
-- `undecided` → count of references, registrations or inputs that the check could not read. They are not findings.
+- `undecided` → count of references, registrations, mapped properties, expressions or inputs that the check could not decide or read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
 - `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
 - No `deprecations` finding → do not claim that the code has no deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
+- No `certain_errors` finding → do not claim that the code has no PHP error.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
 - Exit status zero → a report was produced, with or without findings.
 - Number of findings → read `total`.
@@ -138,6 +160,7 @@ description: >-
 - Twig `path` and `url` are the stock functions.
 - FrameworkBundle configuration registers every workflow, and only the Workflow component dispatches `workflow.*` events.
 - The default listener export describes the application's `event_dispatcher`.
+- The Composer autoload paths and the PHP stubs of Mago declare every class that application code uses.
 - The full list is under "Analyze assumptions" in `docs/prototype.md` of the SymGraph repository.
 
 ### Which snapshot should I query?

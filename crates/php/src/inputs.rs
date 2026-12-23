@@ -16,6 +16,11 @@ pub(crate) struct Inputs {
     /// PHP of the root package's `autoload-dev` paths that is not in `application`.
     pub development: BTreeSet<PathBuf>,
     pub development_gaps: Vec<Gap>,
+    /// PHP of the `autoload-dev` paths inside the vendor directory that is not in `vendor`.
+    pub dependency_helpers: BTreeSet<PathBuf>,
+    /// Whether an input exists that none of these sets contains, including package inputs and
+    /// the `autoload-dev` paths. Set only with the `development` inputs.
+    pub unread: bool,
 }
 
 /// Finds the PHP of the project. The `development` inputs stay empty unless requested.
@@ -31,6 +36,8 @@ pub(crate) fn discover(
     }
     let mut application_gaps = coverage.gaps.clone();
     let mut packages_roots = BTreeSet::new();
+    let mut unread = manifest.is_null();
+    let mut links = Vec::new();
     let vendor_exclusions = vendor_directories(root, &manifest);
     let canonical_vendor = vendor_exclusions[0].canonicalize().ok();
     let vendor_root = canonical_vendor.filter(|path| path.starts_with(root) && path.is_dir());
@@ -57,17 +64,21 @@ pub(crate) fn discover(
                     && path.starts_with(root)
                     && path.is_dir()
                 {
-                    collect_package(&path, package, &mut vendor)?;
+                    unread |= !collect_package(&path, package, &mut vendor, &mut links)?;
                     packages_roots.insert(path);
                 } else {
+                    // A metapackage holds no PHP.
+                    unread |= package.get("type").and_then(Value::as_str) != Some("metapackage");
                     missing(coverage, "composer_package_unavailable");
                 }
             }
         } else {
+            unread = true;
             missing(coverage, "composer_installed_metadata_unavailable");
-            collect(vendor_root, &mut vendor)?;
+            collect(vendor_root, &mut vendor, &mut links)?;
         }
     } else {
+        unread = true;
         missing(coverage, "composer_vendor_root_unavailable");
     }
     let discovery = ApplicationDiscovery {
@@ -76,15 +87,35 @@ pub(crate) fn discover(
         packages: &packages_roots,
     };
     let first_root_gap = coverage.gaps.len();
-    let application = discovery.collect_application(&manifest, coverage)?;
+    let application = discovery.collect_application(&manifest, &mut links, coverage)?;
+    unread |= coverage.gaps.len() > first_root_gap;
     application_gaps.extend_from_slice(&coverage.gaps[first_root_gap..]);
     vendor.retain(|path| !application.contains(path));
-    let (mut development, development_gaps) = if with_development {
-        discovery.collect_development(&manifest)
-    } else {
-        Default::default()
-    };
-    development.retain(|path| !application.contains(path) && !vendor.contains(path));
+    let mut development = Development::default();
+    if with_development {
+        development = discovery.collect_development(&manifest);
+        links.append(&mut development.links);
+    }
+    development
+        .files
+        .retain(|path| !application.contains(path) && !vendor.contains(path));
+    development.helpers.retain(|path| {
+        !application.contains(path) && !vendor.contains(path) && !development.files.contains(path)
+    });
+    unread |= development.unread;
+    if with_development {
+        let is_read = |path: &PathBuf| {
+            [
+                &application,
+                &vendor,
+                &development.files,
+                &development.helpers,
+            ]
+            .iter()
+            .any(|files| files.contains(path))
+        };
+        unread = unread || !links_are_read(links, is_read);
+    }
     if vendor_root.is_some() {
         coverage.counts.insert("vendor_files".into(), vendor.len());
     }
@@ -96,8 +127,10 @@ pub(crate) fn discover(
         vendor,
         manifest,
         application_gaps,
-        development,
-        development_gaps,
+        development: development.files,
+        development_gaps: development.gaps,
+        dependency_helpers: development.helpers,
+        unread,
     })
 }
 
@@ -121,27 +154,60 @@ pub fn vendor_paths(root: &Path) -> Vec<PathBuf> {
     )
 }
 
+/// Whether every PHP file behind `links` that extraction did not follow was read elsewhere.
+fn links_are_read(mut links: Vec<PathBuf>, is_read: impl Fn(&PathBuf) -> bool) -> bool {
+    let mut visited = BTreeSet::new();
+    while let Some(link) = links.pop() {
+        let Ok(target) = link.canonicalize() else {
+            return false;
+        };
+        if !visited.insert(target.clone()) {
+            continue;
+        }
+        let mut files = BTreeSet::new();
+        if !target.is_dir() {
+            files.insert(target);
+        } else if collect(&target, &mut files, &mut links).is_err() {
+            return false;
+        }
+        if !files.iter().all(&is_read) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns false when an autoload path exists that extraction cannot read.
 fn collect_package(
     package: &Path,
     metadata: &Value,
     files: &mut BTreeSet<PathBuf>,
-) -> io::Result<()> {
+    links: &mut Vec<PathBuf>,
+) -> io::Result<bool> {
     let Some(autoload) = metadata.get("autoload").and_then(Value::as_object) else {
-        return collect(package, files);
+        collect(package, files, links)?;
+        return Ok(true);
     };
+    let mut complete = true;
     let paths = autoload_paths(autoload).filter_map(|(_, value)| value?.as_str());
-    for path in paths {
-        if let Ok(path) = package.join(path).canonicalize()
-            && path.starts_with(package)
-        {
-            if path.is_dir() {
-                collect(&path, files)?;
-            } else if php_path(&path) {
-                files.insert(path);
+    for name in paths {
+        let path = match package.join(name).canonicalize() {
+            Ok(path) if path.starts_with(package) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !name.contains('*') => {
+                continue;
             }
+            _ => {
+                complete = false;
+                continue;
+            }
+        };
+        if path.is_dir() {
+            collect(&path, files, links)?;
+        } else if php_path(&path) {
+            files.insert(path);
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +251,19 @@ struct Collected {
     roots: BTreeSet<PathBuf>,
     /// The directories skipped because they cannot be read. None makes them an error.
     unreadable: Option<BTreeSet<PathBuf>>,
+    /// Existing links to PHP that lead outside the accepted directories.
+    links: Vec<PathBuf>,
+}
+
+/// The PHP of the root package's `autoload-dev` paths.
+#[derive(Default)]
+struct Development {
+    files: BTreeSet<PathBuf>,
+    gaps: Vec<Gap>,
+    /// Projects map test helpers of their dependencies here. They are not project code.
+    helpers: BTreeSet<PathBuf>,
+    links: Vec<PathBuf>,
+    unread: bool,
 }
 
 struct ApplicationDiscovery<'a> {
@@ -197,6 +276,7 @@ impl ApplicationDiscovery<'_> {
     fn collect_application(
         &self,
         manifest: &Value,
+        links: &mut Vec<PathBuf>,
         coverage: &mut Coverage,
     ) -> io::Result<BTreeSet<PathBuf>> {
         let mut collected = Collected::default();
@@ -234,38 +314,60 @@ impl ApplicationDiscovery<'_> {
                     relative.to_string_lossy().into_owned()
                 }
             }));
+        links.append(&mut collected.links);
         Ok(collected.files)
     }
 
     /// Reads what it can, because this code must not prevent the analysis of the application.
-    fn collect_development(&self, manifest: &Value) -> (BTreeSet<PathBuf>, Vec<Gap>) {
-        let mut collected = Collected {
+    fn collect_development(&self, manifest: &Value) -> Development {
+        let collected = || Collected {
             unreadable: Some(BTreeSet::new()),
             ..Collected::default()
         };
-        let mut gaps = Vec::new();
+        let (mut own, mut helpers) = (collected(), collected());
+        let in_dependencies = ApplicationDiscovery {
+            vendor: &[],
+            ..*self
+        };
+        let mut development = Development::default();
         let mappings = manifest
             .get("autoload-dev")
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(autoload_paths);
         for (mapping, value) in mappings {
-            // Projects map test helpers of their dependencies here. They are not project code.
-            let dependency = value
-                .and_then(Value::as_str)
-                .is_some_and(|path| self.in_vendor(&self.project.join(path)));
-            if !dependency
-                && !self
-                    .collect_mapping(mapping, value, &mut collected)
-                    .unwrap_or(false)
-            {
-                gaps.push(gap("composer_development_root_unavailable"));
+            let path = value.and_then(Value::as_str);
+            let is_helper = path.is_some_and(|path| self.in_vendor(&self.project.join(path)));
+            let is_read = if is_helper {
+                in_dependencies.collect_mapping(mapping, value, &mut helpers)
+            } else {
+                self.collect_mapping(mapping, value, &mut own)
+            }
+            .unwrap_or(false);
+            if !is_read {
+                // A path that does not exist declares nothing.
+                development.unread |= path.is_none_or(|path| {
+                    path.contains('*') || !matches!(self.project.join(path).try_exists(), Ok(false))
+                });
+                if !is_helper {
+                    development
+                        .gaps
+                        .push(gap("composer_development_root_unavailable"));
+                }
             }
         }
-        for path in collected.unreadable.into_iter().flatten() {
-            gaps.push(unread("php_directory_unreadable", self.project, &path));
+        for path in own.unreadable.into_iter().flatten() {
+            development.unread = true;
+            development
+                .gaps
+                .push(unread("php_directory_unreadable", self.project, &path));
         }
-        (collected.files, gaps)
+        development.unread |= helpers.unreadable.is_some_and(|paths| !paths.is_empty());
+        development.links = own.links;
+        development.links.append(&mut helpers.links);
+        development.files = own.files;
+        development.helpers = helpers.files;
+        development
     }
 
     /// Returns whether the mapping names a readable root inside the project.
@@ -279,7 +381,7 @@ impl ApplicationDiscovery<'_> {
         if let Some(path) = value.and_then(Value::as_str) {
             let path = Path::new(path);
             let classmap_file = mapping == Mapping::Classmap && classmap_path(path);
-            for target in self.resolve(path, mapping == Mapping::Classmap)? {
+            for target in self.resolve(path, mapping == Mapping::Classmap, &mut collected.links)? {
                 accepted |= self.collect_root(&target, mapping, classmap_file, collected)?;
             }
         }
@@ -346,6 +448,10 @@ impl ApplicationDiscovery<'_> {
             let logical_path = Path::new(&name);
             let eligible_file = php_path(logical_path) || classmap && classmap_path(logical_path);
             let Some(path) = self.entry(directory, &name, 0)? else {
+                let path = directory.join(&name);
+                if path.is_symlink() && (path.is_dir() || eligible_file && path.is_file()) {
+                    collected.links.push(path);
+                }
                 continue;
             };
             if exclude_packages
@@ -367,7 +473,12 @@ impl ApplicationDiscovery<'_> {
         Ok(())
     }
 
-    fn resolve(&self, path: &Path, wildcard: bool) -> io::Result<Vec<PathBuf>> {
+    fn resolve(
+        &self,
+        path: &Path,
+        wildcard: bool,
+        links: &mut Vec<PathBuf>,
+    ) -> io::Result<Vec<PathBuf>> {
         let Some(relative) = self.relative(path) else {
             return Ok(Vec::new());
         };
@@ -379,13 +490,18 @@ impl ApplicationDiscovery<'_> {
                 if wildcard && name.as_encoded_bytes().contains(&b'*') {
                     for entry in fs::read_dir(&path)? {
                         let entry = entry?;
-                        if matches_component(
+                        if !matches_component(
                             name.as_encoded_bytes(),
                             entry.file_name().as_encoded_bytes(),
-                        ) && let Some(target) = self.entry(&path, &entry.file_name(), 0)?
-                            && target.is_dir()
-                        {
-                            next.push(target);
+                        ) {
+                            continue;
+                        }
+                        match self.entry(&path, &entry.file_name(), 0)? {
+                            Some(target) if target.is_dir() => next.push(target),
+                            None if entry.path().is_symlink() && entry.path().is_dir() => {
+                                links.push(entry.path())
+                            }
+                            _ => {}
                         }
                     }
                 } else if let Some(target) = self.entry(&path, name, 0)? {
@@ -494,15 +610,18 @@ fn json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn collect(root: &Path, files: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+/// Collects PHP files and reports the links that it does not follow.
+fn collect(root: &Path, files: &mut BTreeSet<PathBuf>, links: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let path = entry.path();
         if kind.is_dir() {
-            collect(&path, files)?;
+            collect(&path, files, links)?;
         } else if kind.is_file() && php_path(&path) {
             files.insert(path);
+        } else if kind.is_symlink() && (path.is_dir() || php_path(&path) && path.is_file()) {
+            links.push(path);
         }
     }
     Ok(())

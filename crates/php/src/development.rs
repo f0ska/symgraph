@@ -17,23 +17,29 @@ use mago_php_version::PHPVersion;
 use mago_syntax::parser::parse_file;
 use symgraph_graph::Evidence;
 
-use crate::{SourceLocation, deprecations::Deprecations, facts, inputs::unread, parse_error};
+use crate::{
+    SourceLocation, declaration_limits::DeclarationLimits, deprecations::Deprecations, facts,
+    inputs::unread, parse_error,
+};
 
 /// Adds the deprecated uses in `files` to `evidence`, and nothing else about them.
 /// It takes over the metadata of the application because these classes must not change
-/// any other evidence. Call it when the rest of the extraction is finished.
+/// any other evidence, and returns the metadata with them. Call it when the rest of the
+/// extraction from application PHP is finished.
 /// A file that cannot be read or analyzed is a gap, so the other evidence stays usable.
 pub(crate) fn extract(
     root: &Path,
     files: BTreeSet<PathBuf>,
     (version, plugins, deprecations): (PHPVersion, &PluginRegistry, &Deprecations),
     (mut metadata, mut symbol_references): (CodebaseMetadata, SymbolReferences),
+    limits: &mut DeclarationLimits,
     evidence: &mut Evidence,
-) {
+) -> (CodebaseMetadata, SymbolReferences) {
     let mut readable = Vec::new();
     let mut locations = BTreeMap::new();
     for path in files {
         let Ok(file) = File::read(root, &path, FileType::Host) else {
+            limits.unread();
             let gap = unread("php_file_unreadable", root, &path);
             evidence.development_gaps.push(gap);
             continue;
@@ -42,17 +48,19 @@ pub(crate) fn extract(
         let arena = LocalArena::new();
         let program = parse_file(&arena, &file);
         if program.has_errors() {
+            limits.parse_error(&file);
             evidence.development_gaps.push(parse_error(path, &file));
             continue;
         }
         let names = NameResolver::new(&arena).resolve(program);
+        limits.declarations(program.statements.as_slice(), &names);
         metadata.extend(scan_program(&arena, &file, program, &names, version));
         let lines = file.lines.clone();
         locations.insert(file.id, SourceLocation { path, lines });
         readable.push(file);
     }
     if readable.is_empty() {
-        return;
+        return (metadata, symbol_references);
     }
     populate_codebase(
         &mut metadata,
@@ -90,4 +98,5 @@ pub(crate) fn extract(
             scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
         ));
     }
+    (metadata, symbol_references)
 }

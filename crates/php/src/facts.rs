@@ -260,6 +260,21 @@ pub(crate) fn enclosing(
         )
 }
 
+pub(crate) fn mago_issue(
+    location: &SourceLocation,
+    scopes: &[(Span, Span, Identity)],
+    code: &'static str,
+    message: String,
+    span: Span,
+) -> MagoIssue {
+    MagoIssue {
+        locator: location.span_locator(span),
+        code,
+        message,
+        source: enclosing(scopes, location, span.start.offset, span.end.offset),
+    }
+}
+
 impl FileFacts<'_, '_> {
     fn enclosing(&self, start: u32, end: u32) -> Identity {
         enclosing(self.scopes, self.location, start, end)

@@ -1,7 +1,10 @@
 mod arguments;
+mod certain_errors;
+mod declaration_limits;
 mod deprecations;
 mod development;
 mod di;
+mod entity_nullability;
 mod event_origins;
 mod facts;
 mod inputs;
@@ -31,6 +34,7 @@ use mago_span::Span;
 use mago_syntax::parser::parse_file;
 use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
 
+use declaration_limits::DeclarationLimits;
 pub use inputs::vendor_paths;
 use method_references::MethodReferences;
 pub use target_version::TargetVersion;
@@ -47,7 +51,8 @@ pub fn extract_with_wiring(
 }
 
 /// Extracts the evidence of [`extract`] for `target` instead of the project version and adds
-/// the deprecated uses at that version, including those in Composer `autoload-dev` paths.
+/// the deprecated uses at that version, including those in Composer `autoload-dev` paths,
+/// the mapped entity properties and the expressions that certainly throw.
 pub fn extract_for_analysis(root: &Path, target: TargetVersion) -> Result<Evidence, SourceFailure> {
     extract_at(root, &Default::default(), Some(target))
 }
@@ -96,6 +101,10 @@ fn extract_at(
     let mut application_gaps = sources.application_gaps;
     let mut locations = BTreeMap::new();
     let mut clone_overrides = di::CloneOverrides::default();
+    let mut limits = DeclarationLimits::default();
+    if sources.unread {
+        limits.unread();
+    }
     for (paths_to_scan, file_type) in [
         (sources.vendor, FileType::Vendored),
         (sources.application, FileType::Host),
@@ -107,6 +116,7 @@ fn extract_at(
             let arena = LocalArena::new();
             let program = parse_file(&arena, &file);
             if program.has_errors() {
+                limits.parse_error(&file);
                 let gap = parse_error(path, &file);
                 if file_type == FileType::Host {
                     application_gaps.push(gap.clone());
@@ -116,6 +126,9 @@ fn extract_at(
                 let names = NameResolver::new(&arena).resolve(program);
                 if !wiring.bindings.is_empty() {
                     clone_overrides.scan(program, &names);
+                }
+                if target.is_some() {
+                    limits.declarations(program.statements.as_slice(), &names);
                 }
                 metadata.extend(scan_program(&arena, &file, program, &names, version));
                 if file_type == FileType::Host {
@@ -158,6 +171,8 @@ fn extract_at(
     let mut origins = event_origins::EventOrigins::new(version);
     let mut messenger = messenger::MessengerOrigins::default();
     let mut signatures = BTreeMap::new();
+    let mut errors = certain_errors::Candidates::default();
+    let mut getters = entity_nullability::Getters::default();
     let plugins = PluginRegistry::with_library_providers();
     let bindings = di::Bindings::new(&metadata, wiring, clone_overrides);
     for file in application {
@@ -178,6 +193,7 @@ fn extract_at(
             .analyze_with_artifacts(program, &mut result)
             .map_err(|_| failure("php_analysis_failed"))?;
         if let Some(deprecations) = &deprecations {
+            getters.scan(program);
             evidence.deprecations.extend(deprecations.uses(
                 &arena,
                 &file,
@@ -190,6 +206,23 @@ fn extract_at(
             .editor_data(&file.contents, &metadata)
             .unwrap_or_default();
         let methods = MethodReferences::new(&editor);
+        if target.is_some() {
+            errors.collect(
+                &certain_errors::AnalyzedFile {
+                    file: &file,
+                    program,
+                    names: &names,
+                    analysis: &result,
+                    methods: &methods,
+                    location: &locations[&file.id],
+                    scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+                },
+                &metadata,
+                &limits,
+                &locations,
+                &evidence.application_files,
+            );
+        }
         let first_occurrence = evidence.occurrences.len();
         let first_gap = coverage.gaps.len();
         facts::extract_file(
@@ -233,12 +266,27 @@ fn extract_at(
     messenger.extend(&mut evidence, &signatures, &metadata);
     origins.extend(&mut evidence, &mut coverage.gaps, &signatures);
     if let Some(deprecations) = &deprecations {
+        evidence.mapped_properties = entity_nullability::mapped_properties(
+            &metadata,
+            &getters,
+            &locations,
+            &evidence.application_files,
+        );
         evidence.development_gaps = sources.development_gaps;
-        development::extract(
+        let loaded = development::extract(
             &root,
             sources.development,
             (version, &plugins, deprecations),
             (metadata, symbol_references),
+            &mut limits,
+            &mut evidence,
+        );
+        errors.decide(
+            &root,
+            sources.dependency_helpers,
+            version,
+            loaded,
+            limits,
             &mut evidence,
         );
     }

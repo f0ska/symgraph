@@ -33,7 +33,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### PHP
 
-1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores classmap generation filters. It reads `autoload-dev` only for the [deprecation check](#deprecations) of `analyze`. Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
+1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores classmap generation filters. It reads `autoload-dev` only for the [deprecation](#deprecations) and [certain error](#certain-errors) checks of `analyze`. Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
 2. Use [Mago's project metadata and editor artifacts](feasibility.md#mago-as-an-embedded-library). Index class, interface, method and function declarations, inheritance, implementations, named uses and call sites. Preserve project-relative source spans and enclosing symbols.
 3. Exercise direct function calls, instance and static method calls, inherited methods, union receivers, PHPDoc generics and dynamic selectors. Record unsupported cases and their locators. Do not implement a second type engine.
 4. Recognize dispatch calls only with evidence of the Symfony dispatcher contract. Honor explicit literal event names. For an omitted name, infer the event class only when justified by the event argument. Mark ambiguous receiver, dispatcher or event identity as possible or unresolved. A matching method name alone is insufficient.
@@ -138,11 +138,11 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, and reports deprecated PHP. It accepts `--project`, `--console`, `--diagnostics` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP and PHP that throws an error whenever it runs. It accepts `--project`, `--console`, `--diagnostics` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect no deprecations.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect neither deprecations, entity mappings nor certain errors.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
@@ -152,22 +152,22 @@ Stdout is one JSON object with `environment`, `php_version`, `findings`, `total`
 
 | Field | Meaning |
 |---|---|
-| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site or listener registration. Deprecations with the same locator, reason and message are one finding. |
+| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site, listener registration, or property or getter that rejects null. Deprecations or certain errors with the same locator, reason and message are one finding. |
 | `findings[].check`, `reason` | The check and what it found. |
 | `findings[].level` | `confirmed`, `possible` or `deprecated`. |
 | `findings[].doubt` | For a `possible` finding, a fixed code that says why it can be wrong. |
-| `findings[].message` | For a deprecation, the unchanged message from Mago. Only this text names the symbol. |
-| `findings[].subject` | Absent for a deprecation. Otherwise the missing route, the event key of a workflow registration, or the event class that is never constructed. An event on an additional dispatcher names its `dispatcher`. |
-| `findings[].source`, `locator` | The enclosing PHP symbol or file and the reference site, or the registered callable and its declaration. When only its class is declared in application PHP, `locator` is that class. A Twig locator has the kind `twig`, the project-relative `path` and the one-based `line`. |
+| `findings[].message` | For a deprecation or a certain error, the unchanged message from Mago. Only this text names the symbol. |
+| `findings[].subject` | Absent for a deprecation and a certain error. Otherwise the missing route, the event key of a workflow registration, the event class that is never constructed, or the mapped property as `Class::$property` with its declaring class. The kind `property` appears only in this report, and queries do not accept it. An event on an additional dispatcher names its `dispatcher`. |
+| `findings[].source`, `locator` | The enclosing PHP symbol or file and the reference site, or the registered callable and its declaration. For entity nullability, the class and its property, or the getter and its declaration. When only its class is declared in application PHP, `locator` is that class. A Twig locator has the kind `twig`, the project-relative `path` and the one-based `line`. |
 | `findings[].registration` | For a listener, the Console locator of its registration. A callable without a usable name, such as an anonymous closure, has no `source`, and its `locator` is the same Console locator. |
 | `total` | The number of findings at each level. |
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
-| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. |
-| `checks[].undecided` | References, registrations and inputs that could not be checked, counted by reason and separately from `examined`. |
+| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. |
+| `checks[].undecided` | References, registrations, mapped properties, expressions and inputs that could not be checked, counted by reason and separately from `examined`. |
 
-A `confirmed` finding means that the exact name is absent from the stock Symfony export under the [assumptions](#analyze-assumptions) below. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
+A `confirmed` finding means that the code is wrong under the [assumptions](#analyze-assumptions) below. The exact route, workflow, place or transition name is absent from the stock Symfony export, or PHP throws an `Error` whenever it runs the expression. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
-Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Unread Twig templates count only in the route check.
+Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the route check.
 
 `--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check and lists at most 50 undecided locators per check. Separate lines report phase timings.
 
@@ -264,7 +264,7 @@ A registered callable whose first parameter has no single native class type is u
 
 The check `deprecations` reports deprecated uses that Mago finds in application PHP and in the root package’s Composer `autoload-dev` paths, which usually hold the tests. Every finding is `deprecated`, and its `reason` is the Mago code.
 
-The `autoload-dev` files are analyzed after the application, so their classes change no other check. Mappings into the vendor directory are skipped. A mapping that names no readable path in the project is undecided with the reason `composer_development_root_unavailable`. Unreadable files and directories there are undecided too and do not stop the other checks. Queries do not read these files.
+The `autoload-dev` files are analyzed after the application, so their classes add no finding to another check. They can only remove a [certain error](#certain-errors) or leave it undecided. Mappings into the vendor directory are skipped here. A mapping that names no readable path in the project is undecided with the reason `composer_development_root_unavailable`. Unreadable files and directories there are undecided too and do not stop the other checks. Queries do not read these files.
 
 | Source | Reported uses |
 |---|---|
@@ -284,6 +284,74 @@ An empty result does not prove that no deprecation exists.
 - Deprecations of the container, Twig and the runtime are not checked.
 
 The target version affects only syntax and language features. Symbols marked as deprecated are reported at every version, and so are internal functions that a later version deprecates. Code behind a `PHP_VERSION_ID` guard is reported too.
+
+### Entity nullability
+
+The check `entity_nullability` compares the Doctrine mapping of a property with its native PHP types. It reports a mapping that allows null where PHP rejects it. The opposite direction, a PHP type that allows null for a column that forbids it, is not reported.
+
+The check covers properties that application PHP declares, including those of traits, embeddables and mapped superclasses and promoted constructor parameters. A mapped property has the attribute `Column`, `ManyToOne`, or `OneToOne` without `mappedBy`, from the namespace `Doctrine\ORM\Mapping`. A property with the attribute `Id` is skipped, because Doctrine never makes its columns nullable.
+
+| Mapping | Allows null |
+|---|---|
+| `Column` | Only with `nullable: true` |
+| `ManyToOne` or `OneToOne` without `JoinColumn` | Always |
+| `ManyToOne` or `OneToOne` with `JoinColumn` | When any `JoinColumn` has `nullable: true`, `nullable: null` or no `nullable` |
+
+These defaults were verified against `doctrine/orm` 2.20, 3.7.7 and 3.8. A positional argument is bound through the constructor of the installed attribute class, because the position of `nullable` differs between versions.
+
+| Finding | Case |
+|---|---|
+| `property_rejects_null` | The native type of the property rejects null. Its getters add no finding. |
+| `getter_rejects_null` | The property accepts null, and the native return type of a getter rejects it. Each getter is one finding. |
+
+A getter is a non-static method in application PHP whose whole body is `return $this-><property>;`. It can be declared in a descendant of the class that declares the property. A getter in a trait counts only when that trait declares the property. A missing native type accepts null. PHPDoc types neither create nor remove a finding.
+
+Every finding is `possible` with the doubt `null_rows_not_checked`, because the check does not know whether the database holds null.
+
+These properties are undecided.
+
+| Reason | Case |
+|---|---|
+| `mapping_nullable_unknown` | Mago does not infer the value of `nullable` or `mappedBy`, or a positional argument has no known parameter, for example when the attribute class is not installed. |
+| `property_hook` | The mapping allows null, and the property or its redeclaration in a descendant has a `get` or `set` hook, which can replace null. |
+
+The check does not read annotation, XML and PHP mappings, `AttributeOverrides` or `AssociationOverrides`. An application without attribute mappings has zero `examined` properties.
+
+### Certain errors
+
+The check `certain_errors` reports expressions in application PHP that throw a PHP `Error` in every execution that reaches them. It does not check whether anything reaches them. Every finding is `confirmed`, and its `reason` is the Mago code.
+
+The check starts from the issues of the Mago analyzer and keeps only those that native declarations and visible control flow prove. A Mago suppression comment, such as `@mago-ignore analysis:null-argument`, removes its finding.
+
+| Finding | Case |
+|---|---|
+| `non-existent-class-like` | `Name::CONSTANT` where no loaded PHP declares the class or an alias with its name. |
+| `too-few-arguments` | A call of an application method without a required parameter. |
+| `null-argument` | The literal `null` for a parameter of an application method whose native type rejects null. |
+| `method-access-on-null` | A method call on a local variable that a condition in the same function proved to be null or falsy. |
+
+The check covers only these four shapes. An empty result does not prove the absence of errors. Code in traits and attributes is skipped.
+
+A missing class is skipped when the same file passes it to `class_exists`, `interface_exists`, `enum_exists` or `trait_exists`.
+
+The two argument findings require a receiver with a certain native class.
+
+- A class name, `self` or `parent` in a static call
+- `$this`, or `new` with a class name
+- A property of `$this`, or a parameter of the same function that the function never changes, whose native type names only classes or null and whose type PHPDoc does not change
+
+Every method that can run at the call must reject it, including overrides in application, vendor and `autoload-dev` PHP. A nullsafe call counts only on a receiver that cannot be null. Unpacked arguments, `static::`, PHPDoc methods, functions and constructors are skipped. In a closure or arrow function, `self`, `parent`, `$this` and its properties are skipped too, because another object or class can be bound to it. A call that reaches a class with several declarations of the same name is skipped.
+
+A null receiver requires one of these conditions, and nothing that can change the variable between the condition and the call.
+
+- `$x` or `$x !== null` was false. The call is in the `else` branch or follows an `if` whose body leaves the statement list.
+- `!$x`, `empty($x)` or `$x === null` was true. The call is in the body of that `if`.
+
+After `$x`, `!$x` or `empty($x)` the value can be an object that converts to false, such as an empty `SimpleXMLElement`. The call is skipped when such a class or its descendant has the method or `__call`. Other conditions, including `null === $x`, prove nothing here.
+
+Candidates are decided after the `autoload-dev` files are loaded. The check then also reads the files of the `autoload-dev` mappings into the vendor directory, but only for their declarations. They are not analyzed or counted.
+
+A candidate is undecided with the reason `class_declaration_unread` when its class, or a descendant that matters, can be declared in PHP that was not read. This includes vendor and `autoload-dev` PHP. A file with a parse error counts only when it contains the short name of such a class.
 
 ### Analyze assumptions
 
@@ -305,6 +373,13 @@ The workflow check also relies on the following assumptions.
 The workflow and event class checks also rely on the following assumption.
 
 - The default listener export describes the application's `event_dispatcher`.
+
+The certain error check also relies on the following assumptions.
+
+- The Composer autoload paths, `autoload-dev` included, and Mago's stubs declare every class that application code uses.
+- A class generated at runtime, such as a proxy or a test double, keeps the parameters of the methods it overrides.
+- Composer loads only files with a PHP extension that extraction reads, and a class alias is registered by a direct call of `class_alias`.
+- The target version is at least PHP 7.1, where a missing argument throws.
 
 ## Cross-checks
 

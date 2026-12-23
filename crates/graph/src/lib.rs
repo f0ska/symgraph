@@ -13,6 +13,8 @@ pub enum Kind {
     Class,
     Method,
     Function,
+    /// A PHP property. Only the report of `analyze` names one.
+    Property,
     Service,
     Event,
     Message,
@@ -366,13 +368,21 @@ pub struct Evidence {
     /// The classes that `new` expressions in application PHP construct.
     pub constructed_classes: std::collections::BTreeSet<Identity>,
     /// The number of files read from the Composer `autoload-dev` paths. Only extraction for
-    /// `analyze` reads them, and only for `deprecations`.
+    /// `analyze` reads them, for `deprecations` and to decide `certain_errors`.
     pub development_files: usize,
     /// The gaps that leave `autoload-dev` code unread.
     pub development_gaps: Vec<Gap>,
     /// Deprecated uses in application and `autoload-dev` PHP. Only extraction for `analyze`
     /// collects them.
-    pub deprecations: std::collections::BTreeSet<Deprecation>,
+    pub deprecations: std::collections::BTreeSet<MagoIssue>,
+    /// Entity properties that application PHP maps with Doctrine attributes. Only extraction
+    /// for `analyze` collects them.
+    pub mapped_properties: std::collections::BTreeSet<MappedProperty>,
+    /// Expressions in application PHP that throw a PHP `Error` whenever they run. Only
+    /// extraction for `analyze` collects them.
+    pub certain_errors: std::collections::BTreeSet<MagoIssue>,
+    /// Expressions that would be in `certain_errors` if all PHP had been read.
+    pub undecided_errors: std::collections::BTreeSet<Undecided>,
 }
 
 impl Evidence {

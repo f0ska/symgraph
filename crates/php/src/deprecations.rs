@@ -13,7 +13,7 @@ use mago_names::ResolvedNames;
 use mago_php_version::PHPVersion;
 use mago_span::Span;
 use mago_syntax::cst::Program;
-use symgraph_graph::{Deprecation, Identity};
+use symgraph_graph::{Identity, MagoIssue};
 
 use crate::{SourceLocation, facts};
 
@@ -60,18 +60,12 @@ impl Deprecations {
         (program, names, analysis): (&Program<'arena>, &ResolvedNames<'arena>, &AnalysisResult),
         location: &SourceLocation,
         scopes: &[(Span, Span, Identity)],
-    ) -> impl Iterator<Item = Deprecation> {
+    ) -> impl Iterator<Item = MagoIssue> {
         self.issues(arena, file, program, names, analysis)
             .into_iter()
             .map(move |issue| {
                 debug_assert_eq!(issue.span.file_id, file.id);
-                let (start, end) = (issue.span.start.offset, issue.span.end.offset);
-                Deprecation {
-                    locator: location.span_locator(issue.span),
-                    code: issue.code,
-                    message: issue.message,
-                    source: facts::enclosing(scopes, location, start, end),
-                }
+                facts::mago_issue(location, scopes, issue.code, issue.message, issue.span)
             })
     }
 

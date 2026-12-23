@@ -30,7 +30,8 @@ Use the same selection for every command.
   symgraph callers <callable>       Find direct PHP calls
   symgraph origins <callable>       Find dispatches for registered listeners and message handlers
 
-  symgraph analyze                  Check current files for broken links and deprecated PHP
+  symgraph analyze                  Check current files for broken links, entity null mismatches,
+                                    certain PHP errors and deprecated PHP
 
 Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
 The 'event:<key>' subject selects the default dispatcher.
@@ -59,7 +60,9 @@ Checks
   The workflow check covers application listeners of workflow.* events.
   The event class check covers application listeners of event classes that are never constructed.
   The deprecation check covers deprecated PHP in application files.
-  A confirmed finding names something absent from the dev exports.
+  The entity nullability check covers Doctrine attribute mappings that allow null where PHP rejects it.
+  The certain error check covers a few PHP errors that occur whenever the code runs.
+  A confirmed finding names something absent from the dev exports or throws whenever it runs.
   A possible finding needs a search before you act on it.
   A deprecated finding works now and must change in a later PHP migration.
   The exit status is zero whenever a report is produced, with or without findings.

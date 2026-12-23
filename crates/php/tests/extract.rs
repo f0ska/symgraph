@@ -1,7 +1,11 @@
+#[path = "extract/certain_errors.rs"]
+mod certain_errors;
 #[path = "extract/construction.rs"]
 mod construction;
 #[path = "extract/deprecations.rs"]
 mod deprecations;
+#[path = "extract/entity_nullability.rs"]
+mod entity_nullability;
 #[path = "extract/event_dispatcher.rs"]
 mod event_dispatcher;
 #[path = "extract/messenger.rs"]

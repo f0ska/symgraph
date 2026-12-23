@@ -1,18 +1,28 @@
 # SymGraph backlog
 
-Checks that find broken links between PHP and Symfony configuration and deprecated PHP are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
+Checks that find broken links between PHP and Symfony configuration, mismatches between entity mappings and PHP types, PHP that certainly throws, and deprecated PHP are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
 
 ## Next in priority order
 
-Maintain the checks of the [`analyze` command](prototype.md#analyze). PHP type errors remain the responsibility of Mago. Each finding has one of three levels.
+Maintain the checks of the [`analyze` command](prototype.md#analyze). The [certain error check](prototype.md#certain-errors) reports a Mago issue only when native declarations and control flow prove that PHP throws. Every other PHP type error remains the responsibility of Mago. Each finding has one of three levels.
 
-- `confirmed` means that the exact route, workflow, place or transition name is absent from the stock Symfony exports under the [documented assumptions](prototype.md#analyze-assumptions). It can be wrong in an atypical application.
-- `possible` means that an agent must check the finding by search first. Every event class finding has this level.
+- `confirmed` means that the code is wrong under the [documented assumptions](prototype.md#analyze-assumptions). The exact route, workflow, place or transition name is absent from the stock Symfony exports, or the PHP expression throws whenever it runs. It can be wrong in an atypical application.
+- `possible` means that an agent must check the finding by search first. The check does not see everything that decides the case. Every event class and entity nullability finding has this level, and its `doubt` names what was not checked.
 - `deprecated` means that the code works now and must change in a later PHP migration. Every deprecation finding has this level.
 
 Add an exception for a case under these assumptions only after a real false finding.
 
-The planned route, workflow, event class and deprecation checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
+Add a new check only when it does at least one of the following.
+
+- It compares two sources, such as an entity mapping and a PHP type.
+- It reduces Mago's noise to a few exact findings.
+
+Two proposals were rejected.
+
+- A ranking of the declarations that cause `mixed` types.
+- The opposite nullability direction, where the mapping forbids null and the PHP type allows it.
+
+The planned route, workflow, event class, deprecation, entity nullability and certain error checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
 
 ## Implemented
 
@@ -24,6 +34,8 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
 - [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
 - [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP and Composer `autoload-dev` paths at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
+- [x] **Entity nullability** — Report native property and getter types in application PHP that reject a null their Doctrine attribute mapping allows, as `possible` findings.
+- [x] **Certain errors** — Report constants of missing classes, rejected arguments of application methods and method calls on null that throw whenever they run, as `confirmed` findings decided from Mago’s issues.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.

@@ -1,6 +1,9 @@
-//! Checks that compare references in application code with loaded configuration.
+//! Checks that compare application code with loaded configuration and entity mappings, and
+//! report the deprecations and certain errors in it.
 
+mod certain_errors;
 mod deprecations;
+mod entities;
 mod events;
 mod listeners;
 mod workflows;
@@ -11,7 +14,7 @@ use serde::Serialize;
 
 use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure};
 
-pub use deprecations::Deprecation;
+pub use entities::{MappedProperty, NullRejection};
 pub use workflows::Workflow;
 
 const UNDECIDED_SAMPLE_LIMIT: usize = 50;
@@ -25,10 +28,39 @@ pub struct RouteReference {
     pub locator: Locator,
 }
 
+/// One issue that Mago reports. Equal issues are one finding, so the order of the fields is the
+/// report order.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MagoIssue {
+    pub locator: Locator,
+    pub code: &'static str,
+    /// The unchanged message from Mago.
+    pub message: String,
+    /// The enclosing symbol or file.
+    pub source: Identity,
+}
+
+impl MagoIssue {
+    fn finding(&self, check: &'static str, level: Level) -> Finding {
+        Finding {
+            check,
+            reason: self.code,
+            level,
+            doubt: None,
+            message: Some(self.message.clone()),
+            subject: None,
+            source: Some(self.source.clone()),
+            locator: self.locator.clone(),
+            registration: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
-    /// The name is absent from the stock Symfony export under the documented assumptions.
+    /// The code is wrong under the documented assumptions: it uses a name that is absent from
+    /// the stock Symfony export, or it throws a PHP `Error` whenever it runs.
     Confirmed,
     /// The finding needs a search before anyone acts on it.
     Possible,
@@ -51,14 +83,14 @@ pub struct Finding {
     /// Why a possible finding can be wrong.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doubt: Option<&'static str>,
-    /// What Mago says about a deprecated use. Only this text names the symbol.
+    /// What Mago says about a deprecated use or a certain error. Only this text names the symbol.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<Identity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Identity>,
-    /// The PHP or Twig site, or the registration when no PHP site is known.
+    /// The PHP or Twig site or declaration, or the registration when no PHP site is known.
     pub locator: Locator,
     /// The Console record of the registered listener.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,7 +114,8 @@ pub struct UndecidedCount {
 pub struct Check {
     pub check: &'static str,
     pub status: Status,
-    /// References and registrations compared with the configuration, or analyzed PHP files.
+    /// References and registrations compared with the configuration, analyzed PHP files, or
+    /// mapped entity properties.
     /// Undecided entries are counted separately.
     pub examined: usize,
     pub undecided: Vec<UndecidedCount>,
@@ -152,7 +185,9 @@ pub fn analyze(
     check_routes(evidence, routes, unread.clone(), &mut report);
     workflows::check(evidence, unread.clone(), &mut report);
     events::check(evidence, unread.clone(), &mut report);
-    deprecations::check(evidence, unread, &mut report);
+    deprecations::check(evidence, unread.clone(), &mut report);
+    entities::check(evidence, unread.clone(), &mut report);
+    certain_errors::check(evidence, unread, &mut report);
     for finding in &report.findings {
         match finding.level {
             Level::Confirmed => report.total.confirmed += 1,

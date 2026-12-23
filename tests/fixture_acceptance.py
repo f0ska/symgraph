@@ -539,13 +539,17 @@ class Acceptance(unittest.TestCase):
             "undecided": [{"reason": "event_class_unknown", "count": 10}],
         }, {
             "check": "deprecations", "status": "complete", "examined": 16, "undecided": [],
+        }, {
+            "check": "entity_nullability", "status": "complete", "examined": 0, "undecided": [],
+        }, {
+            "check": "certain_errors", "status": "complete", "examined": 16, "undecided": [],
         }])
 
         diagnosed = self.analyze("--diagnostics")
         self.assertEqual(diagnosed.returncode, 0, diagnosed.stderr)
         self.assertEqual(diagnosed.stdout, run.stdout)
         lines = diagnosed.stderr.decode().splitlines()
-        routes, workflows, events, _ = json.loads(next(line.removeprefix("diagnostics ") for line in lines
+        routes, workflows, events, *_ = json.loads(next(line.removeprefix("diagnostics ") for line in lines
                                             if line.startswith("diagnostics ")))["checks"]
         undecided, template = routes["undecided"]
         listener, = workflows["undecided"]

@@ -18,10 +18,10 @@ fn reference(line: u32, name: Result<&str, &'static str>) -> RouteReference {
     }
 }
 
-fn deprecation(line: u32, message: &str) -> Deprecation {
-    Deprecation {
+fn issue(line: u32, code: &'static str, message: &str) -> MagoIssue {
+    MagoIssue {
         locator: site(line),
-        code: "deprecated-method",
+        code,
         message: message.to_owned(),
         source: Identity::new(Kind::Method, "Example::run"),
     }
@@ -70,17 +70,68 @@ fn evidence() -> [Evidence; 2] {
 }
 
 #[test]
-fn route_report_separates_findings_from_undecided_references() {
+fn report_separates_findings_from_undecided_entries() {
     let mut evidence = evidence();
     evidence[0].application_files = ["src/Example.php".to_owned()].into();
     evidence[0].development_files = 2;
     evidence[0].development_gaps = evidence[0].application_gaps.clone();
     evidence[0].deprecations = [
-        deprecation(6, "Call to deprecated method: `Api::old`."),
-        deprecation(5, "Call to deprecated method: `Api::older`."),
-        deprecation(5, "Call to deprecated method: `Api::old`."),
-        deprecation(5, "Call to deprecated method: `Api::old`."),
+        issue(
+            6,
+            "deprecated-method",
+            "Call to deprecated method: `Api::old`.",
+        ),
+        issue(
+            5,
+            "deprecated-method",
+            "Call to deprecated method: `Api::older`.",
+        ),
+        issue(
+            5,
+            "deprecated-method",
+            "Call to deprecated method: `Api::old`.",
+        ),
+        issue(
+            5,
+            "deprecated-method",
+            "Call to deprecated method: `Api::old`.",
+        ),
     ]
+    .into();
+    let property = |line, name: &str, rejections| MappedProperty {
+        locator: site(line),
+        property: Identity::new(Kind::Property, format!("App\\Order::${name}")),
+        class: Identity::new(Kind::Class, "App\\Order"),
+        rejections,
+    };
+    let getter = |line, name: &str| NullRejection::Getter {
+        method: Identity::new(Kind::Method, name),
+        locator: site(line),
+    };
+    evidence[0].mapped_properties = [
+        property(20, "accepted", Ok(vec![])),
+        property(21, "typed", Ok(vec![NullRejection::Property])),
+        property(
+            22,
+            "read",
+            Ok(vec![
+                getter(31, "App\\Child::read"),
+                getter(30, "App\\Order::getRead"),
+            ]),
+        ),
+        property(23, "hooked", Err("property_hook")),
+    ]
+    .into();
+    evidence[0].certain_errors = [
+        issue(41, "too-few-arguments", "Too few arguments."),
+        issue(40, "null-argument", "The argument is `null`."),
+    ]
+    .into();
+    evidence[0].undecided_errors = [Undecided {
+        reason: "class_declaration_unread",
+        locator: Some(site(42)),
+        source: Some(Identity::new(Kind::Method, "Example::run")),
+    }]
     .into();
     let report = analyze(&evidence, Ok(["home".to_owned()].into()), "8.6.0".into());
     let finding = |line: u32| {
@@ -103,6 +154,27 @@ fn route_report_separates_findings_from_undecided_references() {
             "locator": site(line),
         })
     };
+    let certain = |line: u32, reason: &str, message: &str| {
+        json!({
+            "check": "certain_errors",
+            "reason": reason,
+            "level": "confirmed",
+            "message": message,
+            "source": {"kind": "method", "name": "Example::run"},
+            "locator": site(line),
+        })
+    };
+    let rejected = |line: u32, reason: &str, property: &str, kind: &str, source: &str| {
+        json!({
+            "check": "entity_nullability",
+            "reason": reason,
+            "level": "possible",
+            "doubt": "null_rows_not_checked",
+            "subject": {"kind": "property", "name": format!("App\\Order::${property}")},
+            "source": {"kind": kind, "name": source},
+            "locator": site(line),
+        })
+    };
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
         json!({
@@ -115,8 +187,14 @@ fn route_report_separates_findings_from_undecided_references() {
                 "subject": {"kind": "route", "name": "missing"},
                 "source": {"kind": "file", "name": "templates/a.html.twig"},
                 "locator": {"kind": "twig", "path": "templates/a.html.twig", "line": 1},
-            }, deprecated(5, "old"), deprecated(5, "older"), deprecated(6, "old")],
-            "total": {"confirmed": 3, "possible": 0, "deprecated": 3},
+            },
+            deprecated(5, "old"), deprecated(5, "older"), deprecated(6, "old"),
+            rejected(21, "property_rejects_null", "typed", "class", "App\\Order"),
+            rejected(30, "getter_rejects_null", "read", "method", "App\\Order::getRead"),
+            rejected(31, "getter_rejects_null", "read", "method", "App\\Child::read"),
+            certain(40, "null-argument", "The argument is `null`."),
+            certain(41, "too-few-arguments", "Too few arguments.")],
+            "total": {"confirmed": 5, "possible": 3, "deprecated": 3},
             "checks": [{
                 "check": "routes",
                 "status": "complete",
@@ -141,6 +219,22 @@ fn route_report_separates_findings_from_undecided_references() {
                 "status": "complete",
                 "examined": 3,
                 "undecided": [{"reason": "php_parse_error", "count": 2}],
+            }, {
+                "check": "entity_nullability",
+                "status": "complete",
+                "examined": 3,
+                "undecided": [
+                    {"reason": "php_parse_error", "count": 1},
+                    {"reason": "property_hook", "count": 1},
+                ],
+            }, {
+                "check": "certain_errors",
+                "status": "complete",
+                "examined": 1,
+                "undecided": [
+                    {"reason": "class_declaration_unread", "count": 1},
+                    {"reason": "php_parse_error", "count": 1},
+                ],
             }],
         })
     );
