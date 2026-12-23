@@ -7,12 +7,31 @@ use super::*;
 type Key = (Kind, String, Option<String>);
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct MethodConstraint {
+    class: Option<String>,
+    method: Option<String>,
+}
+
+impl MethodConstraint {
+    fn matches(&self, target: &Key) -> bool {
+        if target.0 != Kind::Method {
+            return false;
+        }
+        target.1.rsplit_once("::").is_some_and(|(class, method)| {
+            self.class.as_deref().is_none_or(|known| known == class)
+                && self.method.as_deref().is_none_or(|known| known == method)
+        })
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct GapScope {
     producer: Producer,
     relation: Option<Relation>,
     owner: Option<Key>,
     target_kind: Option<Kind>,
     possible_targets: Option<BTreeSet<Key>>,
+    method_constraint: Option<MethodConstraint>,
     dispatcher: Option<String>,
     bus: Option<String>,
     origins_only: bool,
@@ -220,6 +239,17 @@ impl Graph {
                 Some((&occurrence.locator, occurrence.details.dispatcher.as_ref()?))
             })
             .collect();
+        let partial_methods: BTreeMap<_, _> = occurrences
+            .iter()
+            .filter(|edge| edge.producer == Producer::Container && edge.targets.is_empty())
+            .filter(|edge| is_configured_callable(edge.relation))
+            .map(|edge| {
+                (
+                    (&edge.locator, edge.relation, key(&edge.source)),
+                    &edge.details,
+                )
+            })
+            .collect();
         let mut gap_scopes: BTreeSet<_> = coverage
             .iter()
             .flat_map(|source| {
@@ -240,6 +270,33 @@ impl Graph {
                     relation: gap.relation,
                     owner: gap.owner.as_ref().map(key),
                     target_kind: gap.target_kind.clone(),
+                    method_constraint: if source.producer == Producer::Container
+                        && gap.target_kind == Some(Kind::Method)
+                    {
+                        gap.locator
+                            .as_ref()
+                            .zip(gap.relation)
+                            .zip(gap.owner.as_ref())
+                            .and_then(|((locator, relation), owner)| {
+                                partial_methods.get(&(locator, relation, key(owner)))
+                            })
+                            .map(|details| MethodConstraint {
+                                class: details
+                                    .factory_class
+                                    .as_deref()
+                                    .or(details.configured_class.as_deref())
+                                    .map(|class| {
+                                        class.trim_start_matches('\\').to_ascii_lowercase()
+                                    }),
+                                method: details
+                                    .factory_method
+                                    .as_deref()
+                                    .or(details.method.as_deref())
+                                    .map(str::to_ascii_lowercase),
+                            })
+                    } else {
+                        None
+                    },
                     possible_targets: gap.possible_targets.as_ref().map(|targets| {
                         let mut keys = BTreeSet::new();
                         for target in targets {
@@ -279,6 +336,7 @@ impl Graph {
                 dispatcher: None,
                 bus: None,
                 origins_only: true,
+                method_constraint: None,
             })
         }));
         let message_types: BTreeSet<_> = identities
@@ -408,7 +466,7 @@ impl Graph {
 
     fn target_declaration(&self, occurrence: &Occurrence, target: &Target) -> &Declaration {
         let identity = key(&target.identity);
-        if is_registration(occurrence.relation)
+        if (is_registration(occurrence.relation) || is_configured_callable(occurrence.relation))
             && let Some(declaration) = self.inherited_methods.get(&identity)
         {
             return &self.identities[declaration];
@@ -660,13 +718,19 @@ impl<'a> QueryMatching<'a> {
             subject,
             ..
         } = *self;
+        let follows_inherited_declaration = match query {
+            Query::References => {
+                is_registration(occurrence.relation) || is_configured_callable(occurrence.relation)
+            }
+            Query::Origins => is_registration(occurrence.relation),
+            _ => false,
+        };
         (query == Query::References
             && subject.kind == Kind::Message
             && occurrence.relation == Relation::DispatchesMessage
             && graph.message_matches(&target.identity.name, &subject.name))
             || &target.identity == subject
-            || (matches!(query, Query::References | Query::Origins)
-                && is_registration(occurrence.relation)
+            || (follows_inherited_declaration
                 && &graph.target_declaration(occurrence, target).identity == subject)
     }
 
@@ -891,6 +955,18 @@ impl<'a> QueryMatching<'a> {
             .copied()
             .map(|(message, bus)| (key(message), bus))
             .collect();
+        let mapped_receivers: Vec<_> = if query == Query::References && subject.kind == Kind::Method
+        {
+            graph
+                .inherited_methods
+                .iter()
+                .filter_map(|(receiver, declaration)| {
+                    (declaration == &subject_key).then_some(receiver)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut incomplete_sources = graph
             .gap_scopes
             .iter()
@@ -1016,7 +1092,12 @@ impl<'a> QueryMatching<'a> {
                     }
                 },
                 Query::References => {
-                    (scope.relation != Some(Relation::Dispatches)
+                    scope.method_constraint.as_ref().is_none_or(|constraint| {
+                        constraint.matches(&subject_key)
+                            || mapped_receivers
+                                .iter()
+                                .any(|receiver| constraint.matches(receiver))
+                    }) && (scope.relation != Some(Relation::Dispatches)
                         || subject.dispatcher == scope.dispatcher)
                         && scope
                             .target_kind
@@ -1113,15 +1194,19 @@ impl<'a> QueryMatching<'a> {
     }
 }
 
+fn is_configured_callable(relation: Relation) -> bool {
+    matches!(relation, Relation::CreatedBy | Relation::ConfiguredCall)
+}
+
 fn is_registration(relation: Relation) -> bool {
     matches!(relation, Relation::ListenedBy | Relation::HandledBy)
 }
 
 fn relation_can_target(relation: Relation, kind: &Kind) -> bool {
     match relation {
-        Relation::Aliases | Relation::CreatedBy | Relation::Injects | Relation::RoutedTo => {
-            *kind == Kind::Service
-        }
+        Relation::Aliases | Relation::Injects | Relation::RoutedTo => *kind == Kind::Service,
+        Relation::CreatedBy => matches!(kind, Kind::Service | Kind::Method | Kind::Function),
+        Relation::ConfiguredCall => *kind == Kind::Method,
         Relation::Dispatches => *kind == Kind::Event,
         Relation::DispatchesMessage => *kind == Kind::Message,
         Relation::HandledBy => *kind == Kind::Method,

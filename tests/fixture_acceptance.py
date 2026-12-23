@@ -154,6 +154,7 @@ class Acceptance(unittest.TestCase):
         declaration = listener["targets"][0]["declaration"]
         self.assertEqual(declaration["path"], "src/Listener.php")
         self.assertEqual(self.source_text({"locator": declaration}), "onEvent")
+        self.assertEqual(closure["details"]["callable_type"], "closure")
         self.assertEqual(closure["details"]["priority"], -3)
         self.assertEqual(closure["details"]["position"], 1)
         self.assertEqual(closure["locator"]["path"], "/fixture.named/1")
@@ -416,6 +417,34 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(creation["locator"]["command"], "debug:container")
         self.assertEqual(creation["locator"]["path"], "/definitions/fixture.factory_product/factory_service")
         self.assertEqual(self.facts("references", "service:.fixture.store", "created_by"), [creation])
+
+        configured = (
+            ("cache.system", "created_by", "factory_class", "method",
+             r"Symfony\Component\Cache\Adapter\AbstractAdapter::createSystemCache",
+             {"factory_class": r"Symfony\Component\Cache\Adapter\AbstractAdapter",
+              "factory_method": "createSystemCache"}),
+            ("messenger.transport.native_php_serializer", "created_by", "factory_function",
+             "function", "current", {"factory_function": "current"}),
+            (".fixture.configured_second", "configured_call", "calls/0", "method",
+             r"Fixture\ConfiguredOperation::configure", {"method": "configure", "position": 0}),
+        )
+        for service, relation, path, kind, target, details in configured:
+            with self.subTest(service=service):
+                fact, = self.facts("dependencies", f"service:{service}", relation)
+                self.assertEqual(fact["source"]["name"], service)
+                self.assertEqual(fact["resolution"], "resolved")
+                self.assertEqual(fact["producer"], "container")
+                self.assertEqual(fact["details"], details)
+                self.assertEqual(fact["targets"][0]["identity"], {"kind": kind, "name": target})
+                self.assertEqual(fact["locator"], {
+                    "kind": "console",
+                    "command": "debug:container --show-hidden" if service.startswith(".")
+                    else "debug:container",
+                    "path": f"/definitions/{service}/{path}",
+                })
+                self.assertIn(fact, self.facts("references", target, relation))
+                self.assertTrue(all(row["producer"] == "php" for row in
+                                    self.query("callers", target)["occurrences"]))
 
     def expect_failure(self, run, diagnostic):
         self.assertNotEqual(run.returncode, 0)

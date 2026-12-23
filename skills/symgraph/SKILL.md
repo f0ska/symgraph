@@ -27,10 +27,10 @@ description: >-
 | Question | Command | Evidence |
 | --- | --- | --- |
 | Where is this PHP function or method invoked? | `symgraph callers '<callable>'` | Direct PHP `calls` occurrences |
-| Which sites use this PHP symbol? | `symgraph references '<fully-qualified-symbol>'` | Incoming PHP references and matching framework registrations |
+| Which sites use this PHP symbol? | `symgraph references '<fully-qualified-symbol>'` | Incoming PHP references, framework registrations and configured callable uses |
 | What does this callable invoke or dispatch? | `symgraph dependencies '<callable>'` | Direct outgoing calls, dispatches and other dependencies |
 | Which services inject, alias or use this service as a factory? | `symgraph references 'service:<id>'` | Incoming configured uses |
-| Which class, alias target, injected services or factory does this service depend on? | `symgraph dependencies 'service:<id>'` | Outgoing configured relationships |
+| Which class, alias target, injected services, factory or configured method does this service use? | `symgraph dependencies 'service:<id>'` | Outgoing configured relationships |
 | Which listeners are registered for this event? | `symgraph dependencies 'event:<key>'` | `listened_by` registrations for the default dispatcher |
 | Where is this event dispatched? | `symgraph references 'event:<key>'` | Direct and possible one-wrapper `dispatches` sites for the default dispatcher |
 | Which events is this listener registered for? | `symgraph references '<listener-callable>'` | Event identities in the sources of `listened_by` registrations |
@@ -90,7 +90,9 @@ description: >-
 - Wrapper path in `details.dispatch_path` → report the PHP `dispatch.path:dispatch.line` for the inner Symfony dispatch.
 - PHP locator `start` and `end` → use as zero-based byte offsets for the half-open source range.
 - Console locator → use the command and JSON pointer as evidence of dev configuration.
-- `created_by` → read the exact factory service ID and optional `details.factory_method` as evidence of configured service creation.
+- `created_by` → read the factory service or PHP callable target and the exported names in `details.factory_class`, `details.factory_method` and `details.factory_function`.
+- `configured_call` → read `details.position` and any `details.method` as evidence of a configured method call.
+- `listened_by` with `details.callable_type: closure` → report a closure registration even when its callable identity is unavailable.
 - Listener registration → verify dispatch and delivery separately before claiming the listener runs.
 - Listener registration for an inherited method → use the registered callable identity and its declaration location when available.
 - `resolved` → treat the relationship as established within its source.

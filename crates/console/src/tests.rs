@@ -77,7 +77,7 @@ fn events_keep_callable_kinds_and_unresolved_registrations_in_order() {
         "event/~": [
             {"type": "function", "name": "handle", "class": "Example\\Handler", "priority": 10},
             {"type": "object", "name": "Example\\Invokable", "priority": -5},
-            {"type": "function", "name": "Example\\handle", "priority": 0},
+            {"type": "closure", "name": "Example\\handle", "priority": 0},
             {"type": "closure", "priority": 3},
             {"type": "function", "name": "broken", "class": false}
         ]
@@ -101,6 +101,10 @@ fn events_keep_callable_kinds_and_unresolved_registrations_in_order() {
             EVENTS.locator(&format!("/event~1~0/{position}"))
         );
         assert_eq!(registration.details.position, Some(position));
+        assert_eq!(
+            registration.details.callable_type.as_deref(),
+            matches!(position, 2 | 3).then_some("closure")
+        );
         match expected {
             Some((kind, name, priority)) => {
                 assert_eq!(registration.targets[0].identity, Identity::new(kind, name));
@@ -147,7 +151,7 @@ fn overlapping_container_views_keep_one_preferred_record_per_service() {
             "missing-method": {"factory_service": "external"},
             "competing": {"factory_service": "external", "factory_class": null},
             "legacy": {"factory": ["Example", "create"]},
-            "function": {"factory_function": "create"},
+            "expression": {"factory_function": "@=service('foo')"},
             "method-only": {"factory_method": "create"}
         },
         "aliases": {"visible": {"service": ".shared"}},
@@ -318,7 +322,7 @@ fn overlapping_container_views_keep_one_preferred_record_per_service() {
                 None
             ),
             (
-                "function",
+                "expression",
                 "factory_function",
                 Some(Relation::Injects),
                 None
@@ -338,6 +342,206 @@ fn overlapping_container_views_keep_one_preferred_record_per_service() {
             ),
         ]
     );
+}
+
+#[test]
+fn configured_callable_records_preserve_each_selected_path_and_usable_component() {
+    let ordinary = json!({
+        "definitions": {
+            "product/~": {"class": "Example", "factory_class": "\\Maker", "factory_method": "Create",
+                "calls": ["Set", "Set", false], "arguments": []},
+            "function": {"factory_function": "\\Make_Product", "arguments": []},
+            "ambiguous": {"factory_function": "other", "factory_method": "create", "calls": false},
+            ".hidden": {"factory_class": "Discarded", "calls": ["discarded"]}
+        },
+        "aliases": {},
+        "services": []
+    });
+    let hidden = json!({
+        "definitions": {
+            ".hidden": {"class": false, "factory_class": false, "factory_method": "create", "calls": ["Set"]},
+            ".class_only": {"factory_class": "Maker", "factory_method": "not-valid"},
+            ".invalid_function": {"factory_function": 42}
+        },
+        "aliases": {},
+        "services": []
+    });
+    let mut evidence = Evidence::default();
+    read_containers(&ordinary, &hidden, &mut evidence).unwrap();
+    let mut actual = evidence
+        .occurrences
+        .iter()
+        .filter(|edge| {
+            matches!(
+                edge.relation,
+                Relation::CreatedBy | Relation::ConfiguredCall
+            )
+        })
+        .map(|edge| {
+            (
+                edge.locator.clone(),
+                edge.relation,
+                edge.details.factory_class.as_deref(),
+                edge.details.factory_method.as_deref(),
+                edge.details.factory_function.as_deref(),
+                edge.details.method.as_deref(),
+                edge.details.position,
+                edge.targets
+                    .first()
+                    .map(|target| (target.identity.kind.clone(), target.identity.name.as_str())),
+            )
+        })
+        .collect::<Vec<_>>();
+    use Relation::{ConfiguredCall, CreatedBy};
+    let mut expected = [
+        (
+            CONTAINER,
+            "/definitions/function/factory_function",
+            CreatedBy,
+            None,
+            None,
+            Some("\\Make_Product"),
+            None,
+            None,
+            Some((Kind::Function, "Make_Product")),
+        ),
+        (
+            CONTAINER,
+            "/definitions/product~1~0/factory_class",
+            CreatedBy,
+            Some("\\Maker"),
+            Some("Create"),
+            None,
+            None,
+            None,
+            Some((Kind::Method, "Maker::Create")),
+        ),
+        (
+            CONTAINER,
+            "/definitions/product~1~0/calls/0",
+            ConfiguredCall,
+            None,
+            None,
+            None,
+            Some("Set"),
+            Some(0),
+            Some((Kind::Method, "Example::Set")),
+        ),
+        (
+            CONTAINER,
+            "/definitions/product~1~0/calls/1",
+            ConfiguredCall,
+            None,
+            None,
+            None,
+            Some("Set"),
+            Some(1),
+            Some((Kind::Method, "Example::Set")),
+        ),
+        (
+            CONTAINER,
+            "/definitions/product~1~0/calls/2",
+            ConfiguredCall,
+            None,
+            None,
+            None,
+            None,
+            Some(2),
+            None,
+        ),
+        (
+            HIDDEN_CONTAINER,
+            "/definitions/.class_only/factory_class",
+            CreatedBy,
+            Some("Maker"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            HIDDEN_CONTAINER,
+            "/definitions/.hidden/factory_class",
+            CreatedBy,
+            None,
+            Some("create"),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            HIDDEN_CONTAINER,
+            "/definitions/.hidden/calls/0",
+            ConfiguredCall,
+            None,
+            None,
+            None,
+            Some("Set"),
+            Some(0),
+            None,
+        ),
+        (
+            HIDDEN_CONTAINER,
+            "/definitions/.invalid_function/factory_function",
+            CreatedBy,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ]
+    .map(
+        |(export, path, relation, class, factory_method, function, method, position, target)| {
+            (
+                export.locator(path),
+                relation,
+                class,
+                factory_method,
+                function,
+                method,
+                position,
+                target,
+            )
+        },
+    );
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+
+    let mut gaps = evidence
+        .coverage
+        .iter()
+        .flat_map(|source| &source.gaps)
+        .filter(|gap| matches!(gap.relation, Some(CreatedBy | ConfiguredCall)))
+        .map(|gap| {
+            (
+                gap.locator.clone().unwrap(),
+                gap.relation.unwrap(),
+                gap.target_kind.clone().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut expected_gaps = expected
+        .into_iter()
+        .filter(|row| row.7.is_none())
+        .map(|row| {
+            let kind = if row.0
+                == HIDDEN_CONTAINER.locator("/definitions/.invalid_function/factory_function")
+            {
+                Kind::Function
+            } else {
+                Kind::Method
+            };
+            (row.0, row.1, kind)
+        })
+        .collect::<Vec<_>>();
+    gaps.sort();
+    expected_gaps.sort();
+    assert_eq!(gaps, expected_gaps);
 }
 
 #[test]
@@ -847,4 +1051,59 @@ fn compiled_messenger_tables_keep_independent_evidence_across_container_views() 
         ]
         .into()
     );
+}
+
+#[test]
+fn partial_configured_methods_constrain_reference_gaps() {
+    use std::num::NonZeroUsize;
+    use symgraph_graph::{Graph, InheritedMethod, Query};
+
+    for relation in [Relation::CreatedBy, Relation::ConfiguredCall] {
+        for (class, method) in [(Some(r"\CHILD"), None), (None, Some("ALIAS")), (None, None)] {
+            let definition = if relation == Relation::CreatedBy {
+                json!({"factory_class": class, "factory_method": method})
+            } else {
+                json!({"class": class, "calls": [method]})
+            };
+            let base = Identity::new(Kind::Method, "Base::original");
+            let child = Identity::new(Kind::Method, "Child::alias");
+            let mut evidence = Evidence {
+                declarations: [
+                    base.clone(),
+                    Identity::new(Kind::Method, "Other::different"),
+                ]
+                .into_iter()
+                .map(|identity| Declaration {
+                    identity,
+                    locator: None,
+                })
+                .collect(),
+                inherited_methods: vec![InheritedMethod {
+                    receiver: child,
+                    declaration: base,
+                }],
+                ..Evidence::default()
+            };
+            read_containers(
+                &json!({"definitions": {"example": definition}, "aliases": {}, "services": []}),
+                &json!({"definitions": {}, "aliases": {}, "services": []}),
+                &mut evidence,
+            )
+            .unwrap();
+            let graph = Graph::new([evidence]);
+            for (subject, incomplete) in [
+                ("Base::original", true),
+                ("Other::different", class.is_none() && method.is_none()),
+            ] {
+                let result = graph
+                    .answer(Query::References, subject, NonZeroUsize::MIN, 0, &[])
+                    .unwrap();
+                assert_eq!(
+                    result.incomplete_sources.contains(&Producer::Container),
+                    incomplete,
+                    "{relation:?} {class:?} {method:?} {subject}"
+                );
+            }
+        }
+    }
 }

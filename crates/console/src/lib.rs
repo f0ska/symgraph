@@ -189,6 +189,29 @@ impl<'a> Collector<'a> {
         });
     }
 
+    fn configured_callable(
+        &mut self,
+        source: &Identity,
+        relation: Relation,
+        path: &str,
+        target_kind: Kind,
+        target: Option<Identity>,
+        details: Details,
+    ) {
+        if target.is_none() {
+            self.coverage.gaps.push(Gap {
+                reason: "configuration has no identifiable PHP callable",
+                locator: Some(self.export.locator(path)),
+                owner: Some(source.clone()),
+                relation: Some(relation),
+                target_kind: Some(target_kind),
+                possible_targets: None,
+                bus: None,
+            });
+        }
+        self.occurrence(source, relation, path, target, details);
+    }
+
     fn occurrence(
         &mut self,
         source: &Identity,
@@ -376,6 +399,9 @@ fn read_container(
             );
         }
         factory(&mut facts, &source, &path, record);
+        if let Some(calls) = record.get("calls").and_then(Value::as_array) {
+            configured_calls(&mut facts, &source, &pointer(&path, "calls"), record, calls);
+        }
         if record.get("calls").is_some() {
             facts.gap(
                 Some(&source),
@@ -418,6 +444,54 @@ fn read_container(
 }
 
 fn factory(facts: &mut Collector<'_>, source: &Identity, path: &str, record: &Value) {
+    let forms = [
+        "factory",
+        "factory_service",
+        "factory_class",
+        "factory_function",
+    ];
+    let mut present = forms.into_iter().filter(|key| record.get(key).is_some());
+    match (present.next(), present.next()) {
+        (Some("factory_class"), None) => {
+            let path = pointer(path, "factory_class");
+            let class = field(record, "factory_class").filter(|name| php_name(name));
+            let method = field(record, "factory_method").filter(|name| php_identifier(name));
+            let target = configured_method(class, method);
+            facts.configured_callable(
+                source,
+                Relation::CreatedBy,
+                &path,
+                Kind::Method,
+                target,
+                Details {
+                    factory_class: class.map(str::to_owned),
+                    factory_method: method.map(str::to_owned),
+                    ..Details::default()
+                },
+            );
+            return;
+        }
+        (Some("factory_function"), None) if record.get("factory_method").is_none() => {
+            let name = field(record, "factory_function");
+            if !name.is_some_and(|name| name.starts_with("@=")) {
+                let name = name.filter(|name| php_name(name));
+                facts.configured_callable(
+                    source,
+                    Relation::CreatedBy,
+                    &pointer(path, "factory_function"),
+                    Kind::Function,
+                    name.map(|name| Identity::new(Kind::Function, name)),
+                    Details {
+                        factory_function: name.map(str::to_owned),
+                        ..Details::default()
+                    },
+                );
+                return;
+            }
+        }
+        _ => {}
+    }
+
     let competing = ["factory", "factory_class", "factory_function"];
     if record.get("factory_service").is_none()
         || competing.iter().any(|key| record.get(key).is_some())
@@ -472,6 +546,39 @@ fn factory(facts: &mut Collector<'_>, source: &Identity, path: &str, record: &Va
             ..Details::default()
         },
     );
+}
+
+fn configured_method(class: Option<&str>, method: Option<&str>) -> Option<Identity> {
+    Some(Identity::new(
+        Kind::Method,
+        format!("{}::{}", class?, method?),
+    ))
+}
+
+fn configured_calls(
+    facts: &mut Collector<'_>,
+    source: &Identity,
+    path: &str,
+    record: &Value,
+    calls: &[Value],
+) {
+    let class = field(record, "class").filter(|name| php_name(name));
+    for (position, call) in calls.iter().enumerate() {
+        let method = call.as_str().filter(|name| php_identifier(name));
+        facts.configured_callable(
+            source,
+            Relation::ConfiguredCall,
+            &pointer(path, &position.to_string()),
+            Kind::Method,
+            configured_method(class, method),
+            Details {
+                position: Some(position),
+                method: method.map(str::to_owned),
+                configured_class: class.map(str::to_owned),
+                ..Details::default()
+            },
+        );
+    }
 }
 
 fn binding(facts: &mut Collector<'_>, source: &Identity, path: &str, class: Option<&str>) {
@@ -581,7 +688,8 @@ fn read_events(
             facts.count("listeners");
             let path = pointer(&path, &position.to_string());
             let target = listener_target(registration);
-            let anonymous = field(registration, "type") == Some("closure")
+            let closure = field(registration, "type") == Some("closure");
+            let anonymous = closure
                 && registration.get("name").is_none()
                 && registration.get("class").is_none();
             let possible_targets = if anonymous {
@@ -616,6 +724,7 @@ fn read_events(
                 Details {
                     priority,
                     position: Some(position),
+                    callable_type: closure.then(|| "closure".to_owned()),
                     ..Details::default()
                 },
             );

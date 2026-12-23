@@ -19,6 +19,7 @@ The [prototype specification](prototype.md) describes the supported queries and 
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
 - [x] **Symfony DI** — Resolve service definitions, aliases and dependencies from container exports.
+- [x] **Console callable evidence** — Preserve closure types, static and function factories, and configured method calls with their Console locators and usable names.
 - [x] **EventDispatcher** — Link dispatches to listener registrations by event and dispatcher.
 - [x] **Event origins** — Trace possible dispatch origins through one PHP wrapper method.
 - [x] **Messenger** — Connect message dispatches to bus-specific handler registrations and configured sender routes.

@@ -221,6 +221,64 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
 }
 
 #[test]
+fn callable_configuration_gaps_are_scoped_by_owner_and_php_target_kind() {
+    let product = id(Kind::Service, "product");
+    let declarations: Vec<_> = [
+        product.clone(),
+        id(Kind::Service, "another"),
+        id(Kind::Method, "Maker::create"),
+        id(Kind::Function, "build"),
+    ]
+    .into_iter()
+    .map(|identity| Declaration {
+        identity,
+        locator: None,
+    })
+    .collect();
+
+    for (relation, kind, method_incomplete, function_incomplete) in [
+        (Relation::CreatedBy, Kind::Method, true, false),
+        (Relation::CreatedBy, Kind::Function, false, true),
+        (Relation::ConfiguredCall, Kind::Method, true, false),
+    ] {
+        let graph = Graph::new([Evidence {
+            declarations: declarations.clone(),
+            coverage: vec![Coverage {
+                producer: Producer::Container,
+                roots: vec![],
+                counts: Default::default(),
+                gaps: vec![Gap {
+                    reason: "missing callable",
+                    locator: None,
+                    owner: Some(product.clone()),
+                    relation: Some(relation),
+                    target_kind: Some(kind),
+                    possible_targets: None,
+                    bus: None,
+                }],
+            }],
+            ..Evidence::default()
+        }]);
+        for (query, subject, incomplete) in [
+            (Query::Dependencies, "service:product", true),
+            (Query::Dependencies, "service:another", false),
+            (Query::References, "service:product", false),
+            (Query::References, "Maker::create", method_incomplete),
+            (Query::References, "build", function_incomplete),
+            (Query::Callers, "Maker::create", false),
+            (Query::Origins, "Maker::create", false),
+        ] {
+            let answer = graph.answer(query, subject, limit(1), 0, &[]).unwrap();
+            assert_eq!(
+                answer.incomplete_sources.contains(&Producer::Container),
+                incomplete,
+                "{relation:?} {query:?} {subject}"
+            );
+        }
+    }
+}
+
+#[test]
 fn scopes_incomplete_sources_before_sampling() {
     let listener = id(Kind::Method, "Listener::handle");
     let event = id(Kind::Event, "event.with_gap");
@@ -361,6 +419,54 @@ fn inherited_listener_references_keep_the_registered_method() {
             .collect(),
         ..Evidence::default()
     };
+    let mut configured = Evidence::default();
+    for (position, relation) in [Relation::CreatedBy, Relation::ConfiguredCall]
+        .into_iter()
+        .enumerate()
+    {
+        let mut configured_use = console().occurrences.remove(0);
+        configured_use.relation = relation;
+        configured_use.source = id(Kind::Service, "configured");
+        configured_use.producer = Producer::Container;
+        configured_use.locator = Locator::Console {
+            command: "debug:container".to_owned(),
+            path: format!("/definitions/configured/{position}"),
+        };
+        configured.occurrences.push(configured_use);
+    }
+    let configured_graph = Graph::new([php(), configured]);
+    for (subject, query) in [
+        (&base.name, Query::References),
+        (&child.name, Query::References),
+        (&String::from("service:configured"), Query::Dependencies),
+    ] {
+        let result = configured_graph
+            .answer(query, subject, limit(10), 0, &[])
+            .unwrap();
+        let rows: Vec<_> = result
+            .occurrences
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.relation,
+                    Relation::CreatedBy | Relation::ConfiguredCall
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "{subject}");
+        for row in rows {
+            assert_eq!(row.targets[0].target.identity, child);
+            assert_eq!(row.targets[0].declaration, Some(&site(1)));
+        }
+    }
+    assert_eq!(
+        configured_graph
+            .answer(Query::Callers, &base.name, limit(10), 0, &[])
+            .unwrap()
+            .total,
+        1
+    );
+
     for graph in [
         Graph::new([console(), php()]),
         Graph::new([php(), console()]),

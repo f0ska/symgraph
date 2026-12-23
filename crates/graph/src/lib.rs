@@ -80,6 +80,7 @@ pub enum Producer {
 pub enum Relation {
     Aliases,
     Calls,
+    ConfiguredCall,
     CreatedBy,
     Dispatches,
     DispatchesMessage,
@@ -191,6 +192,16 @@ pub struct Details {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub factory_method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip)]
+    pub configured_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callable_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<String>,
     #[serde(skip)]
     pub separate_dispatcher: bool,
@@ -214,6 +225,10 @@ impl Details {
             && self.position.is_none()
             && self.dispatch_path.is_empty()
             && self.factory_method.is_none()
+            && self.factory_class.is_none()
+            && self.factory_function.is_none()
+            && self.method.is_none()
+            && self.callable_type.is_none()
             && self.dispatcher.is_none()
             && self.bus.is_none()
             && self.handler_service.is_none()

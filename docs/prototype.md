@@ -53,8 +53,10 @@ php bin/console debug:event-dispatcher --env=dev --format=json --no-interaction 
 |---|---|
 | [Container JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L125) | Identify definitions and aliases. Preserve service ID, class binding and explicit alias target. Recursively read typed service references in arguments with their argument paths. Preserve referenced external IDs. |
 | Factory data | A definition with `factory_service` and no competing factory form contributes a `created_by` occurrence at the `factory_service` field. Preserve the exact named service ID, including an alias or external ID. Inline factory descriptions and unusable IDs leave the occurrence unresolved. Retain a valid `factory_method` as method evidence. Record coverage gaps for missing service or method evidence and for opaque factory forms. |
+| Callable factory data | A sole `factory_class` form contributes a `created_by` occurrence at that field. Preserve usable class and method names independently. A `factory_function` without competing fields contributes a `created_by` occurrence at that field. Preserve a valid PHP function name. Symfony expressions beginning with `@=` remain opaque. |
+| Configured method calls | For each array element in `calls`, record `configured_call` at its indexed path. Preserve the zero-based position and any usable method name. Resolve the target with the service definition’s class when both names are usable. Record an argument coverage gap independently of the callable evidence. |
 | [Argument data](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L429-L449) | A service-shaped reference supports a configuration edge. Arbitrary scalar strings do not. Record missing detail for opaque factories, closures, inlined definitions, locators and method calls. |
-| [Listener JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L331-L426) | Keep dispatcher scope, event key, callable, priority and registration position. Link class methods, named functions and invokable objects when identifiable. Keep anonymous closures unresolved. Do not invent subscriber origin. |
+| [Listener JSON](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L331-L426) | Keep dispatcher scope, event key, callable, priority and registration position. Link class methods, named functions and invokable objects when identifiable. Set `details.callable_type` to `closure` for named and anonymous closures. Keep anonymous closures unresolved. Do not invent subscriber origin. |
 
 Read stock Messenger handler registrations, sender maps, attribute fallback declarations and receiver locator keys from the merged container views. Bus eligibility comes from ordinary shared, undecorated stock `MessageBus` definitions tagged `messenger.bus`. Resolve sender names through the typed sender locator and retain typed receiver injections independently of sender routes. Messenger uses the existing container exports.
 
@@ -77,7 +79,8 @@ When a different terminal definition and the default are both shared, undecorate
 | Service | instance_of | PHP class |
 | Service alias | aliases | Service ID |
 | Service | injects | Service ID |
-| Service | created_by | Factory service ID |
+| Service | created_by | Factory service ID or PHP callable |
+| Service | configured_call | PHP method |
 | PHP callable | dispatches | Event |
 | Event | listened_by | PHP callable |
 | PHP callable | dispatches_message | Messenger message |
@@ -100,7 +103,7 @@ Messenger message identities use exact, case-sensitive keys across buses. Use `m
 
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details. PHP coordinates for occurrences, target declarations, inner dispatches and diagnostic gaps describe the indexed snapshot.
 
-Run `dependencies service:<product-id>` to find its configured factory service and `references service:<factory-id>` to find services configured to use that factory. A `created_by` occurrence includes `details.factory_method` when the export supplies a usable method name. This is configuration evidence. PHP method lookups use PHP symbol identities and their own evidence.
+Run `dependencies service:<id>` to find configured factories and method calls. Run `references service:<factory-id>` for uses of a factory service or `references <callable>` for uses of a PHP factory or configured method. A `created_by` occurrence can carry `details.factory_class`, `details.factory_method` or `details.factory_function`, preserving usable exported names even when a target is missing. A `configured_call` occurrence carries `details.position` and any usable `details.method`. Complete callable names resolve within Console evidence. PHP declarations supply navigation locators when available. Missing callable evidence affects service dependency coverage and incoming references for the relevant PHP target kind. These configuration occurrences appear in service dependencies and callable references. PHP callers and origin joins use their own evidence.
 
 Run `references` on a listener to see registrations across indexed dispatchers. Run `references event:<key>` to see direct dispatches and possible origins through one wrapper for the default dispatcher. Each indirect origin is a `dispatches` occurrence at the calling PHP site. Its `details.dispatch_path` lists the wrapper method and Symfony dispatch locator for each matching path. Equivalent paths at the same site for the same scoped event count once before pagination.
 
