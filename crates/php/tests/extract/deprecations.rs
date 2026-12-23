@@ -1,5 +1,7 @@
 use super::Project;
+use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use symgraph_graph::{Evidence, Locator};
 use symgraph_php::{TargetVersion, extract, extract_for_analysis};
 
@@ -193,4 +195,133 @@ function run(Api $api, mixed $value, int $case): void {
         deprecations(source, &evidence),
         [("deprecated-method", "$api->old()", r"Demo\run")]
     );
+}
+
+#[test]
+fn development_paths_add_deprecated_uses_and_no_other_evidence() {
+    let project = Project::new(
+        r#"<?php
+namespace Demo;
+class Api {
+    use Naming;
+    /** @deprecated */
+    public function old(): void {}
+    public function run(): void {}
+}
+trait Naming { public function rename(): void {} }
+function drive(Api $api): void { $api->run(); $api->rename(); }
+"#,
+    );
+    let write = |path: &str, source: &str| {
+        let path = project.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    let manifest = |development: &str| {
+        let manifest = format!(
+            r#"{{"autoload":{{"psr-4":{{"Demo\\":"src/"}}}},"autoload-dev":{development}}}"#
+        );
+        fs::write(project.0.join("composer.json"), manifest).unwrap();
+    };
+    // The test double overrides an application method, and `Copy.php` repeats an application trait.
+    write(
+        "tests/ApiTest.php",
+        r#"<?php
+namespace Demo\Tests;
+class ApiDouble extends \Demo\Api { public function run(): void { $this->old(); } }
+"#,
+    );
+    write("tests/Broken.php", "<?php function broken( {");
+    write(
+        "tests/Copy.php",
+        "<?php namespace Demo; trait Naming { public function rename(int $changed): void {} }",
+    );
+    write(
+        "vendor/demo/package/tests/Helper.php",
+        r"<?php function helper(\Demo\Api $api): void { $api->old(); }",
+    );
+    write("tests/Unreadable.php", "<?php");
+    write("tests/closed/Hidden.php", "<?php");
+    let mode = |path: &str, mode| {
+        fs::set_permissions(project.0.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let target = TargetVersion::default();
+
+    manifest("{}");
+    let without = extract_for_analysis(&project.0, target).unwrap();
+    assert!(without.deprecations.is_empty());
+    assert_eq!(without.development_files, 0);
+
+    manifest(
+        r#"{"psr-4":{"Demo\\Tests\\":["tests/","missing/"],"Demo\\":"src/","Package\\Tests\\":"vendor/demo/package/tests/"}}"#,
+    );
+    mode("tests/Unreadable.php", 0o000);
+    mode("tests/closed", 0o000);
+    let with = extract_for_analysis(&project.0, target);
+    mode("tests/closed", 0o700);
+    let with = with.unwrap();
+    let uses: Vec<_> = with
+        .deprecations
+        .iter()
+        .map(|deprecation| {
+            let Locator::Php { path, line, .. } = &deprecation.locator else {
+                panic!("PHP locator required")
+            };
+            (
+                deprecation.code,
+                path.as_str(),
+                *line,
+                deprecation.source.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [(
+            "deprecated-method",
+            "tests/ApiTest.php",
+            3,
+            r"Demo\Tests\ApiDouble::run"
+        )]
+    );
+    assert_eq!(with.development_files, 2);
+    let gaps: BTreeSet<_> = with.development_gaps.iter().map(|gap| gap.reason).collect();
+    assert_eq!(
+        gaps,
+        [
+            "composer_development_root_unavailable",
+            "php_directory_unreadable",
+            "php_file_unreadable",
+            "php_parse_error",
+        ]
+        .into()
+    );
+    assert_eq!(with.development_gaps.len(), 4);
+
+    // Extraction does not order these two lists.
+    let sorted = |evidence: &Evidence| {
+        let mut declarations = evidence.declarations.clone();
+        declarations.sort();
+        let hierarchies: BTreeSet<_> = evidence
+            .message_hierarchies
+            .iter()
+            .map(|hierarchy| format!("{hierarchy:?}"))
+            .collect();
+        (declarations, hierarchies)
+    };
+    assert_eq!(sorted(&with), sorted(&without));
+    assert_eq!(with.occurrences, without.occurrences);
+    assert_eq!(with.inherited_methods, without.inherited_methods);
+    assert_eq!(with.constructed_classes, without.constructed_classes);
+    assert_eq!(with.application_files, without.application_files);
+    assert_eq!(with.application_gaps, without.application_gaps);
+    assert_eq!(with.coverage[0].counts, without.coverage[0].counts);
+    assert!(with.inherited_methods.iter().any(|method| {
+        method.receiver.name == r"Demo\Api::rename"
+            && method.declaration.name == r"Demo\Naming::rename"
+    }));
+
+    let query = extract(&project.0).unwrap();
+    assert_eq!(query.development_files, 0);
+    assert!(query.development_gaps.is_empty());
 }

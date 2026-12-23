@@ -20,7 +20,7 @@ symgraph callers 'App\Repository\OrderRepository::save'
 symgraph analyze
 ```
 
-Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. If normal lookup finds no subject, retry once with each pair of backslashes (`\\`) replaced by one (`\`). Exact Symfony keys take priority. An unknown node returns a distinct lookup error.
+Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. A method name that is not in the graph also resolves when a class or enum inherits a non-private method that project or vendor PHP declares in a parent class or a trait. The answer’s `subject` is then the declaration. `callers` always uses the declaration and covers calls through every class that shares it. `references` and `origins` keep the inheriting name when a registration uses it. If normal lookup finds no subject, retry once with each pair of backslashes (`\\`) replaced by one (`\`). Exact Symfony keys take priority. An unknown node returns a distinct lookup error.
 
 | Query | Required semantics |
 |---|---|
@@ -33,7 +33,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### PHP
 
-1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores `autoload-dev` and classmap generation filters. Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
+1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores classmap generation filters. It reads `autoload-dev` only for the [deprecation check](#deprecations) of `analyze`. Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
 2. Use [Mago's project metadata and editor artifacts](feasibility.md#mago-as-an-embedded-library). Index class, interface, method and function declarations, inheritance, implementations, named uses and call sites. Preserve project-relative source spans and enclosing symbols.
 3. Exercise direct function calls, instance and static method calls, inherited methods, union receivers, PHPDoc generics and dynamic selectors. Record unsupported cases and their locators. Do not implement a second type engine.
 4. Recognize dispatch calls only with evidence of the Symfony dispatcher contract. Honor explicit literal event names. For an omitted name, infer the event class only when justified by the event argument. Mark ambiguous receiver, dispatcher or event identity as possible or unresolved. A matching method name alone is insufficient.
@@ -162,12 +162,12 @@ Stdout is one JSON object with `environment`, `php_version`, `findings`, `total`
 | `findings[].registration` | For a listener, the Console locator of its registration. A callable without a usable name, such as an anonymous closure, has no `source`, and its `locator` is the same Console locator. |
 | `total` | The number of findings at each level. |
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
-| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the application PHP files analyzed. |
+| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. |
 | `checks[].undecided` | References, registrations and inputs that could not be checked, counted by reason and separately from `examined`. |
 
 A `confirmed` finding means that the exact name is absent from the stock Symfony export under the [assumptions](#analyze-assumptions) below. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
-Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread Twig templates count only in the route check.
+Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Unread Twig templates count only in the route check.
 
 `--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check and lists at most 50 undecided locators per check. Separate lines report phase timings.
 
@@ -262,7 +262,9 @@ A registered callable whose first parameter has no single native class type is u
 
 ### Deprecations
 
-The check `deprecations` reports deprecated uses that Mago finds in application PHP. Every finding is `deprecated`, and its `reason` is the Mago code.
+The check `deprecations` reports deprecated uses that Mago finds in application PHP and in the root package’s Composer `autoload-dev` paths, which usually hold the tests. Every finding is `deprecated`, and its `reason` is the Mago code.
+
+The `autoload-dev` files are analyzed after the application, so their classes change no other check. Mappings into the vendor directory are skipped. A mapping that names no readable path in the project is undecided with the reason `composer_development_root_unavailable`. Unreadable files and directories there are undecided too and do not stop the other checks. Queries do not read these files.
 
 | Source | Reported uses |
 |---|---|

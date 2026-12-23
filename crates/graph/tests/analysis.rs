@@ -73,6 +73,8 @@ fn evidence() -> [Evidence; 2] {
 fn route_report_separates_findings_from_undecided_references() {
     let mut evidence = evidence();
     evidence[0].application_files = ["src/Example.php".to_owned()].into();
+    evidence[0].development_files = 2;
+    evidence[0].development_gaps = evidence[0].application_gaps.clone();
     evidence[0].deprecations = [
         deprecation(6, "Call to deprecated method: `Api::old`."),
         deprecation(5, "Call to deprecated method: `Api::older`."),
@@ -137,8 +139,8 @@ fn route_report_separates_findings_from_undecided_references() {
             }, {
                 "check": "deprecations",
                 "status": "complete",
-                "examined": 1,
-                "undecided": [{"reason": "php_parse_error", "count": 1}],
+                "examined": 3,
+                "undecided": [{"reason": "php_parse_error", "count": 2}],
             }],
         })
     );

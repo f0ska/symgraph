@@ -6,7 +6,7 @@ description: >-
   Find event dispatch sites with symgraph references event:KEY.
   Find possible dispatch sites for a listener or handler with symgraph origins CALLABLE.
   Check edited code for route names that are not loaded and listeners of unconfigured workflows or never constructed event classes with symgraph analyze.
-  Find deprecated PHP in application code with symgraph analyze.
+  Find deprecated PHP in application code and tests with symgraph analyze.
 ---
 
 # SymGraph
@@ -70,6 +70,13 @@ description: >-
 - Verify runtime delivery separately.
 - Inspect code and configuration separately for deeper wrapper paths, unresolved envelopes or stamps, and middleware.
 
+### Which class declares the method I asked about?
+
+- A class name works for a non-private method that the class inherits from a parent class or a trait in project or vendor PHP.
+- Method that an interface inherits, or that PHP itself declares → query the declaring interface or class, or search the text.
+- `subject` in the answer names another class → the method is declared there, and the answer covers every class that shares the declaration.
+- Only calls on the class you asked about matter → check the receiver at each `locator`.
+
 ### How do I narrow callers by argument?
 
 - Add `--arg INDEX=VALUE` to `callers` for each required positional string, counting from zero.
@@ -88,7 +95,8 @@ description: >-
 - The route check covers names passed in Twig templates to the functions `path` and `url`.
 - The workflow check covers application listeners registered for `workflow.*` events on every exported dispatcher.
 - The event class check covers application listeners whose first parameter is an application class.
-- The deprecation check covers deprecated symbols, functions and syntax in application PHP.
+- The deprecation check covers deprecated symbols, functions and syntax in application PHP and in the Composer `autoload-dev` paths, such as tests.
+- The other checks and all queries skip the `autoload-dev` paths.
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
 - Another target PHP version → add `--php-version X.Y`.
 - PHP type errors, missing templates and other Twig errors → use the project's own tools.

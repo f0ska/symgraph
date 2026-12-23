@@ -519,6 +519,12 @@ impl Graph {
         {
             return Err(LookupError::NotCallable);
         }
+        // Calls target the declaration, also when a registration names the inheriting class.
+        if query == Query::Callers
+            && let Some(declaration) = self.inherited_methods.get(&key(subject))
+        {
+            return Ok(&self.identities[declaration].identity);
+        }
 
         Ok(subject)
     }
@@ -552,7 +558,12 @@ impl Graph {
             .filter_map(|key| self.identities.get(key).map(|node| &node.identity))
             .collect();
         match candidates.as_slice() {
-            [] => Err(LookupError::Unknown),
+            // A class can inherit the method from a parent or a trait.
+            [] => keys
+                .iter()
+                .find_map(|key| self.inherited_methods.get(key))
+                .map(|declaration| &self.identities[declaration].identity)
+                .ok_or(LookupError::Unknown),
             [identity] => Ok(*identity),
             _ => Err(LookupError::Ambiguous(
                 candidates.into_iter().cloned().collect(),

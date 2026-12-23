@@ -520,14 +520,26 @@ fn inherited_listener_references_keep_the_registered_method() {
                 .total,
             1
         );
-        assert_eq!(
-            graph
-                .answer(Query::Callers, &child.name, limit(10), 0, &[])
-                .unwrap()
-                .total,
-            0
-        );
+        // A registration makes the inheriting class known, and its calls still target the base.
+        let inherited = graph
+            .answer(Query::Callers, &child.name, limit(10), 0, &[])
+            .unwrap();
+        assert_eq!((inherited.subject, inherited.total), (&base, 1));
     }
+
+    let unregistered = Graph::new([php()]);
+    for query in [Query::Callers, Query::References] {
+        for subject in [&child.name, r"\\CHILD::Handle"] {
+            let answer = unregistered
+                .answer(query, subject, limit(10), 0, &[])
+                .unwrap();
+            assert_eq!((answer.subject, answer.total), (&base, 1), "{subject}");
+        }
+    }
+    assert!(matches!(
+        unregistered.answer(Query::Callers, "Child::missing", limit(10), 0, &[]),
+        Err(LookupError::Unknown)
+    ));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use symgraph_graph::{Coverage, Gap};
+use symgraph_graph::{Coverage, Gap, Locator};
 
 pub(crate) struct Inputs {
     pub application: BTreeSet<PathBuf>,
@@ -13,10 +13,17 @@ pub(crate) struct Inputs {
     pub manifest: Value,
     /// Gaps that can leave application PHP outside `application`.
     pub application_gaps: Vec<Gap>,
+    /// PHP of the root package's `autoload-dev` paths that is not in `application`.
+    pub development: BTreeSet<PathBuf>,
+    pub development_gaps: Vec<Gap>,
 }
 
-pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Inputs> {
-    let mut application = BTreeSet::new();
+/// Finds the PHP of the project. The `development` inputs stay empty unless requested.
+pub(crate) fn discover(
+    root: &Path,
+    with_development: bool,
+    coverage: &mut Coverage,
+) -> io::Result<Inputs> {
     let mut vendor = BTreeSet::new();
     let manifest = json(&root.join("composer.json")).unwrap_or(Value::Null);
     if manifest.is_null() {
@@ -69,9 +76,15 @@ pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Input
         packages: &packages_roots,
     };
     let first_root_gap = coverage.gaps.len();
-    discovery.collect_application(&manifest, &mut application, coverage)?;
+    let application = discovery.collect_application(&manifest, coverage)?;
     application_gaps.extend_from_slice(&coverage.gaps[first_root_gap..]);
     vendor.retain(|path| !application.contains(path));
+    let (mut development, development_gaps) = if with_development {
+        discovery.collect_development(&manifest)
+    } else {
+        Default::default()
+    };
+    development.retain(|path| !application.contains(path) && !vendor.contains(path));
     if vendor_root.is_some() {
         coverage.counts.insert("vendor_files".into(), vendor.len());
     }
@@ -83,6 +96,8 @@ pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Input
         vendor,
         manifest,
         application_gaps,
+        development,
+        development_gaps,
     })
 }
 
@@ -164,6 +179,14 @@ fn autoload_paths(
     })
 }
 
+#[derive(Default)]
+struct Collected {
+    files: BTreeSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
+    /// The directories skipped because they cannot be read. None makes them an error.
+    unreadable: Option<BTreeSet<PathBuf>>,
+}
+
 struct ApplicationDiscovery<'a> {
     project: &'a Path,
     vendor: &'a [PathBuf],
@@ -174,10 +197,9 @@ impl ApplicationDiscovery<'_> {
     fn collect_application(
         &self,
         manifest: &Value,
-        files: &mut BTreeSet<PathBuf>,
         coverage: &mut Coverage,
-    ) -> io::Result<()> {
-        let mut roots = BTreeSet::new();
+    ) -> io::Result<BTreeSet<PathBuf>> {
+        let mut collected = Collected::default();
         let mut mappings = manifest
             .get("autoload")
             .and_then(Value::as_object)
@@ -188,38 +210,80 @@ impl ApplicationDiscovery<'_> {
             if let Some(path) = self.entry(self.project, OsStr::new("src"), 0)?
                 && path.is_dir()
             {
-                self.collect_root(&path, Mapping::Psr, false, files, &mut roots)?;
+                self.collect_root(&path, Mapping::Psr, false, &mut collected)?;
             } else {
                 missing(coverage, "missing_src_root");
             }
         }
 
         for (mapping, value) in mappings {
-            let mut accepted = false;
-            if let Some(path) = value.and_then(Value::as_str) {
-                let path = Path::new(path);
-                let classmap_file = mapping == Mapping::Classmap && classmap_path(path);
-                for target in self.resolve(path, mapping == Mapping::Classmap)? {
-                    accepted |=
-                        self.collect_root(&target, mapping, classmap_file, files, &mut roots)?;
-                }
-            }
-            if !accepted {
+            if !self.collect_mapping(mapping, value, &mut collected)? {
                 missing(coverage, "composer_application_root_unavailable");
             }
         }
 
-        coverage.roots.extend(roots.into_iter().map(|path| {
-            let relative = path
-                .strip_prefix(self.project)
-                .expect("application root is within project");
-            if relative.as_os_str().is_empty() {
-                ".".into()
-            } else {
-                relative.to_string_lossy().into_owned()
+        coverage
+            .roots
+            .extend(collected.roots.into_iter().map(|path| {
+                let relative = path
+                    .strip_prefix(self.project)
+                    .expect("application root is within project");
+                if relative.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    relative.to_string_lossy().into_owned()
+                }
+            }));
+        Ok(collected.files)
+    }
+
+    /// Reads what it can, because this code must not prevent the analysis of the application.
+    fn collect_development(&self, manifest: &Value) -> (BTreeSet<PathBuf>, Vec<Gap>) {
+        let mut collected = Collected {
+            unreadable: Some(BTreeSet::new()),
+            ..Collected::default()
+        };
+        let mut gaps = Vec::new();
+        let mappings = manifest
+            .get("autoload-dev")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(autoload_paths);
+        for (mapping, value) in mappings {
+            // Projects map test helpers of their dependencies here. They are not project code.
+            let dependency = value
+                .and_then(Value::as_str)
+                .is_some_and(|path| self.in_vendor(&self.project.join(path)));
+            if !dependency
+                && !self
+                    .collect_mapping(mapping, value, &mut collected)
+                    .unwrap_or(false)
+            {
+                gaps.push(gap("composer_development_root_unavailable"));
             }
-        }));
-        Ok(())
+        }
+        for path in collected.unreadable.into_iter().flatten() {
+            gaps.push(unread("php_directory_unreadable", self.project, &path));
+        }
+        (collected.files, gaps)
+    }
+
+    /// Returns whether the mapping names a readable root inside the project.
+    fn collect_mapping(
+        &self,
+        mapping: Mapping,
+        value: Option<&Value>,
+        collected: &mut Collected,
+    ) -> io::Result<bool> {
+        let mut accepted = false;
+        if let Some(path) = value.and_then(Value::as_str) {
+            let path = Path::new(path);
+            let classmap_file = mapping == Mapping::Classmap && classmap_path(path);
+            for target in self.resolve(path, mapping == Mapping::Classmap)? {
+                accepted |= self.collect_root(&target, mapping, classmap_file, collected)?;
+            }
+        }
+        Ok(accepted)
     }
 
     fn collect_root(
@@ -227,8 +291,7 @@ impl ApplicationDiscovery<'_> {
         path: &Path,
         mapping: Mapping,
         classmap_file: bool,
-        files: &mut BTreeSet<PathBuf>,
-        roots: &mut BTreeSet<PathBuf>,
+        collected: &mut Collected,
     ) -> io::Result<bool> {
         let classmap = mapping == Mapping::Classmap;
         if mapping != Mapping::Files && path.is_dir() {
@@ -236,15 +299,15 @@ impl ApplicationDiscovery<'_> {
                 path,
                 path == self.project,
                 classmap,
-                files,
+                collected,
                 &mut BTreeSet::new(),
             )?;
         } else if path.is_file() && (mapping == Mapping::Files || classmap_file) {
-            files.insert(path.to_path_buf());
+            collected.files.insert(path.to_path_buf());
         } else {
             return Ok(false);
         }
-        roots.insert(path.to_path_buf());
+        collected.roots.insert(path.to_path_buf());
         Ok(true)
     }
 
@@ -253,7 +316,25 @@ impl ApplicationDiscovery<'_> {
         directory: &Path,
         exclude_packages: bool,
         classmap: bool,
-        files: &mut BTreeSet<PathBuf>,
+        collected: &mut Collected,
+        visited: &mut BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
+        let result = self.read_directory(directory, exclude_packages, classmap, collected, visited);
+        match (&result, &mut collected.unreadable) {
+            (Err(_), Some(unreadable)) => {
+                unreadable.insert(directory.to_path_buf());
+                Ok(())
+            }
+            _ => result,
+        }
+    }
+
+    fn read_directory(
+        &self,
+        directory: &Path,
+        exclude_packages: bool,
+        classmap: bool,
+        collected: &mut Collected,
         visited: &mut BTreeSet<PathBuf>,
     ) -> io::Result<()> {
         if !visited.insert(directory.to_path_buf()) {
@@ -277,10 +358,10 @@ impl ApplicationDiscovery<'_> {
             }
             if path.is_dir() {
                 if !directory.starts_with(&path) {
-                    self.collect_directory(&path, exclude_packages, classmap, files, visited)?;
+                    self.collect_directory(&path, exclude_packages, classmap, collected, visited)?;
                 }
             } else if eligible_file && path.is_file() {
-                files.insert(path);
+                collected.files.insert(path);
             }
         }
         Ok(())
@@ -433,7 +514,25 @@ fn php_path(path: &Path) -> bool {
 }
 
 fn missing(coverage: &mut Coverage, reason: &'static str) {
-    coverage.gaps.push(Gap {
+    coverage.gaps.push(gap(reason));
+}
+
+/// The gap of a file or directory that could not be read.
+pub(crate) fn unread(reason: &'static str, root: &Path, path: &Path) -> Gap {
+    let path = path.strip_prefix(root).unwrap_or(path);
+    Gap {
+        locator: Some(Locator::Php {
+            path: path.to_string_lossy().into_owned(),
+            line: 1,
+            start: 0,
+            end: 0,
+        }),
+        ..gap(reason)
+    }
+}
+
+fn gap(reason: &'static str) -> Gap {
+    Gap {
         bus: None,
         reason,
         locator: None,
@@ -441,5 +540,5 @@ fn missing(coverage: &mut Coverage, reason: &'static str) {
         relation: None,
         target_kind: None,
         possible_targets: None,
-    });
+    }
 }

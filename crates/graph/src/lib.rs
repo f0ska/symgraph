@@ -365,7 +365,13 @@ pub struct Evidence {
     pub first_parameter_classes: std::collections::BTreeMap<Identity, Identity>,
     /// The classes that `new` expressions in application PHP construct.
     pub constructed_classes: std::collections::BTreeSet<Identity>,
-    /// Deprecated uses in application PHP. Only extraction for `analyze` collects them.
+    /// The number of files read from the Composer `autoload-dev` paths. Only extraction for
+    /// `analyze` reads them, and only for `deprecations`.
+    pub development_files: usize,
+    /// The gaps that leave `autoload-dev` code unread.
+    pub development_gaps: Vec<Gap>,
+    /// Deprecated uses in application and `autoload-dev` PHP. Only extraction for `analyze`
+    /// collects them.
     pub deprecations: std::collections::BTreeSet<Deprecation>,
 }
 

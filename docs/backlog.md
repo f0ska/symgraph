@@ -23,7 +23,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
 - [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
-- [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
+- [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP and Composer `autoload-dev` paths at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
@@ -38,7 +38,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Messenger stamps** — Interpret visible sender overrides and received transports for possible senders and handler origins.
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
-- [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys.
+- [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys, and resolve a method that a class inherits from a parent or a trait.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.

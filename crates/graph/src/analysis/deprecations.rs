@@ -1,8 +1,8 @@
-//! Deprecated PHP uses in application code.
+//! Deprecated PHP uses in application and development code.
 
 use crate::{Evidence, Identity, Locator};
 
-use super::{Finding, Level, Report, Undecided};
+use super::{Finding, Level, Report, Undecided, unread_input};
 
 const CHECK: &str = "deprecations";
 
@@ -15,7 +15,7 @@ pub struct Deprecation {
     pub source: Identity,
 }
 
-pub(super) fn check(evidence: &[Evidence], undecided: Vec<Undecided>, report: &mut Report) {
+pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report: &mut Report) {
     let findings = evidence
         .iter()
         .flat_map(|source| &source.deprecations)
@@ -33,7 +33,13 @@ pub(super) fn check(evidence: &[Evidence], undecided: Vec<Undecided>, report: &m
         .collect();
     let examined = evidence
         .iter()
-        .map(|source| source.application_files.len())
+        .map(|source| source.application_files.len() + source.development_files)
         .sum();
+    undecided.extend(
+        evidence
+            .iter()
+            .flat_map(|source| &source.development_gaps)
+            .map(unread_input),
+    );
     report.finish_check(CHECK, None, examined, findings, undecided);
 }

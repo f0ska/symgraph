@@ -58,7 +58,7 @@ Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuratio
 - Route names in PHP and Twig that are missing from the loaded routes
 - Listeners for workflows, places or transitions that are not configured
 - Listeners whose application event class is never constructed
-- PHP symbols, functions and syntax that Mago reports as deprecated
+- PHP symbols, functions and syntax that Mago reports as deprecated, also in tests under the Composer `autoload-dev` paths
 
 The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The report states it in `php_version`.
 

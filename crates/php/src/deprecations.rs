@@ -13,11 +13,14 @@ use mago_names::ResolvedNames;
 use mago_php_version::PHPVersion;
 use mago_span::Span;
 use mago_syntax::cst::Program;
+use symgraph_graph::{Deprecation, Identity};
 
-pub(crate) struct Issue {
-    pub code: &'static str,
-    pub message: String,
-    pub span: Span,
+use crate::{SourceLocation, facts};
+
+struct Issue {
+    code: &'static str,
+    message: String,
+    span: Span,
 }
 
 pub(crate) struct Deprecations {
@@ -49,9 +52,32 @@ impl Deprecations {
         }
     }
 
+    /// The deprecated uses in one analyzed file.
+    pub(crate) fn uses<'arena>(
+        &self,
+        arena: &'arena LocalArena,
+        file: &File,
+        (program, names, analysis): (&Program<'arena>, &ResolvedNames<'arena>, &AnalysisResult),
+        location: &SourceLocation,
+        scopes: &[(Span, Span, Identity)],
+    ) -> impl Iterator<Item = Deprecation> {
+        self.issues(arena, file, program, names, analysis)
+            .into_iter()
+            .map(move |issue| {
+                debug_assert_eq!(issue.span.file_id, file.id);
+                let (start, end) = (issue.span.start.offset, issue.span.end.offset);
+                Deprecation {
+                    locator: location.span_locator(issue.span),
+                    code: issue.code,
+                    message: issue.message,
+                    source: facts::enclosing(scopes, location, start, end),
+                }
+            })
+    }
+
     /// Lints one file and adds the deprecations of its `analysis`.
     /// Suppression comments have already removed issues from both.
-    pub(crate) fn issues<'arena>(
+    fn issues<'arena>(
         &self,
         arena: &'arena LocalArena,
         file: &File,

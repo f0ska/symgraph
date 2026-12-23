@@ -1,5 +1,6 @@
 mod arguments;
 mod deprecations;
+mod development;
 mod di;
 mod event_origins;
 mod facts;
@@ -28,7 +29,7 @@ use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_span::Span;
 use mago_syntax::parser::parse_file;
-use symgraph_graph::{Coverage, Deprecation, Evidence, Gap, Locator, Producer, SourceFailure};
+use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
 
 pub use inputs::vendor_paths;
 use method_references::MethodReferences;
@@ -46,7 +47,7 @@ pub fn extract_with_wiring(
 }
 
 /// Extracts the evidence of [`extract`] for `target` instead of the project version and adds
-/// the deprecated uses at that version.
+/// the deprecated uses at that version, including those in Composer `autoload-dev` paths.
 pub fn extract_for_analysis(root: &Path, target: TargetVersion) -> Result<Evidence, SourceFailure> {
     extract_at(root, &Default::default(), Some(target))
 }
@@ -65,8 +66,8 @@ fn extract_at(
         counts: BTreeMap::new(),
         gaps: Vec::new(),
     };
-    let sources =
-        inputs::discover(&root, &mut coverage).map_err(|_| failure("php_discovery_failed"))?;
+    let sources = inputs::discover(&root, target.is_some(), &mut coverage)
+        .map_err(|_| failure("php_discovery_failed"))?;
     let version = target.map_or_else(
         || {
             sources
@@ -106,20 +107,7 @@ fn extract_at(
             let arena = LocalArena::new();
             let program = parse_file(&arena, &file);
             if program.has_errors() {
-                let gap = Gap {
-                    bus: None,
-                    reason: "php_parse_error",
-                    locator: Some(Locator::Php {
-                        path,
-                        line: 1,
-                        start: 0,
-                        end: file.size,
-                    }),
-                    owner: None,
-                    relation: None,
-                    target_kind: None,
-                    possible_targets: None,
-                };
+                let gap = parse_error(path, &file);
                 if file_type == FileType::Host {
                     application_gaps.push(gap.clone());
                 }
@@ -190,18 +178,13 @@ fn extract_at(
             .analyze_with_artifacts(program, &mut result)
             .map_err(|_| failure("php_analysis_failed"))?;
         if let Some(deprecations) = &deprecations {
-            for issue in deprecations.issues(&arena, &file, program, &names, &result) {
-                debug_assert_eq!(issue.span.file_id, file.id);
-                let location = &locations[&file.id];
-                let scopes = scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default();
-                let (start, end) = (issue.span.start.offset, issue.span.end.offset);
-                evidence.deprecations.insert(Deprecation {
-                    locator: location.span_locator(issue.span),
-                    code: issue.code,
-                    message: issue.message,
-                    source: facts::enclosing(scopes, location, start, end),
-                });
-            }
+            evidence.deprecations.extend(deprecations.uses(
+                &arena,
+                &file,
+                (program, &names, &result),
+                &locations[&file.id],
+                scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+            ));
         }
         let editor = artifacts
             .editor_data(&file.contents, &metadata)
@@ -249,6 +232,16 @@ fn extract_at(
 
     messenger.extend(&mut evidence, &signatures, &metadata);
     origins.extend(&mut evidence, &mut coverage.gaps, &signatures);
+    if let Some(deprecations) = &deprecations {
+        evidence.development_gaps = sources.development_gaps;
+        development::extract(
+            &root,
+            sources.development,
+            (version, &plugins, deprecations),
+            (metadata, symbol_references),
+            &mut evidence,
+        );
+    }
 
     coverage
         .counts
@@ -265,6 +258,23 @@ fn failure(reason: &'static str) -> SourceFailure {
     SourceFailure {
         producer: Producer::Php,
         reason,
+    }
+}
+
+fn parse_error(path: String, file: &File) -> Gap {
+    Gap {
+        bus: None,
+        reason: "php_parse_error",
+        locator: Some(Locator::Php {
+            path,
+            line: 1,
+            start: 0,
+            end: file.size,
+        }),
+        owner: None,
+        relation: None,
+        target_kind: None,
+        possible_targets: None,
     }
 }
 
