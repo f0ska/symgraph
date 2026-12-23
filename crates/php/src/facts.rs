@@ -198,6 +198,17 @@ pub(crate) fn extract_file<'arena>(
 }
 
 impl FileFacts<'_, '_> {
+    fn enclosing(&self, start: u32, end: u32) -> Identity {
+        self.scopes
+            .iter()
+            .filter(|(span, _, _)| span.start.offset <= start && end <= span.end.offset)
+            .min_by_key(|(span, _, identity)| (span.length(), identity))
+            .map_or_else(
+                || Identity::new(Kind::File, self.location.path.as_str()),
+                |(_, _, identity)| identity.clone(),
+            )
+    }
+
     fn record(
         &mut self,
         relation: Relation,
@@ -206,15 +217,7 @@ impl FileFacts<'_, '_> {
         target_kind: Option<Kind>,
         possible_targets: Option<Vec<Identity>>,
     ) {
-        let source = self
-            .scopes
-            .iter()
-            .filter(|(span, _, _)| span.start.offset <= start && end <= span.end.offset)
-            .min_by_key(|(span, _, identity)| (span.length(), identity))
-            .map_or_else(
-                || Identity::new(Kind::File, self.location.path.as_str()),
-                |(_, _, identity)| identity.clone(),
-            );
+        let source = self.enclosing(start, end);
         targets.sort();
         targets.dedup();
         let locator = self.location.locator(start, end);
@@ -478,6 +481,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 self.location,
             );
         }
+    }
+
+    fn walk_in_block(&mut self, block: &'ast Block<'arena>, artifacts: &mut &AnalysisArtifacts) {
+        let (start, end) = block.span().to_offset_tuple();
+        self.origins.record_block(
+            &self.enclosing(start, end),
+            block,
+            artifacts,
+            self.names,
+            (self.metadata, self.methods),
+            self.location,
+        );
     }
 
     fn walk_in_partial_application(

@@ -1,4 +1,4 @@
-//! Symfony EventDispatcher targets and one-hop wrapper origins.
+//! Symfony EventDispatcher targets, keys of locally constructed events and one-hop wrapper origins.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,6 +81,15 @@ struct WrapperLocals<'arena> {
     saved_key: Option<(&'arena [u8], String)>,
     results: BTreeSet<&'arena [u8]>,
 }
+
+/// The event local, its construction, the locals in use before it when known,
+/// and the values of locals that constructor arguments can read.
+type Construction<'a, 'arena> = (
+    &'arena [u8],
+    &'a Instantiation<'arena>,
+    Option<BTreeSet<&'arena [u8]>>,
+    &'a dyn Fn(&[u8]) -> Option<ConstructorValue>,
+);
 
 struct Wrapper {
     name: Identity,
@@ -469,6 +478,76 @@ impl EventOrigins {
             };
             locals.insert(local, input);
         };
+        let input = |name: &[u8]| {
+            position(name)
+                .map(string_binding)
+                .map(ConstructorValue::Forwarded)
+                .or_else(|| locals.get(name).cloned().flatten())
+        };
+        self.record_construction(
+            identity,
+            (object, new, Some(bound), &input),
+            statements,
+            types,
+            (names, metadata, methods),
+            location,
+        );
+    }
+
+    /// Record dispatches that directly follow a local event construction in a
+    /// braced block. Earlier statements leave the values of locals unknown, so
+    /// only exact constructor arguments contribute to a key here.
+    pub(crate) fn record_block(
+        &mut self,
+        identity: &Identity,
+        block: &Block<'_>,
+        artifacts: &AnalysisArtifacts,
+        names: &ResolvedNames<'_>,
+        (metadata, methods): (&CodebaseMetadata, &MethodReferences<'_>),
+        location: &SourceLocation,
+    ) {
+        let types = ArgumentTypes {
+            artifacts,
+            scope: identity
+                .name
+                .rsplit_once("::")
+                .map(|(owner, _)| (owner.as_bytes(), names, metadata)),
+        };
+        for (index, statement) in block.statements.iter().enumerate() {
+            let Some(assignment) = assignment_statement(statement) else {
+                continue;
+            };
+            let Some(object) = variable(assignment.lhs).filter(|name| ordinary_local(name)) else {
+                continue;
+            };
+            let Expression::Instantiation(new) = assignment.rhs.unparenthesized() else {
+                continue;
+            };
+            self.record_construction(
+                identity,
+                (object, new, None, &|_| None),
+                block.statements.iter().skip(index + 1),
+                types,
+                (names, metadata, methods),
+                location,
+            );
+        }
+    }
+
+    /// Record the dispatches of one constructed event. `bound` lists the locals
+    /// in use before the construction, or is `None` when any local may be in use.
+    fn record_construction<'ast, 'arena: 'ast>(
+        &mut self,
+        identity: &Identity,
+        (object, new, mut bound, input): Construction<'_, 'arena>,
+        statements: impl Iterator<Item = &'ast Statement<'arena>>,
+        types: ArgumentTypes<'_, 'arena>,
+        (names, metadata, methods): (&ResolvedNames<'_>, &CodebaseMetadata, &MethodReferences<'_>),
+        location: &SourceLocation,
+    ) {
+        let in_use = |bound: &Option<BTreeSet<&[u8]>>, name: &[u8]| {
+            bound.as_ref().is_none_or(|bound| bound.contains(name))
+        };
         let Expression::Identifier(class) = new.class.unparenthesized() else {
             return;
         };
@@ -520,14 +599,16 @@ impl EventOrigins {
             }
         }
         if may_interrupt
-            || (bound.contains(object)
+            || (in_use(&bound, object)
                 && (dynamic_write.is_some()
                     || writes.contains_key(object)
                     || constructor_locals.contains(object)))
         {
             return;
         }
-        bound.insert(object);
+        if let Some(bound) = &mut bound {
+            bound.insert(object);
+        }
         let constructor_value = |value: &Expression<'_>| {
             let Some(name) = variable(value) else {
                 return types.key_string(value).map(ConstructorValue::Literal);
@@ -538,10 +619,7 @@ impl EventOrigins {
             {
                 return None;
             }
-            position(name)
-                .map(string_binding)
-                .map(ConstructorValue::Forwarded)
-                .or_else(|| locals.get(name).cloned().flatten())
+            input(name)
         };
         let (constructor_arguments, constructor_shape) = new.argument_list.as_ref().map_or_else(
             || (Vec::new(), CallShape::default()),
@@ -600,7 +678,7 @@ impl EventOrigins {
                 break;
             };
             let fresh_destination = destination.is_some_and(|name| {
-                !bound.contains(name)
+                !in_use(&bound, name)
                     && !constructor_locals.contains(name)
                     && dynamic_write.is_none()
                     && !writes.contains_key(name)
@@ -614,7 +692,9 @@ impl EventOrigins {
                     break;
                 }
                 let local = destination.unwrap();
-                bound.insert(local);
+                if let Some(bound) = &mut bound {
+                    bound.insert(local);
+                }
                 tracked.saved_key = Some((local, key));
                 continue;
             }
@@ -654,7 +734,9 @@ impl EventOrigins {
                 break;
             }
             if let Some(local) = destination {
-                bound.insert(local);
+                if let Some(bound) = &mut bound {
+                    bound.insert(local);
+                }
                 tracked.results.insert(local);
             }
         }
@@ -663,7 +745,68 @@ impl EventOrigins {
         }
     }
 
-    pub(crate) fn extend(self, evidence: &mut Evidence, signatures: &BTreeMap<String, Signature>) {
+    pub(crate) fn extend(
+        self,
+        evidence: &mut Evidence,
+        gaps: &mut Vec<Gap>,
+        signatures: &BTreeMap<String, Signature>,
+    ) {
+        let sites: BTreeSet<_> = evidence
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.relation == Relation::Dispatches)
+            .map(|occurrence| occurrence.locator.clone())
+            .collect();
+        let verified: Vec<_> =
+            self.wrappers
+                .iter()
+                .flat_map(|calls| {
+                    calls.iter().take_while(|call| {
+                        sites.contains(&call.dispatch)
+                            && call.saved_key_method.as_ref().is_none_or(|method| {
+                                self.bind_key(call, method, signatures).is_some()
+                            })
+                    })
+                })
+                .collect();
+        // A key known at the dispatch identifies the event there, whoever calls the method.
+        let exact: BTreeMap<_, _> = verified
+            .iter()
+            .filter_map(|wrapper| {
+                let key = self.bind_key(wrapper, &wrapper.key_method, signatures)?;
+                Some((&wrapper.dispatch, key.exact()?))
+            })
+            .collect();
+        let mut resolved = BTreeSet::new();
+        for occurrence in &mut evidence.occurrences {
+            if occurrence.relation == Relation::Dispatches
+                && occurrence.targets.is_empty()
+                && let Some(name) = exact.get(&occurrence.locator)
+            {
+                let details = &occurrence.details;
+                occurrence.targets.push(Target {
+                    identity: Identity::event(
+                        name.as_str(),
+                        details
+                            .dispatcher
+                            .as_deref()
+                            .filter(|_| details.separate_dispatcher),
+                    ),
+                    resolution: Resolution::Possible,
+                    role: None,
+                    di_supported: false,
+                });
+                resolved.insert(occurrence.locator.clone());
+            }
+        }
+        gaps.retain(|gap| {
+            gap.relation != Some(Relation::Dispatches)
+                || gap
+                    .locator
+                    .as_ref()
+                    .is_none_or(|locator| !resolved.contains(locator))
+        });
+
         let dispatches: BTreeMap<_, _> = evidence
             .occurrences
             .iter()
@@ -671,16 +814,7 @@ impl EventOrigins {
             .map(|occurrence| (&occurrence.locator, occurrence))
             .collect();
         let mut by_method = BTreeMap::<String, Vec<_>>::new();
-        let verified_prefixes = self.wrappers.iter().flat_map(|calls| {
-            calls.iter().take_while(|call| {
-                dispatches.contains_key(&call.dispatch)
-                    && call
-                        .saved_key_method
-                        .as_ref()
-                        .is_none_or(|method| self.bind_key(call, method, signatures).is_some())
-            })
-        });
-        for wrapper in verified_prefixes {
+        for wrapper in verified {
             let dispatch = dispatches[&wrapper.dispatch];
             if dispatch.targets.is_empty()
                 && let Some(key) = self.bind_key(wrapper, &wrapper.key_method, signatures)
@@ -876,6 +1010,20 @@ impl EventOrigins {
 struct BoundKey<'a> {
     delimiter: &'a str,
     parts: Vec<BoundPart<'a>>,
+}
+
+impl BoundKey<'_> {
+    fn exact(&self) -> Option<String> {
+        let parts: Vec<_> = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                BoundPart::Literal(string) | BoundPart::Exact(string) => Some(*string),
+                BoundPart::Slot(_) => None,
+            })
+            .collect::<Option<_>>()?;
+        Some(parts.join(self.delimiter))
+    }
 }
 
 enum BoundPart<'a> {
@@ -1311,9 +1459,6 @@ fn key_expression<'arena>(
                 }
                 other => parts.push(key_part(other, version, types)?),
             }
-        }
-        if parts.iter().all(|part| matches!(part, KeyPart::Literal(_))) {
-            return None;
         }
     }
     if requires_strings {

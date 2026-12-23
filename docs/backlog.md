@@ -21,6 +21,7 @@ The [CLI specification](prototype.md) describes the supported queries and covera
 - [x] **Symfony DI** — Resolve service definitions, aliases and dependencies from container exports.
 - [x] **Console callable evidence** — Preserve closure types, static and function factories, and configured method calls with their Console locators and usable names.
 - [x] **EventDispatcher** — Link dispatches to listener registrations by event and dispatcher.
+- [x] **Local event keys** — Resolve dispatches that read a fixed name from an event constructed in the same block.
 - [x] **Event origins** — Trace possible dispatch origins through one PHP wrapper method.
 - [x] **Messenger** — Connect message dispatches to bus-specific handler registrations and configured sender routes.
 - [x] **Messenger wrappers** — Trace possible origins through one PHP method that constructs or forwards a message.
@@ -35,6 +36,10 @@ The [CLI specification](prototype.md) describes the supported queries and covera
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 
 ## Deferred investigations
+
+### EventDispatcher
+
+- [ ] Resolve keys of local events configured through chained setters and dispatched from arrow functions.
 
 ### Messenger
 

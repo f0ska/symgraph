@@ -197,7 +197,7 @@ pub fn extract_with_wiring(
     }
 
     messenger.extend(&mut evidence, &signatures, &metadata);
-    origins.extend(&mut evidence, &signatures);
+    origins.extend(&mut evidence, &mut coverage.gaps, &signatures);
 
     coverage
         .counts

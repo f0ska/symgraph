@@ -389,35 +389,53 @@ final class DefaultNotice {
         .answer(Query::References, "event:demo:Item:added", limit, 0, &[])
         .map_or(0, |answer| answer.total);
     assert_eq!((exact_total, mixed_total), (4, 0));
-    for (event, calls) in [
+    let publisher = fs::read_to_string(project.0.join("src/publisher.php")).unwrap();
+    // A key fixed inside the method belongs to its dispatch. A key that depends
+    // on the method's parameters belongs to each call.
+    for (event, methods, calls) in [
         (
             "demo:Item:added",
-            &["literal()", "constant()", "spread()", "forwardedDefault()"][..],
+            &["constant", "literal", "spread"][..],
+            &["forwardedDefault()"][..],
         ),
         (
             "Item:added",
-            &["defaults()", "parenthesized()", "bare()"][..],
+            &["bare", "parenthesized"][..],
+            &["defaults()"][..],
         ),
-        ("Item:override", &["defaults(verb: 'override')"][..]),
+        (
+            "Item:override",
+            &[][..],
+            &["defaults(verb: 'override')"][..],
+        ),
     ] {
         let answer = graph
             .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
             .unwrap();
-        let expected: Vec<_> = calls
+        let locator = |path: &str, source: &str, from: usize, call: &str| {
+            let start = from + source[from..].find(call).unwrap();
+            Locator::Php {
+                path: path.into(),
+                start: start as u32,
+                end: (start + call.len()) as u32,
+                line: 1 + source.as_bytes()[..start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count() as u32,
+            }
+        };
+        let expected: Vec<_> = methods
             .iter()
-            .map(|call| {
-                let call = format!("$publisher->{call}");
-                let start = callers.find(&call).unwrap() as u32;
-                Locator::Php {
-                    path: "src/app.php".into(),
-                    start,
-                    end: start + call.len() as u32,
-                    line: 1 + callers.as_bytes()[..start as usize]
-                        .iter()
-                        .filter(|&&byte| byte == b'\n')
-                        .count() as u32,
-                }
+            .map(|method| {
+                let from = publisher.find(&format!("function {method}(")).unwrap();
+                let dispatch = "$this->dispatcher->dispatch($notice, $notice->key())";
+                locator("src/publisher.php", &publisher, from, dispatch)
             })
+            .chain(
+                calls
+                    .iter()
+                    .map(|call| locator("src/app.php", callers, 0, &format!("$publisher->{call}"))),
+            )
             .collect();
         assert_eq!(
             answer
@@ -1050,7 +1068,6 @@ final class DefaultNotice {
             "join(...[['joined:', $this->Type, ':', $this->verb]])",
             "joined:Item:changed",
         ),
-        ("join(...self::JOIN_ARGS)", "whole:array"),
         (
             "implode(...self::SEPARATOR, ...[['parts', ...self::PIECES, $this->action()]])",
             "parts:Item:changed",
@@ -1079,6 +1096,26 @@ final class DefaultNotice {
             );
         }
     }
+    fs::write(
+        &event_path,
+        with_key("join(...self::JOIN_ARGS)").replace(
+            "final class Notice {",
+            "final class Notice { private const JOIN_ARGS = [':', ['whole', 'array']];",
+        ),
+    )
+    .unwrap();
+    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let fixed = graph
+        .answer(Query::References, "event:whole:array", limit, 0, &[])
+        .unwrap();
+    assert_eq!(
+        fixed
+            .occurrences
+            .iter()
+            .map(|item| (item.source.name.as_str(), item.details.dispatch_path.len()))
+            .collect::<Vec<_>>(),
+        [("Demo\\Publisher::publish", 0); 2]
+    );
     for key in [
         "join(':', [...self::UNORDERED, $this->action()])",
         "implode(':', ['first' => 1 / 0, $this->category(), ...['first' => 'demo', $this->action()]])",
@@ -1736,4 +1773,148 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
     assert_eq!(answer.total, 1);
+}
+
+#[test]
+fn direct_dispatches_resolve_keys_of_locally_constructed_events() {
+    let source = r#"<?php
+namespace Symfony\Contracts\EventDispatcher;
+interface EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = null): object;
+}
+namespace Demo;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+final class OrderEvent {
+    public const PAID = 'paid';
+    private string $action;
+    private string $entity;
+    private object $subject;
+    public function __construct(string $action, string $entity, object $subject, array $context = []) {
+        $this->action = $action;
+        $this->entity = $entity;
+        $this->assign($subject);
+    }
+    public function key(): string { return implode('.', ['app', $this->entity(), $this->action()]); }
+    public function rename(): void { $this->action = 'renamed'; }
+    private function entity(): string { return $this->entity; }
+    private function action(): string { return $this->action; }
+    private function assign(object $subject): void { $this->subject = $subject; }
+}
+final class FixedEvent {
+    private object $subject;
+    public function __construct(object $subject) { $this->subject = $subject; }
+    public function key(): string { return 'app.fixed'; }
+}
+final class Publisher {
+    public function __construct(private EventDispatcherInterface $bus, private object $order) {}
+    public function sites(object $order, array $context, string $action, bool $flag): void {
+        $order->touch();
+        $event = new OrderEvent('created', 'order', $this->order);
+        $this->bus->dispatch($event, $event->key());
+        $order->touch();
+        $event = new OrderEvent(OrderEvent::PAID, 'order', $order, $this->context($context));
+        $this->bus->dispatch($event, $event->key());
+        if ($flag) {
+            $nested = new OrderEvent('nested', 'order', $order);
+            $this->bus->dispatch($nested, $nested->key());
+        }
+        try {
+            $fixed = new FixedEvent($order);
+            $this->bus->dispatch($fixed, $fixed->key());
+        } finally {
+            $order->touch();
+        }
+        array_map(function (object $item): void {
+            $inner = new OrderEvent('closure', 'order', $item);
+            $this->bus->dispatch($inner, $inner->key());
+        }, $context);
+        $unknown = new OrderEvent($action, 'order', $order);
+        $this->bus->dispatch($unknown, $unknown->key());
+        $changed = new OrderEvent('changed', 'order', $order);
+        $changed->rename();
+        $this->bus->dispatch($changed, $changed->key());
+        $other = new OrderEvent('other', 'order', $order);
+        $this->bus->dispatch($other, $event->key());
+    }
+    public function fixed(object $order): void {
+        $event = new OrderEvent('leading', 'order', $order);
+        $this->bus->dispatch($event, $event->key());
+    }
+    public function calls(object $order): void { $this->fixed($order); }
+    private function context(array $context): array { return $context; }
+}
+"#;
+    let project = Project::new(source);
+    let evidence = extract(&project.0).unwrap();
+    let actual: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|item| item.relation == Relation::Dispatches)
+        .map(|item| {
+            assert!(item.details.dispatch_path.is_empty());
+            let Locator::Php { start, end, .. } = item.locator else {
+                panic!("expected a PHP locator");
+            };
+            let names: Vec<_> = item
+                .targets
+                .iter()
+                .map(|target| {
+                    assert_eq!(target.resolution, Resolution::Possible);
+                    target.identity.name.as_str()
+                })
+                .collect();
+            (
+                item.source.name.as_str(),
+                &source[start as usize..end as usize],
+                names,
+            )
+        })
+        .collect();
+    let sites = "Demo\\Publisher::sites";
+    let expected = [
+        (sites, "$event, $event", vec!["app.order.created"]),
+        (sites, "$event, $event", vec!["app.order.paid"]),
+        (sites, "$nested, $nested", vec!["app.order.nested"]),
+        (sites, "$fixed, $fixed", vec!["app.fixed"]),
+        (sites, "$inner, $inner", vec!["app.order.closure"]),
+        (sites, "$unknown, $unknown", vec![]),
+        (sites, "$changed, $changed", vec![]),
+        (sites, "$other, $event", vec![]),
+        (
+            "Demo\\Publisher::fixed",
+            "$event, $event",
+            vec!["app.order.leading"],
+        ),
+    ]
+    .map(|(source, arguments, names)| {
+        (
+            source,
+            format!("$this->bus->dispatch({arguments}->key())"),
+            names,
+        )
+    });
+    assert_eq!(
+        actual
+            .iter()
+            .map(|(source, call, names)| (*source, (*call).to_owned(), names.clone()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let unresolved: Vec<_> = evidence.coverage[0]
+        .gaps
+        .iter()
+        .filter(|gap| gap.relation == Some(Relation::Dispatches))
+        .map(|gap| match gap.locator.as_ref().unwrap() {
+            Locator::Php { start, end, .. } => &source[*start as usize..*end as usize],
+            _ => panic!("expected a PHP locator"),
+        })
+        .collect();
+    assert_eq!(
+        unresolved,
+        [
+            "$this->bus->dispatch($unknown, $unknown->key())",
+            "$this->bus->dispatch($changed, $changed->key())",
+            "$this->bus->dispatch($other, $event->key())",
+        ]
+    );
 }
