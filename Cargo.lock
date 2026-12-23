@@ -1362,6 +1362,7 @@ dependencies = [
  "symgraph-console",
  "symgraph-graph",
  "symgraph-php",
+ "symgraph-twig",
 ]
 
 [[package]]
@@ -1394,6 +1395,13 @@ dependencies = [
  "mago-span",
  "mago-syntax",
  "serde_json",
+ "symgraph-graph",
+]
+
+[[package]]
+name = "symgraph-twig"
+version = "0.1.0"
+dependencies = [
  "symgraph-graph",
 ]
 

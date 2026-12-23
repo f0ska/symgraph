@@ -1,7 +1,11 @@
+#[path = "extract/construction.rs"]
+mod construction;
 #[path = "extract/event_dispatcher.rs"]
 mod event_dispatcher;
 #[path = "extract/messenger.rs"]
 mod messenger;
+#[path = "extract/routes.rs"]
+mod routes;
 
 use std::fs;
 use std::path::PathBuf;
@@ -276,6 +280,10 @@ class Worker { public function work(): void {} }
         Some(Locator::Php { path, line: 7, .. }) if path == "deps/demo/package/src/library.php"
     ));
     assert_eq!(evidence.coverage[0].counts["vendor_files"], 1);
+    assert_eq!(
+        evidence.application_files,
+        ["src/app.php".to_owned()].into()
+    );
     assert!(
         evidence
             .inherited_methods

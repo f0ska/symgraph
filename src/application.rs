@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use symgraph_graph::{Graph, LookupError, Producer, SourceFailure};
+use symgraph_graph::{Evidence, Gap, Graph, LookupError, Producer, SourceFailure};
 
 use crate::project::Selection;
 
@@ -23,6 +23,8 @@ fn source_failure(failure: SourceFailure) -> String {
         Producer::Php => "PHP",
         Producer::Container => "debug:container",
         Producer::EventDispatcher => "debug:event-dispatcher",
+        Producer::Router => "debug:router",
+        Producer::Twig => "debug:twig",
     };
     format!("{source}: {}", failure.reason)
 }
@@ -37,6 +39,52 @@ pub(crate) fn build(selection: &Selection, timings: &mut Timings) -> Result<Grap
     })
     .map_err(source_failure)?;
     Ok(phase(timings, "graph", || Graph::new([php, console])))
+}
+
+/// Reads the current files and configuration once and checks them against each other.
+pub(crate) fn analyze(selection: &Selection, timings: &mut Timings) -> Result<QueryResult, String> {
+    let console: Evidence = phase(timings, "console", || {
+        symgraph_console::extract(&selection.root, &selection.console)
+    })
+    .map_err(source_failure)?;
+    let routes = phase(timings, "routes", || {
+        symgraph_console::loaded_routes(&selection.root, &selection.console)
+    });
+    let twig = phase(timings, "twig", || {
+        match symgraph_console::template_roots(&selection.root, &selection.console, &console) {
+            Ok(roots) => symgraph_twig::extract(
+                &selection.root,
+                &roots,
+                &symgraph_php::vendor_paths(&selection.root),
+            ),
+            // Templates only add references, so PHP references still report.
+            Err(_) => Evidence {
+                route_gaps: vec![Gap {
+                    reason: "twig_export_unavailable",
+                    locator: None,
+                    owner: None,
+                    relation: None,
+                    target_kind: None,
+                    possible_targets: None,
+                    bus: None,
+                }],
+                ..Evidence::default()
+            },
+        }
+    });
+    let php =
+        phase(timings, "php", || symgraph_php::extract(&selection.root)).map_err(source_failure)?;
+    let report = phase(timings, "checks", || {
+        symgraph_graph::analyze(&[php, twig, console], routes)
+    });
+    let mut stdout = serde_json::to_string(&report).map_err(|_| "cannot serialize report")?;
+    stdout.push('\n');
+    let diagnostics =
+        serde_json::to_string(&report.diagnostics).map_err(|_| "cannot serialize diagnostics")?;
+    Ok(QueryResult {
+        stdout,
+        diagnostics: Some(diagnostics),
+    })
 }
 
 pub(crate) fn query(

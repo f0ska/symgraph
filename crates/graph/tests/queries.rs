@@ -969,6 +969,7 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
                 ],
             ),
         ],
+        ..Evidence::default()
     }]);
     for (offset, location, relation) in [
         (0, 10, Relation::ListenedBy),

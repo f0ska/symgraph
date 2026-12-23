@@ -11,6 +11,8 @@ pub(crate) struct Inputs {
     pub application: BTreeSet<PathBuf>,
     pub vendor: BTreeSet<PathBuf>,
     pub manifest: Value,
+    /// Gaps that can leave application PHP outside `application`.
+    pub application_gaps: Vec<Gap>,
 }
 
 pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Inputs> {
@@ -20,15 +22,10 @@ pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Input
     if manifest.is_null() {
         missing(coverage, "composer_manifest_unavailable");
     }
-    let vendor_dir = manifest
-        .pointer("/config/vendor-dir")
-        .and_then(Value::as_str)
-        .unwrap_or("vendor");
-    let vendor_root = root.join(vendor_dir);
+    let mut application_gaps = coverage.gaps.clone();
     let mut packages_roots = BTreeSet::new();
-    let canonical_vendor = vendor_root.canonicalize().ok();
-    let mut vendor_exclusions = vec![vendor_root];
-    vendor_exclusions.extend(canonical_vendor.iter().cloned());
+    let vendor_exclusions = vendor_directories(root, &manifest);
+    let canonical_vendor = vendor_exclusions[0].canonicalize().ok();
     let vendor_root = canonical_vendor.filter(|path| path.starts_with(root) && path.is_dir());
     if let Some(vendor_root) = &vendor_root {
         let composer = vendor_root.join("composer");
@@ -71,7 +68,9 @@ pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Input
         vendor: &vendor_exclusions,
         packages: &packages_roots,
     };
+    let first_root_gap = coverage.gaps.len();
     discovery.collect_application(&manifest, &mut application, coverage)?;
+    application_gaps.extend_from_slice(&coverage.gaps[first_root_gap..]);
     vendor.retain(|path| !application.contains(path));
     if vendor_root.is_some() {
         coverage.counts.insert("vendor_files".into(), vendor.len());
@@ -83,7 +82,28 @@ pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Input
         application,
         vendor,
         manifest,
+        application_gaps,
     })
+}
+
+/// The configured vendor directory, followed by its canonical path when it exists.
+fn vendor_directories(root: &Path, manifest: &Value) -> Vec<PathBuf> {
+    let directory = manifest
+        .pointer("/config/vendor-dir")
+        .and_then(Value::as_str)
+        .unwrap_or("vendor");
+    let configured = root.join(directory);
+    let canonical = configured.canonicalize().ok();
+    std::iter::once(configured).chain(canonical).collect()
+}
+
+/// The paths that hold Composer dependencies of the project at the canonical `root`.
+/// A path under any of them is outside the application.
+pub fn vendor_paths(root: &Path) -> Vec<PathBuf> {
+    vendor_directories(
+        root,
+        &json(&root.join("composer.json")).unwrap_or(Value::Null),
+    )
 }
 
 fn collect_package(

@@ -4,6 +4,7 @@ use Fixture\Alternate;
 use Fixture\ConfiguredOperation;
 use Fixture\ConflictingOperation;
 use Fixture\ConflictingDispatch;
+use Fixture\EventClassListener;
 use Fixture\AutoHandler;
 use Fixture\JobMessage;
 use Fixture\JobHandler;
@@ -16,6 +17,7 @@ use Fixture\WiredOperation;
 use Fixture\WiredDispatch;
 use Fixture\Processor;
 use Fixture\Store;
+use Fixture\WorkflowListener;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\EventDispatcher\EventDispatcher;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\inline_service;
@@ -30,8 +32,26 @@ return static function (ContainerConfigurator $container): void {
             'transports' => ['async' => 'in-memory://', 'override_only' => 'in-memory://'],
             'routing' => [JobMessage::class => 'async'],
         ],
+        'workflows' => [
+            'article' => [
+                'type' => 'workflow',
+                'supports' => [\stdClass::class],
+                'places' => ['draft', 'published'],
+                'transitions' => ['publish' => ['from' => 'draft', 'to' => 'published']],
+            ],
+            'order.return' => [
+                'type' => 'state_machine',
+                'supports' => [\stdClass::class],
+                'places' => ['open', 'closed'],
+                'transitions' => ['close.now' => ['from' => 'open', 'to' => 'closed']],
+            ],
+        ],
     ]);
+    // This root lies inside the default one, so its templates are loaded through both.
+    $container->extension('twig', ['paths' => ['%kernel.project_dir%/templates/shared' => 'shared']]);
     $services = $container->services();
+    // Symfony decorates every workflow in dev when this service exists. The fixture omits the Stopwatch component.
+    $services->set('debug.stopwatch', \stdClass::class);
     $services->set(AutoHandler::class)->autoconfigure();
     $services->set('fixture.handler', JobHandler::class)->tag('messenger.message_handler', [
         'bus' => 'command.bus',
@@ -84,4 +104,12 @@ return static function (ContainerConfigurator $container): void {
             'priority' => 37,
             'dispatcher' => 'fixture.separate_dispatcher',
         ])->public();
+    $services->set('fixture.workflow_listener', WorkflowListener::class)
+        ->tag('kernel.event_subscriber')
+        ->tag('kernel.event_listener', [
+            'event' => 'workflow.invoice.leave',
+            'method' => 'onSeparate',
+            'dispatcher' => 'fixture.separate_dispatcher',
+        ]);
+    $services->set('fixture.event_class_listener', EventClassListener::class)->tag('kernel.event_subscriber');
 };

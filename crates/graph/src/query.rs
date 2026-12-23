@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use super::*;
 
-type Key = (Kind, String, Option<String>);
+pub(crate) type Key = (Kind, String, Option<String>);
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct MethodConstraint {
@@ -37,7 +37,7 @@ struct GapScope {
     origins_only: bool,
 }
 
-fn key(identity: &Identity) -> Key {
+pub(crate) fn key(identity: &Identity) -> Key {
     let name = match identity.kind {
         Kind::Class | Kind::Method | Kind::Function => {
             identity.name.trim_start_matches('\\').to_ascii_lowercase()
@@ -604,7 +604,7 @@ impl Graph {
             .into_iter()
             .collect();
         Diagnostics {
-            environment: "dev",
+            environment: ENVIRONMENT,
             covered_roots,
             coverage: &self.coverage,
         }
@@ -1018,6 +1018,7 @@ impl<'a> QueryMatching<'a> {
                             }
                         }
                         Producer::EventDispatcher => subject.kind == Kind::Event,
+                        Producer::Router | Producer::Twig => false,
                     }
                 }
                 Query::Callers => {
@@ -1031,6 +1032,7 @@ impl<'a> QueryMatching<'a> {
                             .is_none_or(|kind| kind == &subject.kind)
                 }
                 Query::Origins => match scope.producer {
+                    Producer::Router | Producer::Twig => false,
                     Producer::EventDispatcher => {
                         scope.relation == Some(Relation::ListenedBy)
                             && scope

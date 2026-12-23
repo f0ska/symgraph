@@ -13,7 +13,7 @@ fn workspace_dependencies_point_inward() {
     assert!(output.status.success(), "cargo metadata failed");
     let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = metadata["packages"].as_array().unwrap();
-    assert_eq!(packages.len(), 4);
+    assert_eq!(packages.len(), 5);
 
     for package in packages {
         let name = package["name"].as_str().unwrap();
@@ -24,8 +24,13 @@ fn workspace_dependencies_point_inward() {
             .map(|dependency| dependency["name"].as_str().unwrap())
             .collect();
         let allowed: &[&str] = match name {
-            "symgraph" => &["symgraph-graph", "symgraph-php", "symgraph-console"],
-            "symgraph-console" | "symgraph-php" => &["symgraph-graph"],
+            "symgraph" => &[
+                "symgraph-graph",
+                "symgraph-php",
+                "symgraph-console",
+                "symgraph-twig",
+            ],
+            "symgraph-console" | "symgraph-php" | "symgraph-twig" => &["symgraph-graph"],
             "symgraph-graph" => &[],
             _ => panic!("unexpected workspace member {name}"),
         };

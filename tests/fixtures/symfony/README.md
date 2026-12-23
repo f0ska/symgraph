@@ -8,7 +8,7 @@ cargo build
 python3 tests/fixture_acceptance.py target/debug/symgraph
 ```
 
-The fixture pins Symfony FrameworkBundle, Console and Messenger to 8.2.2. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
+The fixture pins Symfony FrameworkBundle, Console, Messenger and Workflow to 8.2.2, and TwigBundle to 8.2.1, its latest 8.2 release. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
 
 ## PHP answer key
 
@@ -55,6 +55,44 @@ Run these queries from the fixture root with the built executable on `PATH`.
 | `symgraph callers 'Fixture\ConfiguredOperation::configure'` | Only direct PHP invocations qualify. The configured call contributes none. |
 
 The fixture registers the anonymous closure at [bin/console:15](bin/console#L15). The Console export identifies its type and priority but supplies no PHP location. A configured method can have a PHP declaration location even though its registration comes from Console.
+
+## Analyze answer key
+
+`symgraph analyze` reports eleven findings. Two are in `Fixture\Links::broken`, two in Twig templates, five are workflow listeners and two are listeners of an event class that is never constructed. The names in `Links::known` cover a route, an alias, a localized route, an explicit locale suffix and a localized alias. All five generate a URL in the fixture.
+
+| Site in `Links::broken` | Expected evidence |
+| --- | --- |
+| `redirectToRoute('fixture.missing')` | A `confirmed` finding `route_not_loaded`. |
+| `generate('fixture.plain')` | A `confirmed` finding `route_not_loaded`. The route `fixture.plain.en` has no canonical name. |
+| `generate($name)` | One undecided reference with reason `route_name_unknown`. |
+
+The routes are defined in [config/routes.php](config/routes.php).
+
+| Site in `templates` | Expected evidence |
+| --- | --- |
+| `path('fixture.gone')` in `links.html.twig` | A `confirmed` finding `route_not_loaded` at line 6. |
+| `url('fixture.shared')` in `shared/menu.html.twig` | One `confirmed` finding `route_not_loaded` at line 1. The loader reads the file through the default root and the `@shared` root. |
+| `path(route)` in `links.html.twig` | One undecided reference with reason `route_name_unknown`. |
+| The other names in `links.html.twig` | Three loaded names, one of them in an interpolated string. The names in a comment, text, a `verbatim` block, a string and an attribute call are not references. |
+
+The workflows `article` and `order.return` are configured in [config/services.php](config/services.php). The fixture defines a placeholder service `debug.stopwatch`, so that Symfony decorates both workflows as it does in a dev application with the Stopwatch component.
+
+| Workflow listener | Expected evidence |
+| --- | --- |
+| `workflow.article.enter.archived` | A `confirmed` finding `workflow_place_not_configured`. |
+| `workflow.order.return.guard.reopen` | A `confirmed` finding `workflow_transition_not_configured`. The workflow name contains a dot. |
+| `workflow.invoice.completed` | A `confirmed` finding `workflow_not_configured` at the inherited method `BaseWorkflowListener::onInherited`. |
+| `workflow.invoice.leave` | A `confirmed` finding `workflow_not_configured` that names the dispatcher `fixture.separate_dispatcher`. |
+| `workflow.invoice.entered` | A `confirmed` finding `workflow_not_configured` for the anonymous closure in [bin/console](bin/console), with only the Console locator. |
+| `workflow.article.changed` | One undecided registration with reason `workflow_event_type_unknown`. |
+| The other three keys of `WorkflowListener` | Supported keys, one of them generic and one with a dotted transition name. |
+
+| Listener in `EventClassListener` | Expected evidence |
+| --- | --- |
+| `onDropped` on `fixture.dropped` and on the class name of `DroppedEvent` | Two `possible` findings `event_class_not_constructed`, one per registration. No code constructs `DroppedEvent`. |
+| `onSent` on `fixture.sent` | No finding. The code constructs `ResentEvent`, a descendant of the parameter type `SentEvent`. |
+
+The other ten registrations of fixture methods declare no parameter. They are undecided with reason `event_class_unknown`.
 
 ## Framework answer key
 

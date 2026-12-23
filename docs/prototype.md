@@ -17,6 +17,7 @@ symgraph dependencies 'service:app.order_processor'
 symgraph dependencies 'App\Service\OrderService::process'
 symgraph dependencies 'event:App\Event\OrderCreated'
 symgraph callers 'App\Repository\OrderRepository::save'
+symgraph analyze
 ```
 
 Use fully qualified PHP names, exact service IDs and exact event names on the default dispatcher. Preserve case-sensitive service and event IDs. Reject ambiguous lookups with candidate IDs. A known node with no matching edges returns a successful empty result. If normal lookup finds no subject, retry once with each pair of backslashes (`\\`) replaced by one (`\`). Exact Symfony keys take priority. An unknown node returns a distinct lookup error.
@@ -41,7 +42,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### Symfony Console
 
-Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
+Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. `analyze` also runs one [route export](#routes) and, with TwigBundle, one [Twig export](#twig-templates). Queries and rebuild do not. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
 
 ```sh
 php bin/console debug:container --env=dev --format=json --no-interaction --no-ansi
@@ -134,6 +135,146 @@ When source limits affect a query, include the relevant producers in `incomplete
 Successful default invocations leave stderr empty. The `--diagnostics` flag keeps query stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
 
 Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. After sorting, skip `--offset` occurrences (default 0) and return up to the positive `--limit` (default 50). Report `total` and `unresolved_count` for the full selection. Set `truncated` when occurrences remain after the page. An offset at or beyond `total` yields an empty page with `truncated: false`. Never return the whole graph to answer one query.
+
+## Analyze
+
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration. It accepts `--project`, `--console` and `--diagnostics`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+
+### Report
+
+Stdout is one JSON object with `environment`, `findings`, `total` and `checks`.
+
+| Field | Meaning |
+|---|---|
+| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site or listener registration. |
+| `findings[].check`, `reason` | The check and what it found. |
+| `findings[].level` | `confirmed` or `possible`. |
+| `findings[].doubt` | For a `possible` finding, a fixed code that says why it can be wrong. |
+| `findings[].subject` | The missing route, the event key of a workflow registration, or the event class that is never constructed. An event on an additional dispatcher names its `dispatcher`. |
+| `findings[].source`, `locator` | The enclosing PHP symbol or file and the reference site, or the registered callable and its declaration. When only its class is declared in application PHP, `locator` is that class. A Twig locator has the kind `twig`, the project-relative `path` and the one-based `line`. |
+| `findings[].registration` | For a listener, the Console locator of its registration. A callable without a usable name, such as an anonymous closure, has no `source`, and its `locator` is the same Console locator. |
+| `total` | The number of findings at each level. |
+| `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
+| `checks[].examined` | References and registrations compared with the configuration. |
+| `checks[].undecided` | References, registrations and inputs that could not be checked, counted by reason and separately from `examined`. |
+
+A `confirmed` finding means that the exact name is absent from the stock Symfony export under the [assumptions](#analyze-assumptions) below. A `possible` finding needs a search before anyone acts on it. An undecided entry is never a finding.
+
+Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread Twig templates count only in the route check.
+
+`--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check and lists at most 50 undecided locators per check. Separate lines report phase timings.
+
+The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
+
+### Routes
+
+The loaded names come from one extra export. The [Console rules](#symfony-console) for schema validation and private values apply to it and to the Twig export.
+
+```sh
+php bin/console debug:router --env=dev --format=json --show-aliases --no-interaction --no-ansi
+```
+
+The set contains route names, their aliases and the names that `UrlGenerator::generate` resolves through a locale. `<name>` is loaded when `<name>.<locale>` is a route with `<name>` as its `_canonical_route` default, or an alias of a route with that `_locale` default. A locale suffix alone adds nothing.
+
+A PHP reference is a call whose declared target in Mago is one of these methods.
+
+- `generateUrl` or `redirectToRoute` of FrameworkBundle `AbstractController` or `ControllerHelper`
+- `generate` declared in `Symfony\Component\Routing`
+
+The name is the argument bound to the first declared parameter. `route_not_loaded` reports a name that is absent from the loaded set. These cases are undecided.
+
+| Reason | Case |
+|---|---|
+| `route_name_unknown` | Mago does not infer exactly one string for the name. |
+| `receiver_unresolved` | A call to one of these method names has no resolved receiver. This includes `$this` in a trait without the method. |
+| `receiver_ambiguous` | The receiver can also be a class with an unrelated method. |
+| `route_method_overridden` | The declared target overrides one of these methods. |
+
+#### Twig templates
+
+Template roots are the `loader_paths` of one more export. It runs only when the container has the service `twig.command.debug`. Without that service there are no Twig references.
+
+```sh
+php bin/console debug:twig --env=dev --format=json --no-interaction --no-ansi
+```
+
+The other fields are ignored, because the export includes the values of Twig globals. The schema and the service ID were verified against `symfony/twig-bridge` and `symfony/twig-bundle` 8.2.1.
+
+SymGraph reads each `*.twig` file under these roots once, even when several roots contain it. Roots and links inside the Composer vendor tree are skipped.
+
+A Twig reference is a call to the function `path` or `url` in template code, including expressions interpolated into strings. Comments, `verbatim` blocks, plain text, string contents, filters, attribute access and macro declarations contain no reference. The reader follows the Twig 3 lexer with the default delimiters.
+
+The name is the `name` argument, positional or named. It is decided only when it is one complete string literal. Twig references use the same loaded names and the same finding as PHP references. These cases are undecided.
+
+| Reason | Case |
+|---|---|
+| `route_name_unknown` | The name is not one complete string literal, or the literal has a control or numeric escape. |
+| `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. |
+| `twig_root_unavailable` | A root, or a template link under it, is missing or unreadable in the local project. |
+| `twig_root_outside_project` | A root, or a link under it, leads outside the project and the vendor tree. |
+| `twig_file_unreadable` | A template cannot be read. |
+| `twig_syntax_error` | A template has an unclosed tag, comment, string or bracket. None of its references are checked. |
+
+### Workflow subscriptions
+
+The configured workflows come from the merged container exports. A workflow is each non-abstract definition of the class `Symfony\Component\Workflow\Workflow` or `StateMachine`. SymGraph reads its name, places and transitions from the constructor arguments of the definition and of the services it references. It ignores service IDs, because Symfony moves the definition of a decorated workflow to another ID in dev. Another shape of any such definition makes the check `unavailable`. The shape was verified against `symfony/workflow` and `symfony/framework-bundle` 8.2.2. From 8.2, WorkflowBundle of the Workflow component registers the workflows.
+
+The check covers registrations whose event key starts with `workflow.`, on the default and every exported additional dispatcher. The registered callable must be declared in application PHP, directly or through inheritance, belong to an application class or have no usable name. When an application class inherits the method from a vendor class, the finding points to the application class. Other callables, such as vendor listeners, are skipped. A PHP dispatch of the same key does not change the result.
+
+These keys are supported. Names can contain dots, so keys are matched against the configured names.
+
+- `workflow.<type>`
+- `workflow.<name>.<type>` for a configured workflow
+- `workflow.<name>.<type>.<place>` with type `leave`, `enter` or `entered`
+- `workflow.<name>.<type>.<transition>` with type `guard`, `transition`, `completed` or `announce`
+
+| Finding | Case |
+|---|---|
+| `workflow_not_configured` | No configured workflow has the name in the key. |
+| `workflow_place_not_configured` | The workflow is configured without this place. |
+| `workflow_transition_not_configured` | The workflow is configured without this transition. |
+
+A key without one of these types after a name is undecided with the reason `workflow_event_type_unknown`.
+
+### Event classes
+
+The event class of a listener is the native class type of the first parameter of its registered callable, not the event key. A nullable class type counts as that class.
+
+The check covers registrations on the default and every exported additional dispatcher whose callable has a usable name and is declared in application PHP, directly or through inheritance. The event class must be declared in application PHP too, so listeners of vendor event classes are skipped.
+
+`event_class_not_constructed` reports an event class when application PHP constructs neither the class nor a descendant. A constructed class is one that Mago infers for a `new` expression. An anonymous class counts through its parents and interfaces. Every finding is `possible` with the doubt `construction_not_visible`, because construction can happen where the check does not look.
+
+- `new` with a class name that Mago cannot infer
+- `new static` that creates a subclass
+- The service container
+- Deserialization
+- Vendor PHP
+- PHP outside the Composer autoload paths
+
+A registered callable whose first parameter has no single native class type is undecided with the reason `event_class_unknown`. This includes a callable without parameters.
+
+### Analyze assumptions
+
+These assumptions apply to every check.
+
+- Console reads the same working copy as the local PHP files, in the dev environment.
+
+The route check also relies on the following assumptions.
+
+- `debug:router` describes the router that every checked call uses.
+- The route listing names every alias. Symfony omits an alias whose target is another alias.
+- The string that Mago infers for a route name argument is the name used at runtime.
+- Twig `path` and `url` are the stock functions.
+
+The workflow check also relies on the following assumptions.
+
+- FrameworkBundle configuration registers every workflow, and only the Workflow component dispatches `workflow.*` events. In Symfony 8.2 this includes the configuration and attributes that WorkflowBundle reads.
+
+The workflow and event class checks also rely on the following assumption.
+
+- The default listener export describes the application's `event_dispatcher`.
+
+## Cross-checks
 
 For a fixture where a method dispatches an event and Console registers a handler, these independent lookups should agree.
 

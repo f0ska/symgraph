@@ -1,0 +1,500 @@
+use serde_json::json;
+use symgraph_graph::*;
+
+fn site(line: u32) -> Locator {
+    Locator::Php {
+        path: "src/Example.php".into(),
+        start: line * 10,
+        end: line * 10 + 1,
+        line,
+    }
+}
+
+fn reference(line: u32, name: Result<&str, &'static str>) -> RouteReference {
+    RouteReference {
+        name: name.map(str::to_owned),
+        source: Identity::new(Kind::Method, "Example::run"),
+        locator: site(line),
+    }
+}
+
+fn evidence() -> [Evidence; 2] {
+    let php = Evidence {
+        route_references: vec![
+            reference(9, Ok("missing")),
+            reference(3, Ok("missing")),
+            reference(2, Ok("home")),
+            reference(4, Err("route_name_unknown")),
+        ],
+        application_gaps: vec![Gap {
+            reason: "php_parse_error",
+            locator: Some(site(1)),
+            owner: None,
+            relation: None,
+            target_kind: None,
+            possible_targets: None,
+            bus: None,
+        }],
+        ..Evidence::default()
+    };
+    let twig = Evidence {
+        route_references: vec![RouteReference {
+            name: Ok("missing".to_owned()),
+            source: Identity::new(Kind::File, "templates/a.html.twig"),
+            locator: Locator::Twig {
+                path: "templates/a.html.twig".into(),
+                line: 1,
+            },
+        }],
+        route_gaps: vec![Gap {
+            reason: "twig_export_unavailable",
+            locator: None,
+            owner: None,
+            relation: None,
+            target_kind: None,
+            possible_targets: None,
+            bus: None,
+        }],
+        ..Evidence::default()
+    };
+    [php, twig]
+}
+
+#[test]
+fn route_report_separates_findings_from_undecided_references() {
+    let report = analyze(&evidence(), Ok(["home".to_owned()].into()));
+    let finding = |line: u32| {
+        json!({
+            "check": "routes",
+            "reason": "route_not_loaded",
+            "level": "confirmed",
+            "subject": {"kind": "route", "name": "missing"},
+            "source": {"kind": "method", "name": "Example::run"},
+            "locator": {"kind": "php", "path": "src/Example.php", "start": line * 10, "end": line * 10 + 1, "line": line},
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        json!({
+            "environment": "dev",
+            "findings": [finding(3), finding(9), {
+                "check": "routes",
+                "reason": "route_not_loaded",
+                "level": "confirmed",
+                "subject": {"kind": "route", "name": "missing"},
+                "source": {"kind": "file", "name": "templates/a.html.twig"},
+                "locator": {"kind": "twig", "path": "templates/a.html.twig", "line": 1},
+            }],
+            "total": {"confirmed": 3, "possible": 0},
+            "checks": [{
+                "check": "routes",
+                "status": "complete",
+                "examined": 4,
+                "undecided": [
+                    {"reason": "php_parse_error", "count": 1},
+                    {"reason": "route_name_unknown", "count": 1},
+                    {"reason": "twig_export_unavailable", "count": 1},
+                ],
+            }, {
+                "check": "workflows",
+                "status": "complete",
+                "examined": 0,
+                "undecided": [{"reason": "php_parse_error", "count": 1}],
+            }, {
+                "check": "event_classes",
+                "status": "complete",
+                "examined": 0,
+                "undecided": [{"reason": "php_parse_error", "count": 1}],
+            }],
+        })
+    );
+}
+
+#[test]
+fn failed_route_export_leaves_only_undecided_evidence() {
+    let mut evidence = evidence();
+    evidence[0]
+        .route_references
+        .extend((10..70).map(|line| reference(line, Err("receiver_unresolved"))));
+    let report = analyze(
+        &evidence,
+        Err(SourceFailure {
+            producer: Producer::Router,
+            reason: "Console command failed",
+        }),
+    );
+    assert!(report.findings.is_empty());
+    let check = &report.checks[0];
+    assert_eq!((check.status, check.examined), (Status::Unavailable, 0));
+    assert_eq!(
+        check
+            .undecided
+            .iter()
+            .map(|entry| (entry.reason, entry.count))
+            .collect::<Vec<_>>(),
+        [
+            ("php_parse_error", 1),
+            ("receiver_unresolved", 60),
+            ("route_name_unknown", 1),
+            ("twig_export_unavailable", 1),
+        ]
+    );
+    let diagnostics = &report.diagnostics.checks[0];
+    assert_eq!(
+        diagnostics.unavailable.as_ref().unwrap().reason,
+        "Console command failed"
+    );
+    assert_eq!(
+        (diagnostics.undecided.len(), diagnostics.undecided_count),
+        (50, 63)
+    );
+    assert!(diagnostics.undecided_truncated);
+}
+
+fn console(path: &str) -> Locator {
+    Locator::Console {
+        command: "debug:event-dispatcher".into(),
+        path: path.into(),
+    }
+}
+
+fn listeners(registrations: &[(Identity, Option<Identity>)]) -> Vec<Occurrence> {
+    registrations
+        .iter()
+        .enumerate()
+        .map(|(position, (event, callable))| Occurrence {
+            relation: Relation::ListenedBy,
+            targets: callable
+                .iter()
+                .map(|identity| Target {
+                    identity: identity.clone(),
+                    resolution: Resolution::Resolved,
+                    role: None,
+                    di_supported: false,
+                })
+                .collect(),
+            source: event.clone(),
+            locator: console(&format!("/{position}")),
+            producer: Producer::EventDispatcher,
+            details: Details::default(),
+            call_arguments: Vec::new(),
+        })
+        .collect()
+}
+
+/// Application PHP is `src/Example.php`. Lines are declarations of the callables.
+fn workflow_evidence(registrations: &[(Identity, Option<Identity>)]) -> [Evidence; 2] {
+    let declaration = |kind, name: &str, locator| Declaration {
+        identity: Identity::new(kind, name),
+        locator: Some(locator),
+    };
+    let php = Evidence {
+        application_files: ["src/Example.php".to_owned()].into(),
+        declarations: vec![
+            declaration(Kind::Method, "App\\Base::handle", site(1)),
+            declaration(Kind::Function, "App\\handle", site(2)),
+            declaration(Kind::Class, "App\\VendorChild", site(3)),
+            declaration(
+                Kind::Method,
+                "Vendor\\Base::handle",
+                Locator::Php {
+                    path: "vendor/base.php".into(),
+                    start: 0,
+                    end: 1,
+                    line: 1,
+                },
+            ),
+        ],
+        inherited_methods: [
+            ("App\\Child::handle", "App\\Base::handle"),
+            ("App\\VendorChild::handle", "Vendor\\Base::handle"),
+        ]
+        .map(|(receiver, declaration)| InheritedMethod {
+            receiver: Identity::new(Kind::Method, receiver),
+            declaration: Identity::new(Kind::Method, declaration),
+        })
+        .into(),
+        ..Evidence::default()
+    };
+    let workflow = |name: &str, places: &[&str], transitions: &[&str]| Workflow {
+        name: name.into(),
+        places: places.iter().map(|&name| name.to_owned()).collect(),
+        transitions: transitions.iter().map(|&name| name.to_owned()).collect(),
+    };
+    let dev = Evidence {
+        workflows: vec![
+            workflow("order", &["open"], &["close"]),
+            workflow("order.guard.return", &["sent.back"], &["send"]),
+        ],
+        occurrences: listeners(registrations),
+        ..Evidence::default()
+    };
+    [php, dev]
+}
+
+#[test]
+fn workflow_event_keys_are_compared_with_configured_names() {
+    let configured = None;
+    let workflow = Some("workflow_not_configured");
+    let place = Some("workflow_place_not_configured");
+    let transition = Some("workflow_transition_not_configured");
+    for (event, expected) in [
+        ("workflow.leave", Ok(configured)),
+        ("workflow.announce", Ok(configured)),
+        ("workflow.order.entered", Ok(configured)),
+        ("workflow.order.leave.open", Ok(configured)),
+        ("workflow.order.enter.open", Ok(configured)),
+        ("workflow.order.entered.open", Ok(configured)),
+        ("workflow.order.guard.close", Ok(configured)),
+        ("workflow.order.transition.close", Ok(configured)),
+        ("workflow.order.completed.close", Ok(configured)),
+        ("workflow.order.announce.close", Ok(configured)),
+        (
+            "workflow.order.guard.return.enter.sent.back",
+            Ok(configured),
+        ),
+        ("workflow.order.guard.return.enter.sent", Ok(place)),
+        ("workflow.order.enter.close", Ok(place)),
+        ("workflow.order.guard.open", Ok(transition)),
+        ("workflow.other.guard", Ok(workflow)),
+        ("workflow.other.enter.open", Ok(workflow)),
+        ("workflow.order.changed", Err("workflow_event_type_unknown")),
+        ("workflow.order", Err("workflow_event_type_unknown")),
+    ] {
+        let report = analyze(
+            &workflow_evidence(&[(
+                Identity::event(event, None),
+                Some(Identity::new(Kind::Function, "App\\handle")),
+            )]),
+            Ok(Default::default()),
+        );
+        let check = &report.checks[1];
+        assert_eq!(check.examined, usize::from(expected.is_ok()), "{event}");
+        assert_eq!(
+            check.undecided.first().map(|entry| entry.reason),
+            expected.err(),
+            "{event}"
+        );
+        assert_eq!(
+            report.findings.first().map(|finding| finding.reason),
+            expected.ok().flatten(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
+    let event = || Identity::event("workflow.gone.enter", None);
+    let method = |name| Some(Identity::new(Kind::Method, name));
+    let mut evidence = workflow_evidence(&[
+        (event(), None),
+        (event(), Some(Identity::new(Kind::Function, "App\\handle"))),
+        (
+            Identity::event("workflow.gone.enter", Some("app.dispatcher")),
+            method("App\\Child::HANDLE"),
+        ),
+        (event(), method("Vendor\\Base::handle")),
+        (event(), method("App\\VendorChild::handle")),
+        (
+            Identity::event("gone.enter", None),
+            method("App\\Base::handle"),
+        ),
+        (Identity::event("workflow.order.changed", None), None),
+    ]);
+    let report = analyze(&evidence, Ok(Default::default()));
+    let finding = |mut value: serde_json::Value, position: usize| {
+        value["check"] = json!("workflows");
+        value["reason"] = json!("workflow_not_configured");
+        value["level"] = json!("confirmed");
+        value["registration"] = json!(console(&format!("/{position}")));
+        value
+    };
+    assert_eq!(
+        serde_json::to_value(&report.findings).unwrap(),
+        json!([
+            finding(
+                json!({
+                    "subject": {"kind": "event", "name": "workflow.gone.enter", "dispatcher": "app.dispatcher"},
+                    "source": {"kind": "method", "name": "App\\Child::HANDLE"},
+                    "locator": site(1),
+                }),
+                2
+            ),
+            finding(
+                json!({
+                    "subject": {"kind": "event", "name": "workflow.gone.enter"},
+                    "source": {"kind": "function", "name": "App\\handle"},
+                    "locator": site(2),
+                }),
+                1
+            ),
+            finding(
+                json!({
+                    "subject": {"kind": "event", "name": "workflow.gone.enter"},
+                    "source": {"kind": "method", "name": "App\\VendorChild::handle"},
+                    "locator": site(3),
+                }),
+                4
+            ),
+            finding(
+                json!({
+                    "subject": {"kind": "event", "name": "workflow.gone.enter"},
+                    "locator": console("/0"),
+                }),
+                0
+            ),
+        ])
+    );
+
+    evidence[1].workflows.clear();
+    evidence[1].workflow_failure = Some(SourceFailure {
+        producer: Producer::Container,
+        reason: "unsupported workflow definition",
+    });
+    let report = analyze(&evidence, Ok(Default::default()));
+    assert!(report.findings.is_empty());
+    assert_eq!(report.checks[0].status, Status::Complete);
+    let check = &report.checks[1];
+    assert_eq!((check.status, check.examined), (Status::Unavailable, 0));
+    assert_eq!(check.undecided[0].count, 1);
+    assert_eq!(
+        report.diagnostics.checks[1].unavailable.unwrap().reason,
+        "unsupported workflow definition"
+    );
+}
+
+#[test]
+fn event_classes_are_compared_with_constructed_classes() {
+    let class = |name: &str| Identity::new(Kind::Class, name);
+    let method = |name: &str| Identity::new(Kind::Method, name);
+    let vendor = Locator::Php {
+        path: "vendor/event.php".into(),
+        start: 0,
+        end: 1,
+        line: 1,
+    };
+    let hierarchy = |name: &str, ancestors: &[&str]| MessageHierarchy {
+        name: name.into(),
+        ancestors: ancestors.iter().map(|&name| name.to_owned()).collect(),
+        concrete: true,
+        complete: true,
+    };
+    let callables = [
+        ("App\\Listener::stale", Some("App\\Stale")),
+        ("App\\Listener::created", Some("App\\Created")),
+        ("App\\Listener::parent", Some("App\\Base")),
+        ("App\\Listener::contract", Some("App\\Contract")),
+        ("App\\Listener::child", Some("App\\Child")),
+        ("App\\Listener::vendor", Some("Vendor\\Event")),
+        ("App\\Listener::untyped", None),
+    ];
+    let mut php = Evidence {
+        application_files: ["src/Example.php".to_owned()].into(),
+        declarations: vec![
+            Declaration {
+                identity: Identity::new(Kind::Function, "App\\handle"),
+                locator: Some(site(20)),
+            },
+            Declaration {
+                identity: class("Vendor\\Event"),
+                locator: Some(vendor.clone()),
+            },
+            Declaration {
+                identity: method("Vendor\\Listener::on"),
+                locator: Some(vendor),
+            },
+        ],
+        inherited_methods: vec![InheritedMethod {
+            receiver: method("App\\Heir::stale"),
+            declaration: method("App\\Listener::stale"),
+        }],
+        first_parameter_classes: [(
+            Identity::new(Kind::Function, "App\\handle"),
+            class("App\\Stale"),
+        )]
+        .into(),
+        constructed_classes: [
+            class("app\\created"),
+            class("App\\Grandchild"),
+            class("{anonymous-class:src/Example.php:1:1}"),
+        ]
+        .into(),
+        message_hierarchies: vec![
+            hierarchy("App\\Child", &["App\\Base"]),
+            hierarchy("App\\Grandchild", &["App\\Base", "App\\Middle"]),
+            hierarchy("{anonymous-class:src/Example.php:1:1}", &["App\\Contract"]),
+        ],
+        ..Evidence::default()
+    };
+    for name in ["Stale", "Created", "Base", "Contract", "Child"] {
+        php.declarations.push(Declaration {
+            identity: class(&format!("App\\{name}")),
+            locator: Some(site(30)),
+        });
+    }
+    for (line, (name, event)) in (1..).zip(callables) {
+        php.declarations.push(Declaration {
+            identity: method(name),
+            locator: Some(site(line)),
+        });
+        if let Some(event) = event {
+            php.first_parameter_classes
+                .insert(method(name), class(event));
+        }
+    }
+    let event = |name: &str| Identity::event(name, None);
+    let mut registrations = vec![
+        // The key does not decide, even when it names a constructed class.
+        (event("App\\Created"), Some(method("App\\Listener::STALE"))),
+        (event("stale"), Some(method("App\\Heir::stale"))),
+        (
+            Identity::event("stale", Some("app.dispatcher")),
+            Some(Identity::new(Kind::Function, "App\\handle")),
+        ),
+        (event("vendor"), Some(method("Vendor\\Listener::on"))),
+        (event("closure"), None),
+    ];
+    registrations.extend(
+        callables[1..]
+            .iter()
+            .map(|(name, _)| (event("other"), Some(method(name)))),
+    );
+    let dev = Evidence {
+        occurrences: listeners(&registrations),
+        ..Evidence::default()
+    };
+    let report = analyze(&[php, dev], Ok(Default::default()));
+
+    let finding = |kind: &str, source: &str, event: &str, line, position: usize| {
+        json!({
+            "check": "event_classes",
+            "reason": "event_class_not_constructed",
+            "level": "possible",
+            "doubt": "construction_not_visible",
+            "subject": {"kind": "class", "name": event},
+            "source": {"kind": kind, "name": source},
+            "locator": site(line),
+            "registration": console(&format!("/{position}")),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(&report.findings).unwrap(),
+        json!([
+            finding("method", "App\\Listener::STALE", "App\\Stale", 1, 0),
+            finding("method", "App\\Heir::stale", "App\\Stale", 1, 1),
+            finding("method", "App\\Listener::child", "App\\Child", 5, 8),
+            finding("function", "App\\handle", "App\\Stale", 20, 2),
+        ])
+    );
+    assert_eq!((report.total.confirmed, report.total.possible), (0, 4));
+    let check = &report.checks[2];
+    assert_eq!((check.status, check.examined), (Status::Complete, 7));
+    let [undecided] = check.undecided.as_slice() else {
+        panic!("one undecided reason expected")
+    };
+    assert_eq!(
+        (undecided.reason, undecided.count),
+        ("event_class_unknown", 1)
+    );
+}

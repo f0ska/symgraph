@@ -5,6 +5,7 @@ description: >-
   Find listeners with symgraph dependencies event:KEY.
   Find event dispatch sites with symgraph references event:KEY.
   Find possible dispatch sites for a listener or handler with symgraph origins CALLABLE.
+  Check edited code for route names that are not loaded and listeners of unconfigured workflows or never constructed event classes with symgraph analyze.
 ---
 
 # SymGraph
@@ -19,6 +20,7 @@ description: >-
 - Pass a trusted local or remote Console command prefix to `--console` as one argument, for example `--console 'docker exec container php /app/bin/console'`.
 - Keep the PHP and Composer inputs available locally in the selected Symfony directory.
 - Use matching project and Console options for queries, rebuild and daemon stop.
+- Use the same project and Console options with `symgraph analyze`.
 - PHP symbol → use its fully qualified name, including `::method` for a method.
 - Service → use `service:<exact ID>`.
 - Event → use `event:<exact default-dispatcher key>`.
@@ -74,6 +76,52 @@ description: >-
 - Only explicit positional arguments before the first named argument or unpack are indexed.
 - Filtered `total: 0` → no indexed site has all the required known strings.
 - Dynamic values could affect the conclusion → inspect the relevant unfiltered callers.
+
+### When do I run the checks?
+
+- Edited PHP, Twig templates, routes, workflows or other Symfony configuration → run `symgraph analyze` before the project's own quality tools.
+- `analyze` reads current files on every run.
+- Next command is `symgraph analyze` → skip `symgraph rebuild`.
+- `analyze` takes no subject and no query options.
+- The route check covers names passed in PHP to the Symfony URL generator, `generateUrl` and `redirectToRoute`.
+- The route check covers names passed in Twig templates to the functions `path` and `url`.
+- The workflow check covers application listeners registered for `workflow.*` events on every exported dispatcher.
+- The event class check covers application listeners whose first parameter is an application class.
+- PHP type errors, missing templates and other Twig errors → use the project's own tools.
+
+### How do I act on an analyze report?
+
+- `level: confirmed` → treat the finding as an error and fix the name at `locator` or the configuration.
+- `workflow_not_configured`, `workflow_place_not_configured` or `workflow_transition_not_configured` → compare the event key in `subject` with the workflow configuration.
+- `registration` → the Console record of the listener.
+- `locator` with kind `console` → the listener has no usable PHP name.
+- A `confirmed` finding contradicts other evidence → check it against the assumptions below.
+- `level: possible` → read `doubt` and search the code before acting on the finding.
+- `event_class_not_constructed` → search for the class in `subject`, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
+- `event_class_not_constructed` and the search finds no construction → report the listener as probably unused.
+- `event_class_unknown` in `undecided` → the first listener parameter has no single class type. This includes listeners without parameters.
+- `status: unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
+- `status: complete` → the configuration was read.
+- `status: complete` with entries in `undecided` → the check did not cover those entries.
+- `undecided` → count of references, registrations or inputs that the check could not read. They are not findings.
+- `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
+- `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
+- A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
+- Exit status zero → a report was produced, with or without findings.
+- Number of findings → read `total`.
+- Nonzero exit status → no report was produced.
+- Reason for a nonzero exit status → read stderr.
+
+### What does analyze assume?
+
+- Console reads the same working copy as the local PHP files, in the dev environment.
+- `debug:router` describes the router that every checked call uses.
+- The route listing names every alias. Known exception: Symfony omits an alias of an alias.
+- The string that Mago infers for a route name is the name used at runtime.
+- Twig `path` and `url` are the stock functions.
+- FrameworkBundle configuration registers every workflow, and only the Workflow component dispatches `workflow.*` events.
+- The default listener export describes the application's `event_dispatcher`.
+- The full list is under "Analyze assumptions" in `docs/prototype.md` of the SymGraph repository.
 
 ### Which snapshot should I query?
 

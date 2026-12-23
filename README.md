@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs.
 
 ## Build and run
 
@@ -31,7 +31,7 @@ Substitute your project's fully qualified PHP names and exact Symfony keys. Appl
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
-The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a PHP script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. Use the same selection options with queries, `rebuild` and `daemon stop`.
+The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a PHP script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. The selection options also apply to `analyze`. Use the same selection with queries, `rebuild` and `daemon stop`.
 
 If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`) replaced by a single backslash (`\`). Exact service, event and message keys take priority.
 
@@ -50,6 +50,21 @@ Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts 
 Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration in `registrations` by exact dispatcher scope and event key. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible origin describes a static call path. Runtime delivery requires separate evidence.
 
 Use `message:<key>` with the exact, case-sensitive Messenger key. `references` finds direct PHP dispatches and possible paths through one PHP method wrapper across buses, including dispatches of types that match a configured parent, interface or wildcard key. `dependencies` shows configured handlers and sender routes. Use `origins` on a handler to find dispatches that match the registered message key on the confirmed bus. `callers` still shows only direct PHP calls. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
+
+## Check for broken links
+
+Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links.
+
+- Route names in PHP and Twig that are missing from the loaded routes
+- Listeners for workflows, places or transitions that are not configured
+- Listeners whose application event class is never constructed
+
+| Level | Action |
+| --- | --- |
+| `confirmed` | Treat it as an error. The exact name is absent from the dev exports under the [documented assumptions](docs/prototype.md#analyze-assumptions). |
+| `possible` | Search the code before acting on it. |
+
+Before relying on an empty result, check that `status` is `complete` and read the `undecided` counts. Add `--diagnostics` to list undecided entries on stderr. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 

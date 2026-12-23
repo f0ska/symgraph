@@ -1,6 +1,6 @@
 # SymGraph daemon and CLI
 
-Run SymGraph on Linux with an installed executable and the prerequisites in the [CLI specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the CLI’s extraction, lookup and JSON result contracts.
+Run SymGraph on Linux with an installed executable and the prerequisites in the [CLI specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the CLI’s extraction, lookup and JSON result contracts. `symgraph analyze` runs without the daemon.
 
 ```sh
 symgraph references 'App\EventListener\OrderListener::onOrderCreated'
@@ -16,13 +16,15 @@ Pass `--project DIR` to select the local Symfony application directory, which ca
 
 Pass `--console CMD` as one CLI argument to select a trusted Console invocation. The default is `php bin/console`. A single parsed word containing a slash is treated as a PHP script path. Keep the inner quotation marks for paths containing spaces, as in `--console "'bin/custom console'"`. Otherwise, SymGraph executes the split words directly as a command prefix and appends the dev export arguments. Bare executables resolve through PATH and relative executable paths containing a slash resolve from the selected Symfony directory. Prefix arguments are passed literally. A prefix such as `docker exec container php /app/bin/console` or `ssh host php /app/bin/console` can supply the dev exports while PHP analysis runs on the local files selected by `--project`.
 
-Each selection option may appear once, in either `--option value` or `--option=value` form. Use matching selections on queries, rebuild and daemon stop. The selected root and Console command are omitted from results, diagnostics and errors.
+Each selection option may appear once, in either `--option value` or `--option=value` form. The selection options also apply to `analyze`. Use matching selections on queries, rebuild and daemon stop. The selected root and Console command are omitted from results, diagnostics and errors.
 
 ## Cache and working files
 
 The default query starts the daemon on demand. A daemon holds one graph in RAM for its canonical Symfony directory, effective Console arguments and the fixed dev environment. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A matching tree can reuse the graph. Different commits with the same tree can share it.
 
 An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached graph. PHP line numbers and byte ranges refer to the indexed files and can drift from the working copy. After local edits, run `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
+
+`symgraph analyze` reads the current working files on every run, so it needs no rebuild after an edit. It extracts PHP, Twig and Console facts in its own process, contacts no daemon, reads no Git state and leaves the cached graph unchanged.
 
 Missing Git or an unavailable committed tree, including an unborn HEAD, sends queries through standalone and makes rebuild fail with a sanitized error. This also applies when the admitted tree becomes unavailable at the daemon's recheck. Automatic fallback is reported on successful queries only with `--diagnostics`.
 
@@ -48,7 +50,7 @@ The CLI is the agent interface. This release excludes service installation, MCP,
 
 ## Command output
 
-Version display and argument validation run before project or daemon work. Control commands accept the selection options and one optional `--diagnostics` flag. They produce empty stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
+Version display and argument validation run before project or daemon work. Control commands accept the selection options and one optional `--diagnostics` flag. They produce empty stdout. `analyze` accepts the same options and rejects query options and operands. Its [report](prototype.md#analyze) goes to stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. Query JSON is identical for the same graph whether the client receives it through the socket or produces it standalone.
 
 ## Acceptance
 

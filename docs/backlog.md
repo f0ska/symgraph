@@ -4,16 +4,24 @@ Checks that find broken links between PHP and Symfony configuration are the curr
 
 ## Next in priority order
 
-Add an `analyze` command that reports only findings supported by exact evidence. PHP type errors remain the responsibility of Mago.
+Maintain the checks of the [`analyze` command](prototype.md#analyze). PHP type errors remain the responsibility of Mago. Each finding has one of two levels.
 
-1. [ ] **Routes** — Report literal route names in PHP and Twig that are missing from the loaded routes.
-2. [ ] **Workflow subscriptions** — Report listeners for workflows, places or transitions that are not configured.
-3. [ ] **Event classes** — Report listeners whose application event class is never constructed. A listener without a known dispatch is insufficient evidence because event names can be dynamic.
+- `confirmed` means that the exact route, workflow, place or transition name is absent from the stock Symfony exports under the [documented assumptions](prototype.md#analyze-assumptions). It can be wrong in an atypical application.
+- `possible` means that an agent must check the finding by search first. Every event class finding has this level.
+
+Add an exception for a case under these assumptions only after a real false finding.
+
+The planned route, workflow and event class checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) found no false finding, so no exception was added. No further check has a priority yet.
 
 ## Implemented
 
-The [CLI specification](prototype.md) describes the supported queries and coverage limits.
+The [CLI specification](prototype.md) describes the supported queries, checks and coverage limits.
 
+- [x] **Analyze command** — Check current files in one process and report findings, undecided references and unavailable checks as JSON.
+- [x] **PHP route references** — Report route names passed to the Symfony URL generator and controller helpers that are missing from the loaded routes.
+- [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
+- [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
+- [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.

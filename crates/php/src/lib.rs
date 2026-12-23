@@ -6,6 +6,7 @@ mod inputs;
 mod messenger;
 mod method_references;
 mod resolution;
+mod routes;
 mod syntax;
 mod value_origins;
 
@@ -27,6 +28,7 @@ use mago_span::Span;
 use mago_syntax::parser::parse_file;
 use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
 
+pub use inputs::vendor_paths;
 use method_references::MethodReferences;
 
 pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
@@ -67,6 +69,7 @@ pub fn extract_with_wiring(
     drop(database);
 
     let mut application = Vec::new();
+    let mut application_gaps = sources.application_gaps;
     let mut locations = BTreeMap::new();
     let mut clone_overrides = di::CloneOverrides::default();
     for (paths_to_scan, file_type) in [
@@ -80,7 +83,7 @@ pub fn extract_with_wiring(
             let arena = LocalArena::new();
             let program = parse_file(&arena, &file);
             if program.has_errors() {
-                coverage.gaps.push(Gap {
+                let gap = Gap {
                     bus: None,
                     reason: "php_parse_error",
                     locator: Some(Locator::Php {
@@ -93,7 +96,11 @@ pub fn extract_with_wiring(
                     relation: None,
                     target_kind: None,
                     possible_targets: None,
-                });
+                };
+                if file_type == FileType::Host {
+                    application_gaps.push(gap.clone());
+                }
+                coverage.gaps.push(gap);
             } else {
                 let names = NameResolver::new(&arena).resolve(program);
                 if !wiring.bindings.is_empty() {
@@ -128,7 +135,14 @@ pub fn extract_with_wiring(
         Default::default(),
     );
 
-    let mut evidence = Evidence::default();
+    let mut evidence = Evidence {
+        application_gaps,
+        application_files: application
+            .iter()
+            .map(|file| locations[&file.id].path.clone())
+            .collect(),
+        ..Evidence::default()
+    };
     let scopes = facts::declarations(&metadata, &locations, &mut evidence);
     let mut origins = event_origins::EventOrigins::new(version);
     let mut messenger = messenger::MessengerOrigins::default();

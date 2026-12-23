@@ -1,0 +1,7 @@
+[package]
+name = "symgraph-twig"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+symgraph-graph = { path = "../graph" }

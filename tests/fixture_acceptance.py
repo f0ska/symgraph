@@ -30,6 +30,9 @@ class Acceptance(unittest.TestCase):
     def run_cli(self, *args, cwd=FIXTURE):
         return subprocess.run([self.binary, "--standalone", *args], cwd=cwd, capture_output=True)
 
+    def analyze(self, *args, cwd=FIXTURE):
+        return subprocess.run([self.binary, "analyze", *args], cwd=cwd, capture_output=True)
+
     def query(self, operation, subject, *args):
         runs = [self.run_cli(operation, subject, *args) for _ in range(3)]
         for run in runs:
@@ -456,6 +459,21 @@ class Acceptance(unittest.TestCase):
         for mode in ((), ("--diagnostics",)):
             self.expect_failure(self.run_cli(*mode, "references", r"Fixture\MissingSubject"), "unknown")
 
+    def write_failing_source(self, root, command, condition, status, payload):
+        shutil.copytree(FIXTURE / "src", root / "src")
+        shutil.copyfile(FIXTURE / "composer.json", root / "composer.json")
+        (root / "bin").mkdir()
+        (root / "bin" / "original").symlink_to(FIXTURE / "bin" / "console")
+        (root / "bin" / "console").write_text(
+            "<?php\n"
+            f"if ($argv[1] === '{command}'{condition}) {{\n"
+            f"    fwrite(STDERR, '{MARKER}');\n"
+            f"    echo '{payload}';\n"
+            f"    exit({status});\n"
+            "}\n"
+            "require __DIR__.'/original';\n"
+        )
+
     def test_console_source_failures(self):
         sources = (
             ("debug:container", (), ("--show-hidden",)),
@@ -472,22 +490,168 @@ class Acceptance(unittest.TestCase):
                     TemporaryDirectory() as directory,
                 ):
                     root = Path(directory)
-                    shutil.copytree(FIXTURE / "src", root / "src")
-                    shutil.copyfile(FIXTURE / "composer.json", root / "composer.json")
-                    (root / "bin").mkdir()
-                    (root / "bin" / "original").symlink_to(FIXTURE / "bin" / "console")
-                    (root / "bin" / "console").write_text(
-                        "<?php\n"
-                        f"if ($argv[1] === '{command}'{condition}) {{\n"
-                        f"    fwrite(STDERR, '{MARKER}');\n"
-                        f"    echo '{payload}';\n"
-                        f"    exit({status});\n"
-                        "}\n"
-                        "require __DIR__.'/original';\n"
-                    )
+                    self.write_failing_source(root, command, condition, status, payload)
                     for mode in ((), ("--diagnostics",)):
                         run = self.run_cli(*mode, "dependencies", PROCESS, cwd=root)
                         self.expect_failure(run, command)
+                    self.expect_failure(self.analyze("--diagnostics", cwd=root), command)
+
+    def test_analyze_routes(self):
+        run = self.analyze()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr, b"")
+        report = json.loads(run.stdout)
+        self.assertEqual(set(report), {"environment", "findings", "total", "checks"})
+        self.assertEqual(report["environment"], "dev")
+        self.assertEqual(report["total"], {"confirmed": 9, "possible": 2})
+        findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
+        php, twig = findings[:2], findings[2:]
+        self.assertEqual(
+            [(finding["subject"], self.source_text(finding)) for finding in php],
+            [({"kind": "route", "name": "fixture.missing"}, "$this->redirectToRoute('fixture.missing')"),
+             ({"kind": "route", "name": "fixture.plain"}, "$urls->generate('fixture.plain')")],
+        )
+        for finding in php:
+            self.assertEqual(
+                (finding["check"], finding["reason"], finding["level"], finding["source"]),
+                ("routes", "route_not_loaded", "confirmed",
+                 {"kind": "method", "name": r"Fixture\Links::broken"}),
+            )
+            self.assertNotIn("doubt", finding)
+        # The loader reads shared/menu.html.twig through two roots.
+        self.assertEqual(twig, [{
+            "check": "routes", "reason": "route_not_loaded", "level": "confirmed",
+            "subject": {"kind": "route", "name": name},
+            "source": {"kind": "file", "name": path},
+            "locator": {"kind": "twig", "path": path, "line": line},
+        } for name, path, line in (
+            ("fixture.gone", "templates/links.html.twig", 6),
+            ("fixture.shared", "templates/shared/menu.html.twig", 1),
+        )])
+        self.assertEqual(report["checks"], [{
+            "check": "routes", "status": "complete", "examined": 12,
+            "undecided": [{"reason": "route_name_unknown", "count": 2}],
+        }, {
+            "check": "workflows", "status": "complete", "examined": 8,
+            "undecided": [{"reason": "workflow_event_type_unknown", "count": 1}],
+        }, {
+            "check": "event_classes", "status": "complete", "examined": 3,
+            "undecided": [{"reason": "event_class_unknown", "count": 10}],
+        }])
+
+        diagnosed = self.analyze("--diagnostics")
+        self.assertEqual(diagnosed.returncode, 0, diagnosed.stderr)
+        self.assertEqual(diagnosed.stdout, run.stdout)
+        lines = diagnosed.stderr.decode().splitlines()
+        routes, workflows, events = json.loads(next(line.removeprefix("diagnostics ") for line in lines
+                                            if line.startswith("diagnostics ")))["checks"]
+        undecided, template = routes["undecided"]
+        listener, = workflows["undecided"]
+        self.assertEqual((listener["source"]["name"], self.source_text(listener)),
+                         (r"Fixture\WorkflowListener::onUnknownType", "onUnknownType"))
+        self.assertEqual({self.source_text(entry) for entry in events["undecided"]},
+                         {"onEvent", "onInherited", "onKnown", "onPlace", "onSeparate", "onTransition", "onUnknownType"})
+        self.assertEqual(self.source_text(undecided), "$urls->generate($name)")
+        self.assertEqual(template["locator"], twig[0]["locator"])
+        self.assertEqual({line.split()[1] for line in lines if line.startswith("timing ")},
+                         {"console", "routes", "twig", "php", "checks", "total"})
+
+    def test_analyze_workflows(self):
+        run = self.analyze()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        findings = [finding for finding in json.loads(run.stdout)["findings"]
+                    if finding["check"] == "workflows"]
+        default = "debug:event-dispatcher"
+        separate = "debug:event-dispatcher --dispatcher=fixture.separate_dispatcher"
+        expected = (
+            ("workflow_not_configured", "workflow.invoice.completed", "onInherited", default),
+            ("workflow_place_not_configured", "workflow.article.enter.archived", "onPlace", default),
+            ("workflow_transition_not_configured", "workflow.order.return.guard.reopen", "onTransition", default),
+            ("workflow_not_configured", "workflow.invoice.leave", "onSeparate", separate),
+            ("workflow_not_configured", "workflow.invoice.entered", None, default),
+        )
+        self.assertEqual(len(findings), len(expected))
+        for finding, (reason, event, method, command) in zip(findings, expected):
+            with self.subTest(event=event):
+                subject = {"kind": "event", "name": event}
+                if command == separate:
+                    subject["dispatcher"] = "fixture.separate_dispatcher"
+                registration = {"kind": "console", "command": command, "path": f"/{event}/0"}
+                self.assertEqual(
+                    (finding["reason"], finding["level"], finding["subject"], finding["registration"]),
+                    (reason, "confirmed", subject, registration),
+                )
+                if method:
+                    self.assertEqual(self.source_text(finding), method)
+                    self.assertEqual(finding["source"],
+                                     {"kind": "method", "name": rf"Fixture\WorkflowListener::{method}"})
+                else:
+                    self.assertEqual(finding["locator"], registration)
+                    self.assertNotIn("source", finding)
+
+    def test_analyze_event_classes(self):
+        run = self.analyze()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        findings = [finding for finding in json.loads(run.stdout)["findings"]
+                    if finding["check"] == "event_classes"]
+        for finding in findings:
+            self.assertEqual(self.source_text(finding), "onDropped")
+            del finding["locator"]
+        self.assertEqual(findings, [{
+            "check": "event_classes", "reason": "event_class_not_constructed",
+            "level": "possible", "doubt": "construction_not_visible",
+            "subject": {"kind": "class", "name": r"Fixture\DroppedEvent"},
+            "source": {"kind": "method", "name": r"Fixture\EventClassListener::onDropped"},
+            "registration": {"kind": "console", "command": "debug:event-dispatcher", "path": f"/{event}/0"},
+        } for event in (r"Fixture\DroppedEvent", "fixture.dropped")])
+
+    def test_analyze_without_route_export(self):
+        for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
+            with self.subTest(status=status, payload=payload), TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write_failing_source(root, "debug:router", "", status, payload)
+                run = self.analyze("--diagnostics", cwd=root)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn(MARKER.encode(), run.stdout + run.stderr)
+                report = json.loads(run.stdout)
+                self.assertEqual({finding["check"] for finding in report["findings"]},
+                                 {"workflows", "event_classes"})
+                check, *others = report["checks"]
+                self.assertEqual((check["status"], check["examined"]), ("unavailable", 0))
+                self.assertEqual({other["status"] for other in others}, {"complete"})
+                self.assertIn(b'"producer":"router"', run.stderr)
+
+    def test_analyze_without_twig_export(self):
+        for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
+            with self.subTest(status=status, payload=payload), TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write_failing_source(root, "debug:twig", "", status, payload)
+                # The temporary project has no Composer packages.
+                (root / "src/Router.php").write_text(
+                    "<?php namespace Symfony\\Component\\Routing\\Generator;\n"
+                    "interface UrlGeneratorInterface"
+                    " { public function generate(string $name, array $parameters = []): string; }\n"
+                )
+                run = self.analyze("--diagnostics", cwd=root)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn(MARKER.encode(), run.stdout + run.stderr)
+                report = json.loads(run.stdout)
+                self.assertEqual([finding["subject"]["name"] for finding in report["findings"]
+                                  if finding["check"] == "routes"], ["fixture.plain"])
+                check = report["checks"][0]
+                self.assertEqual(check["status"], "complete")
+                self.assertIn({"reason": "twig_export_unavailable", "count": 1}, check["undecided"])
+
+    def test_analyze_rejects_query_options(self):
+        for arguments, diagnostic in (
+            (("--standalone",), "query options"),
+            (("--limit=1",), "query options"),
+            (("--offset=1",), "query options"),
+            (("--arg=0=value",), "query options"),
+            ((SAVE,), "does not accept a subject"),
+        ):
+            with self.subTest(arguments=arguments), TemporaryDirectory() as directory:
+                self.expect_failure(self.analyze(*arguments, cwd=directory), diagnostic)
 
 
 class DaemonAcceptance(unittest.TestCase):
@@ -817,6 +981,51 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertNotIn(MARKER.encode(), failed.stderr)
         failure.unlink()
         self.assertEqual(self.count(self.callers()), 3)
+
+    def test_analyze_reads_current_files(self):
+        console = self.root / "bin/console"
+        console.write_text(console.read_text().replace("<?php\n", """<?php
+if ($argv[1] === 'debug:router') {
+    echo '{"home":{"path":"/","defaults":[]}}';
+    exit;
+}
+""", 1))
+        (self.root / "src/Router.php").write_text(
+            "<?php namespace Symfony\\Component\\Routing\\Generator;\n"
+            "interface UrlGeneratorInterface { public function generate(string $name): string; }\n"
+        )
+        links = self.root / "src/Links.php"
+        source = (
+            "<?php namespace Fixture;\n"
+            "function link(\\Symfony\\Component\\Routing\\Generator\\UrlGeneratorInterface $urls)"
+            " { $urls->generate('%s'); }\n"
+        )
+        links.write_text(source % "home")
+        callers = r"Symfony\Component\Routing\Generator\UrlGeneratorInterface::generate"
+
+        def report():
+            return json.loads(self.success(self.cli("analyze")))
+
+        before = self.success(self.cli("callers", callers))
+        self.assertEqual(report()["findings"], [])
+        links.write_text("\n" + source % "gone")
+        finding, = report()["findings"]
+        self.assertEqual((finding["subject"]["name"], finding["locator"]["line"]), ("gone", 3))
+
+        # An unfinished edit hides references without failing the command.
+        links.write_text("<?php function link( {")
+        current = report()
+        self.assertEqual(current["findings"], [])
+        self.assertEqual(current["checks"][0]["undecided"], [{"reason": "php_parse_error", "count": 1}])
+
+        cached = self.cli("callers", callers, "--diagnostics")
+        self.assertEqual(self.diagnostics(cached)["cache_outcome"], "hit")
+        self.assertEqual(cached.stdout, before)
+
+        self.stop(self.root)
+        (self.root / "tree-id").unlink()
+        self.assertEqual(report(), current)
+        self.assertIsNone(self.daemon_endpoint())
 
     def test_isolation_and_git_fallback(self):
         other = self.project("other")

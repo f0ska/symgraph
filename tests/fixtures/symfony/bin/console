@@ -13,6 +13,7 @@ $kernel = new Kernel($input->getParameterOption('--env', 'dev'), true);
 $kernel->boot();
 $dispatcher = $kernel->getContainer()->get('event_dispatcher');
 $dispatcher->addListener('fixture.named', static function (): void {}, -3);
+$dispatcher->addListener('workflow.invoice.entered', static function (): void {});
 if ('1' === getenv('FIXTURE_OVERRIDE_DISPATCHER')) {
     $dispatcher->addListener('console.command', static function (ConsoleCommandEvent $event): void {
         $command = $event->getCommand();

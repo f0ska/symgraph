@@ -138,6 +138,88 @@ fn unsupported_exports_fail_with_their_source() {
     assert!(!failure.reason.contains("private marker"));
 }
 
+#[test]
+fn loaded_route_names_follow_locale_and_alias_generation() {
+    let route = |defaults: Value, aliases: Value| json!({"path": "/", "defaults": defaults, "aliases": aliases});
+    let names = routes::read_routes(&json!({
+        "home": {"path": "/", "defaults": []},
+        "shop.en": route(
+            json!({"_locale": "en", "_canonical_route": "shop"}),
+            json!(["store.en", "store.fr", "old_shop", 42]),
+        ),
+        "plain.en": {"path": "/", "defaults": {"_locale": "en"}},
+        "other.en": {"path": "/", "defaults": {"_canonical_route": "unrelated"}},
+    }))
+    .unwrap();
+    assert_eq!(
+        names.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "42", "home", "old_shop", "other.en", "plain.en", "shop", "shop.en", "store",
+            "store.en", "store.fr",
+        ]
+    );
+    assert!(routes::read_routes(&json!([])).unwrap().is_empty());
+
+    for unsupported in [
+        json!("private marker"),
+        json!({"error": "private marker"}),
+        json!({"home": {"path": "/"}}),
+        json!({"home": route(json!({}), json!("private marker"))}),
+        json!({"home": route(json!({}), json!([null]))}),
+    ] {
+        let failure = routes::read_routes(&unsupported).unwrap_err();
+        assert_eq!(failure.producer, Producer::Router);
+        assert_eq!(failure.reason, "unsupported route JSON schema");
+    }
+}
+
+#[test]
+fn template_roots_come_only_from_loader_paths() {
+    let roots = templates::read_template_roots(&json!({
+        "functions": {"path": ["name"]},
+        "globals": {"secret": "private marker"},
+        "loader_paths": {
+            "(None)": ["templates", "/shared"],
+            "@a/b": ["templates", "vendor/a"],
+        },
+    }))
+    .unwrap();
+    assert_eq!(
+        roots
+            .iter()
+            .map(|root| match &root.locator {
+                Locator::Console { command, path } => {
+                    (root.path.as_str(), command.as_str(), path.as_str())
+                }
+                locator => panic!("unexpected locator {locator:?}"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("templates", "debug:twig", "/loader_paths/(None)/0"),
+            ("/shared", "debug:twig", "/loader_paths/(None)/1"),
+            ("vendor/a", "debug:twig", "/loader_paths/@a~1b/1"),
+        ]
+    );
+    let without_paths = json!({"functions": {}});
+    assert!(
+        templates::read_template_roots(&without_paths)
+            .unwrap()
+            .is_empty()
+    );
+
+    for unsupported in [
+        json!([]),
+        json!({"loader_paths": {}}),
+        json!({"functions": {}, "loader_paths": "private marker"}),
+        json!({"functions": {}, "loader_paths": {"(None)": "private marker"}}),
+        json!({"functions": {}, "loader_paths": {"(None)": [null]}}),
+    ] {
+        let failure = templates::read_template_roots(&unsupported).unwrap_err();
+        assert_eq!(failure.producer, Producer::Twig);
+        assert_eq!(failure.reason, "unsupported Twig JSON schema");
+    }
+}
+
 fn empty_container() -> Value {
     json!({"definitions": [], "aliases": [], "services": []})
 }
@@ -1105,5 +1187,118 @@ fn partial_configured_methods_constrain_reference_gaps() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn workflows_are_read_by_class_and_arguments_across_container_views() {
+    let reference = |id: &str| json!({"type": "service", "id": id});
+    let definition = |class: &str, arguments: Value| json!({"class": class, "abstract": false, "arguments": arguments});
+    let workflow = |class: &str, id: &str, name: Value| {
+        definition(
+            &format!(r"Symfony\Component\Workflow\{class}"),
+            json!([
+                reference(id),
+                null,
+                reference("event_dispatcher"),
+                name,
+                null
+            ]),
+        )
+    };
+    let mut ordinary = json!({
+        "definitions": {
+            "workflow.abstract": {
+                "class": r"Symfony\Component\Workflow\Workflow",
+                "abstract": true,
+                "arguments": [{"type": "abstract", "text": "workflow definition"}]
+            },
+            "workflow.article": workflow("Workflow", "workflow.article.definition", json!("article")),
+            "workflow.article.definition": definition(
+                r"Symfony\Component\Workflow\Definition",
+                // An integer-backed enum gives integer places.
+                json!([["draft", 2], [reference(".publish"), reference(".retract")], [], null]),
+            ),
+            "debug.state_machine.order.return": definition(
+                r"Symfony\Component\Workflow\Debug\TraceableWorkflow",
+                json!([reference("debug.state_machine.order.return.inner"), reference("debug.stopwatch"), null]),
+            ),
+            "debug.state_machine.order.return.inner":
+                workflow("StateMachine", "state_machine.order.return.definition", json!("order.return")),
+            "state_machine.order.return.definition": definition(
+                r"Symfony\Component\Workflow\Definition",
+                json!([["open", "closed"], [reference(".close")], [], null]),
+            )
+        },
+        "aliases": {
+            "state_machine.order.return": {"service": "debug.state_machine.order.return", "public": false}
+        },
+        "services": []
+    });
+    let transition = |name: &str| {
+        definition(
+            r"Symfony\Component\Workflow\Transition",
+            json!([name, [], []]),
+        )
+    };
+    let hidden = json!({
+        "definitions": {
+            ".publish": transition("publish"),
+            ".retract": transition("retract"),
+            ".close": transition("close.now")
+        },
+        "aliases": {},
+        "services": []
+    });
+    let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+
+    let mut evidence = Evidence::default();
+    read_containers(&ordinary, &hidden, &mut evidence).unwrap();
+    assert!(evidence.workflow_failure.is_none());
+    assert_eq!(
+        evidence.workflows,
+        [
+            symgraph_graph::Workflow {
+                name: "order.return".into(),
+                places: names(&["open", "closed"]),
+                transitions: names(&["close.now"]),
+            },
+            symgraph_graph::Workflow {
+                name: "article".into(),
+                places: names(&["draft", "2"]),
+                transitions: names(&["publish", "retract"]),
+            },
+        ]
+    );
+
+    for (path, value) in [
+        ("/definitions/workflow.article/arguments", json!([])),
+        (
+            "/definitions/workflow.article/arguments/3",
+            json!({"type": "abstract"}),
+        ),
+        (
+            "/definitions/workflow.article.definition/arguments/0",
+            json!("draft"),
+        ),
+        (
+            "/definitions/workflow.article.definition/arguments/1/0",
+            json!("publish"),
+        ),
+        (
+            "/definitions/workflow.article.definition/arguments/1/0",
+            reference(".missing"),
+        ),
+    ] {
+        let original = std::mem::replace(ordinary.pointer_mut(path).unwrap(), value);
+        let mut evidence = Evidence::default();
+        read_containers(&ordinary, &hidden, &mut evidence).unwrap();
+        assert!(evidence.workflows.is_empty(), "{path}");
+        let failure = evidence.workflow_failure.unwrap();
+        assert_eq!(
+            (failure.producer, failure.reason),
+            (Producer::Container, "unsupported workflow definition")
+        );
+        *ordinary.pointer_mut(path).unwrap() = original;
     }
 }

@@ -1,0 +1,249 @@
+//! Checks that compare references in application code with loaded configuration.
+
+mod events;
+mod listeners;
+mod workflows;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure};
+
+pub use workflows::Workflow;
+
+const UNDECIDED_SAMPLE_LIMIT: usize = 50;
+
+/// A PHP or Twig call that passes a route name to Symfony.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RouteReference {
+    /// The exact name, or the reason the call cannot be checked.
+    pub name: Result<String, &'static str>,
+    pub source: Identity,
+    pub locator: Locator,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// The name is absent from the stock Symfony export under the documented assumptions.
+    Confirmed,
+    /// The finding needs a search before anyone acts on it.
+    Possible,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Complete,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Finding {
+    pub check: &'static str,
+    pub reason: &'static str,
+    pub level: Level,
+    /// Why a possible finding can be wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<&'static str>,
+    pub subject: Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Identity>,
+    /// The PHP or Twig site, or the registration when no PHP site is known.
+    pub locator: Locator,
+    /// The Console record of the registered listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Locator>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Totals {
+    pub confirmed: usize,
+    pub possible: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UndecidedCount {
+    pub reason: &'static str,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Check {
+    pub check: &'static str,
+    pub status: Status,
+    /// References and registrations compared with the configuration. Undecided entries are counted separately.
+    pub examined: usize,
+    pub undecided: Vec<UndecidedCount>,
+}
+
+/// One undecided entry. An unread input can have no locator.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Undecided {
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Identity>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckDiagnostics {
+    pub check: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<SourceFailure>,
+    pub undecided: Vec<Undecided>,
+    pub undecided_count: usize,
+    pub undecided_truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportDiagnostics {
+    pub environment: &'static str,
+    pub checks: Vec<CheckDiagnostics>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub environment: &'static str,
+    pub findings: Vec<Finding>,
+    pub total: Totals,
+    pub checks: Vec<Check>,
+    #[serde(skip)]
+    pub diagnostics: ReportDiagnostics,
+}
+
+/// Runs every check. Configuration that cannot be read makes only its own check unavailable.
+pub fn analyze(evidence: &[Evidence], routes: Result<BTreeSet<String>, SourceFailure>) -> Report {
+    let mut report = Report {
+        environment: ENVIRONMENT,
+        findings: Vec::new(),
+        total: Totals::default(),
+        checks: Vec::new(),
+        diagnostics: ReportDiagnostics {
+            environment: ENVIRONMENT,
+            checks: Vec::new(),
+        },
+    };
+    // PHP that was not read can hide a reference from every check.
+    let unread: Vec<_> = evidence
+        .iter()
+        .flat_map(|source| &source.application_gaps)
+        .map(unread_input)
+        .collect();
+    check_routes(evidence, routes, unread.clone(), &mut report);
+    workflows::check(evidence, unread.clone(), &mut report);
+    events::check(evidence, unread, &mut report);
+    for finding in &report.findings {
+        match finding.level {
+            Level::Confirmed => report.total.confirmed += 1,
+            Level::Possible => report.total.possible += 1,
+        }
+    }
+    report
+}
+
+fn unread_input(gap: &Gap) -> Undecided {
+    Undecided {
+        reason: gap.reason,
+        locator: gap.locator.clone(),
+        source: None,
+    }
+}
+
+fn check_routes(
+    evidence: &[Evidence],
+    routes: Result<BTreeSet<String>, SourceFailure>,
+    mut undecided: Vec<Undecided>,
+    report: &mut Report,
+) {
+    const CHECK: &str = "routes";
+    let (routes, unavailable) = match routes {
+        Ok(routes) => (Some(routes), None),
+        Err(failure) => (None, Some(failure)),
+    };
+    undecided.extend(
+        evidence
+            .iter()
+            .flat_map(|source| &source.route_gaps)
+            .map(unread_input),
+    );
+    let mut examined = 0;
+    let mut findings = Vec::new();
+    for reference in evidence.iter().flat_map(|source| &source.route_references) {
+        match (&reference.name, &routes) {
+            (Err(reason), _) => undecided.push(Undecided {
+                reason,
+                locator: Some(reference.locator.clone()),
+                source: Some(reference.source.clone()),
+            }),
+            (Ok(_), None) => {}
+            (Ok(name), Some(routes)) => {
+                examined += 1;
+                if !routes.contains(name) {
+                    findings.push(Finding {
+                        check: CHECK,
+                        reason: "route_not_loaded",
+                        level: Level::Confirmed,
+                        doubt: None,
+                        subject: Identity::new(Kind::Route, name),
+                        source: Some(reference.source.clone()),
+                        locator: reference.locator.clone(),
+                        registration: None,
+                    });
+                }
+            }
+        }
+    }
+    report.finish_check(CHECK, unavailable, examined, findings, undecided);
+}
+
+impl Report {
+    fn finish_check(
+        &mut self,
+        check: &'static str,
+        unavailable: Option<SourceFailure>,
+        examined: usize,
+        mut findings: Vec<Finding>,
+        mut undecided: Vec<Undecided>,
+    ) {
+        findings.sort_by(|a, b| {
+            (&a.locator, &a.subject, &a.registration).cmp(&(
+                &b.locator,
+                &b.subject,
+                &b.registration,
+            ))
+        });
+        self.findings.extend(findings);
+
+        undecided.sort();
+        let mut counts = BTreeMap::<_, usize>::new();
+        for entry in &undecided {
+            *counts.entry(entry.reason).or_default() += 1;
+        }
+        self.checks.push(Check {
+            check,
+            status: if unavailable.is_some() {
+                Status::Unavailable
+            } else {
+                Status::Complete
+            },
+            examined,
+            undecided: counts
+                .into_iter()
+                .map(|(reason, count)| UndecidedCount { reason, count })
+                .collect(),
+        });
+
+        let undecided_count = undecided.len();
+        undecided.truncate(UNDECIDED_SAMPLE_LIMIT);
+        self.diagnostics.checks.push(CheckDiagnostics {
+            check,
+            unavailable,
+            undecided,
+            undecided_count,
+            undecided_truncated: undecided_count > UNDECIDED_SAMPLE_LIMIT,
+        });
+    }
+}

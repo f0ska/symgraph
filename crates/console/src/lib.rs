@@ -1,5 +1,8 @@
 mod messenger;
+mod routes;
+mod templates;
 mod wiring;
+mod workflows;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +15,9 @@ use symgraph_graph::{
     Coverage, Declaration, Details, Evidence, Gap, Identity, Kind, Locator, Occurrence, Producer,
     Relation, Resolution, SourceFailure, Target,
 };
+
+pub use routes::loaded_routes;
+pub use templates::template_roots;
 
 pub const ENVIRONMENT: &str = "dev";
 
@@ -271,6 +277,15 @@ fn entries(value: &Value) -> Option<Vec<(String, &Value)>> {
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|text| !text.is_empty())
+}
+
+/// PHP turns a decimal array key into an integer, and the export keeps that type.
+/// Integer-backed enum values are integers too.
+fn exported_name(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_i64().map(|number| number.to_string()))
 }
 
 fn php_identifier(value: &str) -> bool {

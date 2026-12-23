@@ -1,8 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_analyzer::artifacts::AnalysisArtifacts;
-use mago_analyzer::artifacts::editor::EditorFileData;
-use mago_codex::{identifier::method::MethodIdentifier, metadata::CodebaseMetadata};
+use mago_analyzer::artifacts::editor::{EditorFileData, ExpressionClasses};
+use mago_codex::{
+    identifier::method::MethodIdentifier,
+    metadata::CodebaseMetadata,
+    ttype::{
+        atomic::{TAtomic, object::TObject, reference::TReference},
+        union::TUnion,
+    },
+};
 use mago_database::file::FileId;
 use mago_names::ResolvedNames;
 use mago_span::{HasSpan, Span};
@@ -17,6 +24,7 @@ use crate::{
     messenger::MessengerOrigins,
     method_references::MethodReferences,
     resolution::{function_candidates, is_private_method, method_overrides},
+    routes::route_name,
 };
 
 pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
@@ -110,9 +118,47 @@ pub(crate) fn declarations(
         } else {
             method_identity(metadata, MethodIdentifier::new(*owner, function.name))
         };
+        if function.name_span.is_some()
+            && locations
+                .get(&function.span.file_id)
+                .is_some_and(|location| evidence.application_files.contains(&location.path))
+            && let Some(class) = function
+                .parameters
+                .first()
+                .and_then(|parameter| parameter.type_declaration_metadata.as_ref())
+                .and_then(|declared| single_class(&declared.type_union))
+        {
+            evidence.first_parameter_classes.insert(
+                identity.clone(),
+                class_identity(metadata, class)
+                    .unwrap_or_else(|| Identity::new(Kind::Class, String::from_utf8_lossy(class))),
+            );
+        }
         add(identity, function.span, function.name_span);
     }
     scopes
+}
+
+/// Returns the class of a native type that names exactly one, with or without null.
+fn single_class(declared: &TUnion) -> Option<&[u8]> {
+    let mut types = declared
+        .types
+        .iter()
+        .filter(|atomic| !matches!(atomic, TAtomic::Null));
+    let class = match types.next()? {
+        TAtomic::Object(TObject::Named(object)) if object.intersection_types.is_none() => {
+            object.name.as_ref()
+        }
+        TAtomic::Object(TObject::Enum(object)) => object.name.as_ref(),
+        // Mago keeps a class that it did not find as a reference.
+        TAtomic::Reference(TReference::Symbol {
+            name,
+            intersection_types: None,
+            ..
+        }) => name.as_ref(),
+        _ => return None,
+    };
+    types.next().is_none().then_some(class)
 }
 
 fn class_identity(metadata: &CodebaseMetadata, name: &[u8]) -> Option<Identity> {
@@ -241,6 +287,19 @@ impl FileFacts<'_, '_> {
             details: Details::default(),
             call_arguments: Vec::new(),
         });
+    }
+
+    /// Records the classes that Mago infers for a `new` expression.
+    fn construction(&mut self, expression: &impl HasSpan, artifacts: &AnalysisArtifacts) {
+        let classes = artifacts
+            .get_expression_type(expression)
+            .and_then(|ty| ExpressionClasses::from_union(expression.span().to_offset_tuple(), ty));
+        for class in classes.iter().flat_map(|row| &row.classes) {
+            self.evidence.constructed_classes.insert(
+                class_identity(self.metadata, class.as_ref())
+                    .unwrap_or_else(|| Identity::new(Kind::Class, class.to_string())),
+            );
+        }
     }
 
     fn named_class(&mut self, name: &Identifier<'_>, relation: Relation) {
@@ -446,6 +505,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             (artifacts, self.names, self.metadata, self.methods),
             excluded_overrides,
         );
+        if let Some(name) = route_name(
+            call,
+            self.version,
+            (artifacts, self.names, self.metadata, self.methods),
+        ) {
+            let span = call.span();
+            self.evidence.route_references.push(RouteReference {
+                name,
+                source: self.enclosing(span.start.offset, span.end.offset),
+                locator: self.location.span_locator(span),
+            });
+        }
         let (positional, shape) = call_strings(call, self.version, artifacts);
         self.origins
             .record_call(self.location.span_locator(call.span()), shape);
@@ -535,10 +606,19 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
     fn walk_in_instantiation(
         &mut self,
         instantiation: &'ast Instantiation<'arena>,
-        _: &mut &AnalysisArtifacts,
+        artifacts: &mut &AnalysisArtifacts,
     ) {
+        self.construction(instantiation, artifacts);
         if let Expression::Identifier(name) = instantiation.class {
             self.named_class(name, Relation::References);
         }
+    }
+
+    fn walk_in_anonymous_class(
+        &mut self,
+        class: &'ast AnonymousClass<'arena>,
+        artifacts: &mut &AnalysisArtifacts,
+    ) {
+        self.construction(class, artifacts);
     }
 }

@@ -1,6 +1,6 @@
 # SymGraph experiments
 
-The original measurements below describe cold standalone execution. Later checks cover [Console callable evidence](#console-callable-evidence) and [agent behavior](#agent-trials). The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
+The original measurements below describe cold standalone execution. Later checks cover [Console callable evidence](#console-callable-evidence), [`analyze` on real applications](#analyze-on-real-applications) and [agent behavior](#agent-trials). The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
 
 ## Reproduce
 
@@ -90,6 +90,28 @@ At `c27991e`, a separate check compared the Symfony 8.2.2 fixture’s ordinary a
 | Configured method calls | 145 |
 
 Of the 145 calls, 51 repeated a method name already used on the same service. Each position counted separately. The check also verified the anonymous event listener and sampled reverse references and direct callers. These counts describe this fixture and exclude service-based factories. The [fixture answer key](../tests/fixtures/symfony/README.md#console-callable-answer-key) lists individual queries covered by the acceptance suite.
+
+## Analyze on real applications
+
+On 2026-12-23, `symgraph analyze` ran against 5+ private Symfony applications in their dev containers. Every finding was compared with the current source. Route and workflow findings were also compared with a separate Console export.
+
+| Check | Examined | Undecided | `confirmed` | `possible` | False |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Routes | 4,000+ | 236 | 19 | 0 | 0 |
+| Workflow subscriptions | 150+ | 0 | 3 | 0 | 0 |
+| Event classes | 250+ | 7 | 0 | 2 | 0 |
+
+A `confirmed` finding counted as true when the exact name was absent from the export. A `possible` finding counted as true when a search found no construction. A text search found no use of the templates that contain 18 of these references, and no configured use for the class that contains the other one. Whether any of this code can run was not established.
+
+| Undecided reason | Count |
+| --- | ---: |
+| `route_name_unknown` | 231 |
+| `receiver_unresolved` | 5 |
+| `event_class_unknown` | 7 |
+
+The seven undecided listeners declare no parameters. The run did not measure missed broken links.
+
+Seven runs on the largest application, each without another `analyze` run beside it, had two ranges. Five took 21.8–22.9 seconds, with about 12 seconds of PHP extraction and 9 seconds of Console phases. The other two took about 38 seconds, because Symfony rebuilt its dev container during the Console phase after source changes. The other applications ran three at a time in 15–25 seconds each.
 
 ## Agent trials
 

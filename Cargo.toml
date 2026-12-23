@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["crates/graph", "crates/php", "crates/console"]
+members = ["crates/graph", "crates/php", "crates/console", "crates/twig"]
 resolver = "3"
 
 [dependencies]
@@ -15,6 +15,7 @@ shlex = "=2.0.1"
 symgraph-graph = { path = "crates/graph" }
 symgraph-php = { path = "crates/php" }
 symgraph-console = { path = "crates/console" }
+symgraph-twig = { path = "crates/twig" }
 
 [build-dependencies]
 blake3 = "1"

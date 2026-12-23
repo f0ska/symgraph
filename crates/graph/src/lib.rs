@@ -1,7 +1,11 @@
 use serde::Serialize;
 
+mod analysis;
 mod query;
+pub use analysis::*;
 pub use query::*;
+
+const ENVIRONMENT: &str = "dev";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +16,7 @@ pub enum Kind {
     Service,
     Event,
     Message,
+    Route,
     File,
 }
 
@@ -59,6 +64,10 @@ pub enum Locator {
         command: String,
         path: String,
     },
+    Twig {
+        path: String,
+        line: u32,
+    },
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -73,6 +82,8 @@ pub enum Producer {
     Php,
     Container,
     EventDispatcher,
+    Router,
+    Twig,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -339,9 +350,38 @@ pub struct Evidence {
     pub inherited_methods: Vec<InheritedMethod>,
     pub occurrences: Vec<Occurrence>,
     pub coverage: Vec<Coverage>,
+    pub route_references: Vec<RouteReference>,
+    /// The subset of PHP gaps that leave application code unread.
+    pub application_gaps: Vec<Gap>,
+    /// Inputs outside application PHP that can hide a route reference.
+    pub route_gaps: Vec<Gap>,
+    /// The PHP files of the application that were read, as in PHP locators.
+    pub application_files: std::collections::BTreeSet<String>,
+    pub workflows: Vec<Workflow>,
+    /// Set when `workflows` is unusable because a workflow definition could not be read.
+    pub workflow_failure: Option<SourceFailure>,
+    /// The class of the first parameter of an application method or function.
+    /// A callable without exactly one native class type there has no entry.
+    pub first_parameter_classes: std::collections::BTreeMap<Identity, Identity>,
+    /// The classes that `new` expressions in application PHP construct.
+    pub constructed_classes: std::collections::BTreeSet<Identity>,
 }
 
-#[derive(Debug)]
+impl Evidence {
+    fn is_application(&self, declaration: &Declaration) -> bool {
+        matches!(&declaration.locator, Some(Locator::Php { path, .. }) if self.application_files.contains(path))
+    }
+}
+
+/// A directory of templates that the Twig loader reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TemplateRoot {
+    /// Relative to the project, or absolute when Console reports a directory outside it.
+    pub path: String,
+    pub locator: Locator,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct SourceFailure {
     pub producer: Producer,
     pub reason: &'static str,

@@ -22,12 +22,14 @@ Select the local Symfony application directory and its trusted Console command.
   --project DIR   Symfony application directory (default current directory)
   --console CMD   Quoted PHP script path or command prefix (default "php bin/console")
 
-Use the same selection for queries, rebuild and daemon stop.
+Use the same selection for every command.
 
   symgraph references <subject>     Find uses, registrations and possible dispatch origins
   symgraph dependencies <subject>   Find outgoing dependencies
   symgraph callers <callable>       Find direct PHP calls
   symgraph origins <callable>       Find dispatches for registered listeners and message handlers
+
+  symgraph analyze                  Check current files for broken links to Symfony configuration
 
 Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
 The 'event:<key>' subject selects the default dispatcher.
@@ -49,6 +51,15 @@ Query options
 
 A filtered result excludes sites where a required positional string is unknown.
 
+Checks
+  analyze reads current files in its own process and takes no subject or query options.
+  The route check covers PHP calls and the path and url functions in Twig templates.
+  The workflow check covers application listeners of workflow.* events.
+  The event class check covers application listeners of event classes that are never constructed.
+  A confirmed finding names something absent from the dev exports.
+  A possible finding needs a search before you act on it.
+  The exit status is zero whenever a report is produced, with or without findings.
+
 The daemon starts on demand. Local edits do not refresh the graph.
   symgraph rebuild       Refresh the graph from current files
   symgraph daemon stop   Finish pending work and stop the daemon
@@ -65,6 +76,7 @@ enum Command {
         operation: Operation,
         standalone: bool,
     },
+    Analyze,
     Rebuild,
     Stop,
 }
@@ -194,13 +206,19 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["analyze"] => Some(Command::Analyze),
+        ["analyze", ..] => return Err("analyze does not accept a subject"),
         ["rebuild"] => Some(Command::Rebuild),
         ["daemon", "stop"] => Some(Command::Stop),
         _ => None,
     };
     if let Some(command) = command {
         if limit.is_some() || offset.is_some() || standalone || !argument_filters.is_empty() {
-            return Err("control commands do not accept query options");
+            return Err(if matches!(command, Command::Analyze) {
+                "analyze does not accept query options"
+            } else {
+                "control commands do not accept query options"
+            });
         }
         return Ok(Invocation {
             command,
@@ -211,7 +229,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
+            "usage: symgraph analyze [--diagnostics] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -332,6 +350,7 @@ fn run(start: Instant) -> Result<(), String> {
                     ),
                 },
             },
+            Command::Analyze => run_analysis(&selection, diagnostics),
             Command::Rebuild => match client::execute(&selection, Operation::Rebuild)? {
                 client::Execution::TreeUnavailable => Err("committed Git tree unavailable".into()),
                 client::Execution::Daemon(response, reason) => present(
@@ -388,6 +407,18 @@ fn run_standalone(
         Some("bypassed"),
         fallback,
     )
+}
+
+fn run_analysis(selection: &Selection, diagnostics: bool) -> Result<(), String> {
+    let mut timings = Vec::new();
+    let output = match application::analyze(selection, &mut timings) {
+        Ok(result) => Output::Query {
+            stdout: result.stdout,
+            diagnostics: result.diagnostics.filter(|_| diagnostics),
+        },
+        Err(error) => Output::Failed(error),
+    };
+    present(output, timings, diagnostics, "standalone", None, None)
 }
 
 fn present(

@@ -5,7 +5,7 @@ use symgraph_graph::{
     ConstructorBinding, ConstructorSlot, ConstructorTarget, ConstructorWiring, ScalarKind,
 };
 
-use super::{ContainerRecords, Evidence, field, messenger, php_identifier, php_name};
+use super::{ContainerRecords, Evidence, field, messenger, php_identifier, php_name, workflows};
 
 pub(super) enum Service<'a> {
     Definition(&'a Value),
@@ -37,6 +37,7 @@ pub(super) fn collect(
         }
     }
     let messenger_buses = messenger::collect(containers, &ids, evidence);
+    workflows::collect(&ids, evidence);
     let locator = dispatcher_locator(&ids);
     let default = locator.and_then(|entries| default_dispatcher(&ids, entries));
     let separate_dispatchers: BTreeSet<_> = default
@@ -255,7 +256,7 @@ fn constructor_target(
     })
 }
 
-fn positional_argument(definition: &Value, slot: usize) -> Option<&Value> {
+pub(super) fn positional_argument(definition: &Value, slot: usize) -> Option<&Value> {
     definition.get("arguments")?.as_array()?.get(slot)
 }
 

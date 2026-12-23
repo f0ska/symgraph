@@ -1,0 +1,6 @@
+{# A comment has no reference: {{ path('fixture.comment') }} #}
+<a href="{{ path('fixture.home') }}">{{ "home: #{url('fixture.article')}" }}</a>
+{% if path(name: 'fixture.old_home') is not empty %}path('fixture.text'){% endif %}
+{% verbatim %}{{ path('fixture.verbatim') }}{% endverbatim %}
+{{ "path('fixture.string')" }}{{ routes.path('fixture.attribute') }}
+<a href="{{ path('fixture.gone') }}">{{ path(route) }}</a>
