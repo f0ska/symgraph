@@ -27,6 +27,7 @@ The [prototype specification](prototype.md) describes the supported queries and 
 - [x] **Messenger stamps** — Interpret visible sender overrides and received transports for possible senders and handler origins.
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
+- [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 

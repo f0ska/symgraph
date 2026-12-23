@@ -450,6 +450,22 @@ impl Graph {
     }
 
     fn resolve_subject(&self, query: Query, subject: &str) -> Result<&Identity, LookupError> {
+        let subject = match self.lookup_subject(subject) {
+            Err(LookupError::Unknown) if subject.contains(r"\\") => {
+                self.lookup_subject(&subject.replace(r"\\", "\\"))?
+            }
+            result => result?,
+        };
+        if matches!(query, Query::Callers | Query::Origins)
+            && !matches!(subject.kind, Kind::Method | Kind::Function)
+        {
+            return Err(LookupError::NotCallable);
+        }
+
+        Ok(subject)
+    }
+
+    fn lookup_subject(&self, subject: &str) -> Result<&Identity, LookupError> {
         let keys = if let Some(name) = subject.strip_prefix("service:") {
             vec![(Kind::Service, name.to_owned(), None)]
         } else if let Some(name) = subject.strip_prefix("event:") {
@@ -477,22 +493,13 @@ impl Graph {
             .iter()
             .filter_map(|key| self.identities.get(key).map(|node| &node.identity))
             .collect();
-        let subject = match candidates.as_slice() {
-            [] => return Err(LookupError::Unknown),
-            [identity] => *identity,
-            _ => {
-                return Err(LookupError::Ambiguous(
-                    candidates.into_iter().cloned().collect(),
-                ));
-            }
-        };
-        if matches!(query, Query::Callers | Query::Origins)
-            && !matches!(subject.kind, Kind::Method | Kind::Function)
-        {
-            return Err(LookupError::NotCallable);
+        match candidates.as_slice() {
+            [] => Err(LookupError::Unknown),
+            [identity] => Ok(*identity),
+            _ => Err(LookupError::Ambiguous(
+                candidates.into_iter().cloned().collect(),
+            )),
         }
-
-        Ok(subject)
     }
 
     fn render_match<'a>(

@@ -168,6 +168,12 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         id(Kind::Class, "Shared"),
         id(Kind::Function, "Shared"),
         id(Kind::Service, "Example"),
+        id(Kind::Method, r"Vendor\Jobs\Handler::run"),
+        id(Kind::Service, r"Vendor\Store"),
+        id(Kind::Event, r"Vendor\Event"),
+        id(Kind::Message, r"Vendor\Job"),
+        id(Kind::Message, r"Vendor\Literal"),
+        id(Kind::Message, r"Vendor\\Literal"),
         id(Kind::Event, "Example"),
     ]
     .into_iter()
@@ -188,14 +194,25 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         graph.answer(Query::Dependencies, "service:example", limit(1), 0, &[]),
         Err(LookupError::Unknown)
     ));
-    for (subject, kind) in [
-        ("service:Example", Kind::Service),
-        ("event:Example", Kind::Event),
+    for (subject, expected) in [
+        ("service:Example", id(Kind::Service, "Example")),
+        ("event:Example", id(Kind::Event, "Example")),
+        (
+            r"vendor\\Jobs\\Handler::run",
+            id(Kind::Method, r"Vendor\Jobs\Handler::run"),
+        ),
+        (r"service:Vendor\\Store", id(Kind::Service, r"Vendor\Store")),
+        (r"event:Vendor\\Event", id(Kind::Event, r"Vendor\Event")),
+        (r"message:Vendor\\Job", id(Kind::Message, r"Vendor\Job")),
+        (
+            r"message:Vendor\\Literal",
+            id(Kind::Message, r"Vendor\\Literal"),
+        ),
     ] {
         let answer = graph
             .answer(Query::Dependencies, subject, limit(1), 0, &[])
             .unwrap();
-        assert_eq!(answer.subject.kind, kind);
+        assert_eq!(answer.subject, &expected);
         assert_eq!(answer.total, 0);
         assert!(answer.occurrences.is_empty());
         assert!(!answer.truncated);
