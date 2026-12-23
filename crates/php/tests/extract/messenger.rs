@@ -363,23 +363,42 @@ fn messenger_envelope_modifiers_and_escaping_locals() {
     let source = r#"<?php
 namespace Symfony\Component\Messenger {
     interface StampInterface {}
+}
+namespace Symfony\Component\Messenger\Stamp {
+    final class ReceivedStamp implements \Symfony\Component\Messenger\StampInterface {
+        public function __construct(string $transportName) {}
+    }
+    final class TransportNamesStamp implements \Symfony\Component\Messenger\StampInterface {
+        public function __construct(array|string $transportNames) {}
+    }
+}
+namespace Symfony\Component\Messenger {
     final class Envelope {
-        public function __construct(private object $message) {}
+        public function __construct(private object $message, array $stamps = []) {}
         public function with(StampInterface ...$stamps): static { return clone $this; }
         public function withoutAll(string $stampFqcn): self { return clone $this; }
         public function withoutStampsOfType(string $type): self { return clone $this; }
     }
     interface MessageBusInterface {
-        public function dispatch(object $message): Envelope;
+        public function dispatch(object $message, array $stamps = []): Envelope;
     }
 }
 namespace Demo {
     use Symfony\Component\Messenger\{Envelope, MessageBusInterface, StampInterface};
+    use Symfony\Component\Messenger\Stamp\{ReceivedStamp as Receipt, TransportNamesStamp};
     final class Job {}
     final class OtherJob {}
     final class Mutator {
         public function __construct(Envelope $message) {
             $message->__construct(new OtherJob());
+        }
+    }
+    final class StampedJob {
+        public function __construct(int $id) {}
+    }
+    final class StampMutator {
+        public function __construct(Receipt $stamp) {
+            $stamp->__construct('changed');
         }
     }
     final class Publisher {
@@ -389,6 +408,44 @@ namespace Demo {
             $this->bus->dispatch((new Envelope(new Job()))?->with(...$stamps));
             $this->bus->dispatch((new Envelope(new Job()))?->withoutAll('stamp'));
             $this->bus->dispatch((new Envelope(new Job()))?->withoutStampsOfType('stamp'));
+        }
+        public function stamped(StampInterface $extra, array $unknown, string $transport, int $id): void {
+            $this->bus->dispatch(new StampedJob($id), [new TransportNamesStamp('direct')]);
+            $this->bus->dispatch(
+                (new Envelope(new Job(), [new Receipt('initial')]))->with(last: new Receipt('with')),
+                stamps: [new Receipt(transportName: 'dispatch'), new TransportNamesStamp(['a', 'b'])],
+            );
+            $this->bus->dispatch((new Envelope(new Job(), [new Receipt('initial')]))->withoutAll(Receipt::class));
+            $this->bus->dispatch((new Envelope(new Job(), [new Receipt('initial')]))->withoutStampsOfType(StampInterface::class));
+            $this->bus->dispatch(new Envelope(new Envelope(new Job(), [new Receipt('initial')])));
+            $this->bus->dispatch(new Envelope(new Job(), [new Receipt('initial')]), $unknown);
+            $this->bus->dispatch(new Job(), [new Receipt($transport), new TransportNamesStamp([])]);
+            $this->bus->dispatch((new Envelope(new Job()))->with(...['first' => new Receipt('first')], last: new Receipt('last')));
+            $stamp = new Receipt('before');
+            $envelope = new Envelope(new Job(), [$stamp]);
+            $mutator = new StampMutator($stamp);
+            $this->bus->dispatch($envelope);
+        }
+        public function stampedArrayEscape(): void {
+            $stamp = new Receipt('before');
+            $copies = [$stamp];
+            $envelope = new Envelope(new Job(), [$stamp]);
+            $mutator = new StampMutator($copies[0]);
+            $this->bus->dispatch($envelope);
+        }
+        public function stampedWrapper(Envelope $message, Receipt $stamp, array $stamps): void {
+            $stampCopy = $stamp;
+            $stampsCopy = $stamps;
+            $copy = $message->with($stampCopy);
+            $this->bus->dispatch($copy, $stampsCopy);
+        }
+        public function stampedScalars(int $id, string $transport, array $names): void {
+            $receipt = new Receipt($transport);
+            $stamps = ['receipt' => $receipt, new TransportNamesStamp($names)];
+            $this->bus->dispatch(new Envelope(new StampedJob($id), $stamps));
+        }
+        public function stampedInline(int $id, string $transport): void {
+            $this->bus->dispatch(new StampedJob($id), [new Receipt($transport), new TransportNamesStamp('inline')]);
         }
         public function constructorEscape(): void {
             $message = new Envelope(new Job());
@@ -406,6 +463,10 @@ namespace Demo {
     function invoke(Publisher $publisher): void {
         $publisher->constructorEscape();
         $publisher->dispatchEscape();
+        $publisher->stampedWrapper(new Envelope(new Job(), [new Receipt('outer')]), new Receipt('inner'), [new TransportNamesStamp('override')]);
+        $publisher->stampedScalars(2, 'received', ['first', 'second']);
+        $publisher->stampedInline(3, 'inline-receipt');
+        $publisher->stampedInline(4, 42);
     }
 }
 "#;
@@ -415,7 +476,9 @@ namespace Demo {
         .occurrences
         .iter()
         .filter(|site| {
-            site.relation == Relation::DispatchesMessage && site.details.dispatch_path.is_empty()
+            site.relation == Relation::DispatchesMessage
+                && site.details.dispatch_path.is_empty()
+                && !site.source.name.contains("::stamped")
         })
         .map(|site| {
             (
@@ -453,9 +516,91 @@ namespace Demo {
                 ("Demo\\Publisher::dispatchEscape", vec![]),
                 ("Demo\\Publisher::dispatchEscape", vec!["Demo\\OtherJob"]),
             ],
-            vec![vec!["Demo\\Job"], vec!["Demo\\OtherJob"]],
+            vec![
+                vec!["Demo\\Job"],
+                vec!["Demo\\OtherJob"],
+                vec!["Demo\\Job"],
+                vec!["Demo\\StampedJob"],
+                vec!["Demo\\StampedJob"],
+                vec!["Demo\\StampedJob"],
+            ],
         )
     );
+    use symgraph_graph::StampEvidence::{Absent, Possible, Present};
+    let stamped: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| {
+            site.relation == Relation::DispatchesMessage
+                && site.source.name == "Demo\\Publisher::stamped"
+        })
+        .map(|site| {
+            (
+                &site.details.stamps.received,
+                &site.details.stamps.transport_names,
+            )
+        })
+        .collect();
+    assert_eq!(
+        stamped,
+        [
+            (&Absent, &Present(Some(vec!["direct".into()]))),
+            (
+                &Present(Some("dispatch".into())),
+                &Present(Some(vec!["a".into(), "b".into()]))
+            ),
+            (&Absent, &Absent),
+            (&Absent, &Absent),
+            (&Absent, &Absent),
+            (&Present(None), &Possible),
+            (&Present(None), &Present(Some(vec![]))),
+            (&Present(Some("last".into())), &Absent),
+            (&Possible, &Possible),
+        ]
+    );
+    let array_escape = evidence
+        .occurrences
+        .iter()
+        .find(|site| {
+            site.relation == Relation::DispatchesMessage
+                && site.source.name == "Demo\\Publisher::stampedArrayEscape"
+        })
+        .unwrap();
+    assert_eq!(array_escape.targets[0].identity.name, "Demo\\Job");
+    assert_eq!(array_escape.details.stamps.received, Possible);
+    let scalar_paths: Vec<_> = evidence
+        .occurrences
+        .iter()
+        .filter(|site| site.source.name == "Demo\\invoke")
+        .flat_map(|site| &site.details.dispatch_path)
+        .filter(|path| {
+            path.wrapper.name.ends_with("::stampedScalars")
+                || path.wrapper.name.ends_with("::stampedInline")
+        })
+        .map(|path| (&path.stamps.received, &path.stamps.transport_names))
+        .collect();
+    assert_eq!(
+        scalar_paths,
+        [
+            (
+                &Present(Some("received".into())),
+                &Present(Some(vec!["first".into(), "second".into()]))
+            ),
+            (
+                &Present(Some("inline-receipt".into())),
+                &Present(Some(vec!["inline".into()]))
+            ),
+            (&Present(None), &Present(Some(vec!["inline".into()]))),
+        ]
+    );
+    assert!(evidence.occurrences.iter().any(|site| {
+        site.source.name == "Demo\\invoke"
+            && site.details.dispatch_path.iter().any(|path| {
+                path.wrapper.name == "Demo\\Publisher::stampedWrapper"
+                    && path.stamps.received == Present(Some("inner".into()))
+                    && path.stamps.transport_names == Present(Some(vec!["override".into()]))
+            })
+    }));
 }
 
 #[test]

@@ -3,6 +3,8 @@
 namespace Fixture;
 
 use Symfony\Component\Messenger\MessageBusInterface;
+use Symfony\Component\Messenger\Stamp\ReceivedStamp;
+use Symfony\Component\Messenger\Stamp\TransportNamesStamp;
 
 final class Publisher
 {
@@ -24,11 +26,12 @@ final class Publisher
     private function dispatchCommand(object $message): void
     {
         $copy = $message;
-        $this->commandBus->dispatch($copy);
+        $this->commandBus->dispatch($copy, [new ReceivedStamp('async')]);
+        $this->commandBus->dispatch($copy, [new ReceivedStamp('override_only')]);
     }
 
     public function query(): void
     {
-        $this->queryBus->dispatch(message: new Job());
+        $this->queryBus->dispatch(message: new Job(), stamps: [new TransportNamesStamp('override_only')]);
     }
 }

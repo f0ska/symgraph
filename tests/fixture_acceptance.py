@@ -63,9 +63,21 @@ class Acceptance(unittest.TestCase):
                       if "dispatch_path" not in fact["details"]}
         wrapper, = [fact for fact in incoming if "dispatch_path" in fact["details"]]
         self.assertEqual(self.source_text(wrapper), "$this->dispatchCommand(message: new Job())")
-        path, = wrapper["details"]["dispatch_path"]
+        paths = {path["stamps"]["received"]["present"]: path for path in wrapper["details"]["dispatch_path"]}
+        self.assertEqual(set(paths), {"async", "override_only"})
+        path = paths["async"]
         self.assertEqual(path["wrapper"]["name"], r"Fixture\Publisher::dispatchCommand")
-        self.assertEqual(self.source_text({"locator": path["dispatch"]}), "$this->commandBus->dispatch($copy)")
+        self.assertEqual(
+            self.source_text({"locator": path["dispatch"]}),
+            "$this->commandBus->dispatch($copy, [new ReceivedStamp('async')])",
+        )
+        self.assertEqual(path["sending"], "skip_received")
+        self.assertEqual(
+            dispatches["query.bus"]["details"]["sending"],
+            {"override_candidates": [
+                {"transport": "override_only", "configured_service": "messenger.transport.override_only"},
+            ]},
+        )
         self.assertEqual(
             self.facts("dependencies", r"Fixture\Publisher::throughCommand", "dispatches_message"),
             [],
@@ -87,7 +99,8 @@ class Acceptance(unittest.TestCase):
                 {"handler_service": "fixture.handler", "priority": 7, "from_transport": "async"},
             ),
             (
-                "query.bus", "query", "$this->queryBus->dispatch(message: new Job())",
+                "query.bus", "query",
+                "$this->queryBus->dispatch(message: new Job(), stamps: [new TransportNamesStamp('override_only')])",
                 r"Fixture\AutoHandler::__invoke", "src/AutoHandler.php",
                 {"handler_service": r"Fixture\AutoHandler", "priority": 0},
             ),
@@ -111,7 +124,8 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(self.facts("references", handler, "handled_by"), [registration])
 
                 origins = self.query("origins", handler)
-                expected = [dispatch, wrapper] if bus == "command.bus" else [dispatch]
+                matched_wrapper = dict(wrapper, details=dict(wrapper["details"], dispatch_path=[path]))
+                expected = [dispatch, matched_wrapper] if bus == "command.bus" else [dispatch]
                 self.assertEqual(origins["total"], len(expected))
                 self.assertCountEqual(origins["occurrences"], expected)
                 self.assertEqual(origins["registrations"], [registration])

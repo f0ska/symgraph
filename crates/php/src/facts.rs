@@ -370,7 +370,7 @@ impl FileFacts<'_, '_> {
                     None,
                 );
             }
-            if let Some((targets, partially_resolved)) = self.messenger.dispatch_targets(
+            if let Some((targets, partially_resolved, stamps)) = self.messenger.dispatch_targets(
                 locator(self.path, span),
                 args,
                 self.version,
@@ -378,6 +378,7 @@ impl FileFacts<'_, '_> {
                 references,
             ) {
                 self.record_message(span, targets, partially_resolved);
+                self.evidence.occurrences.last_mut().unwrap().details.stamps = stamps;
             }
         }
         override_eligibility

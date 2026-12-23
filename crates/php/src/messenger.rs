@@ -1,5 +1,9 @@
 //! Build-local message dispatch paths through one PHP method.
 
+mod stamps;
+
+use stamps::{StampOperation, StampOperations};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_analyzer::artifacts::{
@@ -52,11 +56,20 @@ struct MessageArguments {
 struct ObjectArgument {
     value: MessageArgument,
     ty: TUnion,
+    stamp_argument: StampOperations,
+    stamp_string: Option<String>,
+    stamp_names: Option<Vec<String>>,
+}
+
+struct OperationArguments<'arena> {
+    fixed: Vec<Option<ArgumentValue<'arena>>>,
+    variadic: Vec<Option<ArgumentValue<'arena>>>,
 }
 
 struct MessageWrapper {
     method: Identity,
     dispatch: Locator,
+    stamps: StampOperations,
     forwarded: Option<(usize, bool)>,
     classes: BTreeSet<Identity>,
 }
@@ -95,6 +108,9 @@ struct MessageArgument {
     forwarded: Option<(usize, bool)>,
     fixed: bool,
     unresolved_operation: bool,
+    stamps: StampOperations,
+    stamp_slot: Option<usize>,
+    stamp_argument: Option<StampOperations>,
 }
 
 impl MessageArgument {
@@ -132,6 +148,9 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
             forwarded: None,
             fixed: false,
             unresolved_operation: false,
+            stamps: Vec::new(),
+            stamp_slot: None,
+            stamp_argument: None,
         };
         if let Some(ty) = ty {
             for atomic in ty.types.iter() {
@@ -165,6 +184,17 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 }
             }
         }
+        if result.uncertain
+            || result.alternatives.iter().any(|alternative| {
+                alternative
+                    .actual
+                    .name
+                    .as_bytes()
+                    .eq_ignore_ascii_case(MESSENGER_ENVELOPE)
+            })
+        {
+            result.stamps.push(StampOperation::Unknown);
+        }
         result
     }
 
@@ -195,23 +225,44 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 expression.span().to_offset_tuple(),
             );
             value.forwarded = local.forwarded;
+            value.stamps = local.stamps.clone();
+            value.stamp_slot = local.stamp_slot;
+            value.stamp_argument = local.stamp_argument.clone();
             return value;
         }
         if let Some((operation, args, receiver)) = self.operation(expression) {
+            let stamp_escape = self.stamp_inputs_may_escape(expression, locals);
             let span = expression.span().to_offset_tuple();
             let unresolved = || MessageArgument {
                 unresolved_operation: true,
                 ..self.typed(None, span)
             };
-            let Some(bound) = args.and_then(|args| self.operation_arguments(operation, args))
+            let Some(OperationArguments { fixed, variadic }) =
+                args.and_then(|args| self.operation_arguments(operation, args))
             else {
                 return unresolved();
             };
             if let Some(receiver) = receiver {
-                return self.expression(receiver, locals);
+                let mut input = self.expression(receiver, locals);
+                if operation.get_method_name().as_ref() == b"with" {
+                    input.stamps.extend(variadic.into_iter().flat_map(|value| {
+                        value.map_or_else(
+                            || vec![StampOperation::Unknown],
+                            |value| self.stamp_argument(&value, locals, false),
+                        )
+                    }));
+                } else {
+                    input.stamps.push(
+                        self.stamp_removal(operation, fixed.first().and_then(Option::as_ref)),
+                    );
+                }
+                if stamp_escape {
+                    input.stamps = vec![StampOperation::Unknown];
+                }
+                return input;
             }
             let unwrap = operation.get_method_name().as_ref() == b"wrap";
-            let Some(argument) = bound.first().and_then(Option::as_ref) else {
+            let Some(argument) = fixed.first().and_then(Option::as_ref) else {
                 return unresolved();
             };
             let declaration = self
@@ -241,6 +292,17 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
             let Some(envelope) = self.metadata().get_class_like(MESSENGER_ENVELOPE) else {
                 return unresolved();
             };
+            let mut stamps = if unwrap {
+                input.stamps.clone()
+            } else {
+                Vec::new()
+            };
+            if let Some(Some(argument)) = fixed.get(1) {
+                stamps.extend(self.stamp_argument(argument, locals, true));
+            }
+            if stamp_escape {
+                stamps = vec![StampOperation::Unknown];
+            }
             return MessageArgument {
                 alternatives: vec![MessageAlternative {
                     actual: message_identity(self.metadata(), envelope.name.as_ref()),
@@ -254,6 +316,9 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                     .map(|(slot, payload)| (slot, if input.fixed { payload } else { unwrap })),
                 fixed: true,
                 unresolved_operation: false,
+                stamps,
+                stamp_slot: None,
+                stamp_argument: None,
             };
         }
         let mut value = self.typed(
@@ -269,9 +334,25 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
         expression: &Expression<'arena>,
         locals: &mut BTreeMap<Vec<u8>, MessageArgument>,
     ) -> bool {
-        let Some(name) = variable(expression).filter(|name| locals.contains_key(*name)) else {
-            return false;
+        let Some(name) = variable(expression) else {
+            if safe_scalar_read(expression, self.types) {
+                return false;
+            }
+            let mut effects = ArgumentEffects::default();
+            effects.walk_expression(expression, &mut { self.types });
+            let escaped = effects.dynamic
+                || effects
+                    .variables
+                    .iter()
+                    .any(|name| locals.contains_key(name));
+            if escaped {
+                self.invalidate_local_stamps(locals);
+            }
+            return escaped;
         };
+        if !locals.contains_key(name) {
+            return false;
+        }
         let mut value = self.expression(expression, locals);
         let mut escaped = false;
         for alternative in &mut value.alternatives {
@@ -285,6 +366,18 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 escaped = true;
             }
         }
+        if escaped
+            || value
+                .stamp_argument
+                .as_ref()
+                .is_some_and(|operations| !operations.is_empty())
+            || value.stamp_slot.is_some()
+        {
+            self.invalidate_local_stamps(locals);
+            value.stamps = vec![StampOperation::Unknown];
+            value.stamp_slot = None;
+            value.stamp_argument = Some(vec![StampOperation::Unknown]);
+        }
         if escaped {
             value.forwarded = None;
             locals.insert(name.to_vec(), value);
@@ -292,11 +385,20 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
         escaped
     }
 
+    fn invalidate_local_stamps(&self, locals: &mut BTreeMap<Vec<u8>, MessageArgument>) {
+        // Copies, arrays and envelopes can share the same mutable stamp object.
+        for local in locals.values_mut() {
+            local.stamps = vec![StampOperation::Unknown];
+            local.stamp_argument = Some(vec![StampOperation::Unknown]);
+            local.stamp_slot = None;
+        }
+    }
+
     fn operation_arguments(
         &self,
         method: MethodIdentifier,
         args: &ArgumentList<'arena>,
-    ) -> Option<Vec<Option<ArgumentValue<'arena>>>> {
+    ) -> Option<OperationArguments<'arena>> {
         let signature = metadata_signature(
             &self.metadata().get_method_by_id(&method)?.parameters,
             self.version,
@@ -358,16 +460,37 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
             return None;
         }
         let bound = shape.bind(&prefix, &signature)?;
-        if !discarded_arguments_are_safe(args, &bound.explicit, self.types) {
+        let variadic = if signature.names.is_empty() && signature.variadic {
+            prefix
+                .iter()
+                .cloned()
+                .chain(shape.arguments.iter().map(|argument| match argument {
+                    CallArgument::Named(_, value) | CallArgument::Positional(value) => {
+                        value.clone()
+                    }
+                    CallArgument::UnknownSpread => None,
+                }))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let retained = bound
+            .explicit
+            .iter()
+            .copied()
+            .chain(variadic.iter().map(Option::as_ref))
+            .collect::<Vec<_>>();
+        if !discarded_arguments_are_safe(args, &retained, self.types) {
             return None;
         }
-        Some(
-            bound
+        Some(OperationArguments {
+            fixed: bound
                 .explicit
                 .into_iter()
                 .map(|value| value.cloned())
                 .collect(),
-        )
+            variadic,
+        })
     }
 
     fn operation<'expr>(
@@ -493,7 +616,7 @@ impl MessengerOrigins {
             &MethodReferences<'_>,
         ),
         references: &[&MethodReference],
-    ) -> Option<(Vec<Target>, bool)> {
+    ) -> Option<(Vec<Target>, bool, DispatchStamps)> {
         let declarations: BTreeSet<_> = references
             .iter()
             .filter(|reference| messenger_contract(metadata, reference))
@@ -505,7 +628,7 @@ impl MessengerOrigins {
         let signatures = declarations.iter().map(|method| {
             metadata_signature(&metadata.get_method_by_id(method)?.parameters, version)
         });
-        let payload = self.payload(
+        let (payload, stamps) = self.payload(
             site,
             args,
             version,
@@ -527,7 +650,7 @@ impl MessengerOrigins {
             })
             .collect();
         let partially_resolved = payload.uncertain && !targets.is_empty();
-        Some((targets, partially_resolved))
+        Some((targets, partially_resolved, stamps))
     }
 
     fn payload<'arena>(
@@ -538,7 +661,7 @@ impl MessengerOrigins {
         types: ArgumentTypes<'_, 'arena>,
         methods: &MethodReferences<'_>,
         signatures: impl IntoIterator<Item = Option<Signature>>,
-    ) -> MessageTargets {
+    ) -> (MessageTargets, DispatchStamps) {
         let resolver = PayloadResolver {
             types,
             methods,
@@ -547,14 +670,34 @@ impl MessengerOrigins {
         let empty = BTreeMap::new();
         let locals = self.locals_at_call.get(&site).unwrap_or(&empty);
         let mut result = MessageTargets::default();
-        for argument in first_arguments(args, version, types.artifacts, signatures) {
+        let signatures: Vec<_> = signatures.into_iter().collect();
+        let stamps = signatures
+            .iter()
+            .map(|signature| {
+                let operations = signature.as_ref().map_or_else(
+                    || vec![StampOperation::Unknown],
+                    |signature| resolver.dispatch_stamps(args, signature, locals),
+                );
+                stamps::evaluate(&operations, &[])
+            })
+            .reduce(|left, right| DispatchStamps {
+                received: stamps::merge(left.received, right.received),
+                transport_names: stamps::merge(left.transport_names, right.transport_names),
+            })
+            .unwrap_or_default();
+        for argument in first_arguments(
+            args,
+            version,
+            types.artifacts,
+            signatures.iter().map(Option::as_ref),
+        ) {
             result.extend(
                 argument.map_or_else(MessageTargets::unresolved, |argument| {
                     resolver.argument(&argument, locals).targets(true)
                 }),
             );
         }
-        result
+        (result, stamps)
     }
 
     pub(super) fn record_call<'arena>(
@@ -598,6 +741,10 @@ impl MessengerOrigins {
         {
             return;
         }
+        let stamp_escape = arguments
+            .arguments
+            .iter()
+            .any(|argument| resolver.stamp_inputs_may_escape(argument.value(), locals));
         let value = |expression: &Expression<'arena>, ty: &TUnion, syntax| {
             let inputs = effects(expression);
             if evaluated.iter().any(|(end, effects)| {
@@ -607,12 +754,39 @@ impl MessengerOrigins {
             }) {
                 return None;
             }
+            let mut message = if syntax {
+                resolver.expression(expression, locals)
+            } else {
+                resolver.typed(Some(ty), expression.span().to_offset_tuple())
+            };
+            let stamps = if stamp_escape {
+                message.stamps = vec![StampOperation::Unknown];
+                vec![StampOperation::Unknown]
+            } else {
+                resolver.stamp_argument(
+                    &if syntax {
+                        ArgumentValue::Syntax(expression)
+                    } else {
+                        ArgumentValue::Inferred(expression, ty.clone())
+                    },
+                    locals,
+                    false,
+                )
+            };
+            let argument = if syntax {
+                ArgumentValue::Syntax(expression)
+            } else {
+                ArgumentValue::Inferred(expression, ty.clone())
+            };
             Some(ObjectArgument {
-                value: if syntax {
-                    resolver.expression(expression, locals)
-                } else {
-                    resolver.typed(Some(ty), expression.span().to_offset_tuple())
-                },
+                stamp_string: (!stamp_escape)
+                    .then(|| argument.string(types.artifacts))
+                    .flatten(),
+                stamp_names: (!stamp_escape)
+                    .then(|| resolver.transport_names(&argument))
+                    .flatten(),
+                value: message,
+                stamp_argument: stamps,
                 ty: ty.clone(),
             })
         };
@@ -687,6 +861,9 @@ impl MessengerOrigins {
                         forwarded: Some((slot, true)),
                         fixed: false,
                         unresolved_operation: false,
+                        stamps: vec![StampOperation::EnvelopeSlot(slot)],
+                        stamp_slot: Some(slot),
+                        stamp_argument: None,
                     },
                 );
             }
@@ -731,24 +908,28 @@ impl MessengerOrigins {
                 let messenger = references
                     .iter()
                     .filter(|reference| messenger_contract(metadata, reference));
-                let candidates = first_arguments(
-                    call.get_argument_list(),
-                    version,
-                    types.artifacts,
-                    messenger.map(|reference| {
-                        metadata_signature(
+                let candidates: Vec<_> = messenger
+                    .filter_map(|reference| {
+                        let signature = metadata_signature(
                             &metadata.get_method_by_id(&reference.method)?.parameters,
                             version,
+                        )?;
+                        let argument = first_arguments(
+                            call.get_argument_list(),
+                            version,
+                            types.artifacts,
+                            [Some(&signature)],
                         )
-                    }),
-                );
-                if !candidates.iter().any(Option::is_some) {
+                        .into_iter()
+                        .next()
+                        .flatten()?;
+                        Some((argument, signature))
+                    })
+                    .collect();
+                if candidates.is_empty() {
                     break;
                 }
-                for argument in candidates {
-                    let Some(argument) = argument else {
-                        continue;
-                    };
+                for (argument, signature) in candidates {
                     let origin = resolver.argument(&argument, &locals);
                     if origin.forwarded.is_none() && !origin.fixed {
                         continue;
@@ -760,6 +941,11 @@ impl MessengerOrigins {
                         .push(MessageWrapper {
                             method: identity.clone(),
                             dispatch: locator(path, call.span()),
+                            stamps: resolver.dispatch_stamps(
+                                call.get_argument_list(),
+                                &signature,
+                                &locals,
+                            ),
                             forwarded: origin.forwarded,
                             classes,
                         });
@@ -797,18 +983,33 @@ impl MessengerOrigins {
                 let mut escaped = false;
                 if let Some(args) = &new.argument_list {
                     visit_arguments(args, |arg| {
-                        escaped |= resolver.invalidate_envelope(arg, &mut locals);
+                        if !resolver.stock_stamp_construction(value)
+                            && !safe_scalar_read(arg, types)
+                        {
+                            escaped |= resolver.invalidate_envelope(arg, &mut locals);
+                        }
                     });
                 }
                 if !escaped && destination.is_none() {
                     break;
                 }
                 if let Some(destination) = destination {
-                    locals.insert(destination.to_vec(), resolver.expression(value, &locals));
+                    let mut origin = resolver.expression(value, &locals);
+                    origin.stamp_argument = Some(resolver.stamp_argument(
+                        &ArgumentValue::Syntax(value),
+                        &locals,
+                        false,
+                    ));
+                    locals.insert(destination.to_vec(), origin);
                 }
             } else if let Some(destination) = destination {
-                let origin = resolver.expression(value, &locals);
-                if origin.forwarded.is_some() || origin.fixed {
+                let mut origin = resolver.expression(value, &locals);
+                let array = matches!(value, Expression::Array(_) | Expression::LegacyArray(_));
+                if origin.forwarded.is_some()
+                    || origin.fixed
+                    || origin.stamp_argument.is_some()
+                    || array
+                {
                     let Some(effects) = preserved_effects(value, &resolver, &locals) else {
                         break;
                     };
@@ -817,6 +1018,14 @@ impl MessengerOrigins {
                             break;
                         }
                         bound.extend(effects.variables);
+                    }
+                    if array {
+                        origin.fixed = true;
+                        origin.stamp_argument = Some(resolver.stamp_argument(
+                            &ArgumentValue::Syntax(value),
+                            &locals,
+                            true,
+                        ));
                     }
                     locals.insert(destination.to_vec(), origin);
                 } else if !matches!(value, Expression::Literal(_))
@@ -932,9 +1141,11 @@ impl MessengerOrigins {
                             ))
                             .or_default()
                             .insert(DispatchPath {
+                                sending: None,
                                 wrapper: wrapper.method.clone(),
                                 dispatch: wrapper.dispatch.clone(),
                                 dispatcher: None,
+                                stamps: stamps::evaluate(&wrapper.stamps, &bound.explicit),
                             });
                     }
                 }
@@ -1055,6 +1266,17 @@ fn preserved_effects<'arena>(
         }
         return Some(effects);
     }
+    if matches!(
+        expression.unparenthesized(),
+        Expression::Array(_) | Expression::LegacyArray(_)
+    ) {
+        let mut safe = true;
+        visit_array_values(expression, &mut |value| {
+            safe &= !resolver.stamp_inputs_may_escape(value, locals)
+                && preserved_effects(value, resolver, locals).is_some();
+        });
+        return safe.then_some(effects);
+    }
     // A known constructor can read a tracked local without taking it by reference.
     let Expression::Instantiation(new) = expression.unparenthesized() else {
         return None;
@@ -1082,6 +1304,17 @@ fn preserved_effects<'arena>(
     safe.then_some(effects)
 }
 
+fn safe_scalar_read<'arena>(
+    expression: &Expression<'arena>,
+    types: ArgumentTypes<'_, 'arena>,
+) -> bool {
+    argument_value_is_safe(expression, types)
+        && types.get(expression).is_some_and(|ty| {
+            !ty.possibly_undefined()
+                && (ty.is_string() || ty.is_int() || ty.is_float() || ty.is_bool() || ty.is_null())
+        })
+}
+
 pub(super) const MESSENGER_ENVELOPE: &[u8] = b"Symfony\\Component\\Messenger\\Envelope";
 
 pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &MethodReference) -> bool {
@@ -1094,11 +1327,11 @@ pub(super) fn messenger_contract(metadata: &CodebaseMetadata, reference: &Method
         )
 }
 
-fn first_arguments<'arena>(
+fn first_arguments<'a, 'arena>(
     arguments: &ArgumentList<'arena>,
     version: PHPVersion,
     artifacts: &AnalysisArtifacts,
-    signatures: impl IntoIterator<Item = Option<Signature>>,
+    signatures: impl IntoIterator<Item = Option<&'a Signature>>,
 ) -> Vec<Option<ArgumentValue<'arena>>> {
     let types = ArgumentTypes::new(artifacts);
     let Some((prefix, shape)) = CallShape::known_arguments(arguments, version, types) else {
@@ -1107,7 +1340,7 @@ fn first_arguments<'arena>(
     signatures
         .into_iter()
         .map(|signature| {
-            let bound = shape.bind(&prefix, &signature?)?;
+            let bound = shape.bind(&prefix, signature?)?;
             if !discarded_arguments_are_safe(arguments, &bound.explicit, types) {
                 return None;
             }

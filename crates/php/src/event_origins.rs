@@ -758,6 +758,8 @@ impl EventOrigins {
                         ))
                         .or_default()
                         .insert(DispatchPath {
+                            sending: None,
+                            stamps: Default::default(),
                             wrapper: wrapper.name.clone(),
                             dispatch: wrapper.dispatch.clone(),
                             dispatcher: details.dispatcher.clone(),

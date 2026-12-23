@@ -49,6 +49,13 @@ pub(super) fn collect(
         _ => None,
     });
 
+    evidence.messenger_senders = senders.and_then(entries).map(|aliases| {
+        aliases
+            .into_iter()
+            .map(|(alias, reference)| (alias, sender_service(reference, ids).map(str::to_owned)))
+            .collect()
+    });
+
     for (records, export) in containers.into_iter().zip([CONTAINER, HIDDEN_CONTAINER]) {
         let mut facts = Collector::new(export, "compiled Messenger configuration", evidence);
         let mut recognized = false;
@@ -348,9 +355,8 @@ fn routes(
             let name = name.as_str().filter(|name| identifier(name));
             let target = name
                 .and_then(|name| sender_reference(senders?, name))
-                .and_then(reference_id)
-                .and_then(|id| resolve(id, ids))
-                .map(|(id, _)| Identity::new(Kind::Service, id));
+                .and_then(|reference| sender_service(reference, ids))
+                .map(|id| Identity::new(Kind::Service, id));
             if target.is_none() {
                 gap(
                     facts,
@@ -375,6 +381,10 @@ fn routes(
             );
         }
     }
+}
+
+fn sender_service<'a>(reference: &Value, ids: &Services<'a>) -> Option<&'a str> {
+    resolve(reference_id(reference)?, ids).map(|(id, _)| id)
 }
 
 fn sender_reference<'a>(table: &'a Value, name: &str) -> Option<&'a Value> {

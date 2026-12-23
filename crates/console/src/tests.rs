@@ -673,7 +673,8 @@ fn compiled_messenger_tables_keep_independent_evidence_across_container_views() 
                 "class": r"Symfony\Component\DependencyInjection\ServiceLocator",
                 "arguments": [{
                     "async": reference("transport.async"),
-                    "attribute": reference("transport.attribute")
+                    "attribute": reference("transport.attribute"),
+                    "override_only": reference("transport.failed")
                 }]
             }
         },
@@ -693,6 +694,21 @@ fn compiled_messenger_tables_keep_independent_evidence_across_container_views() 
         assert_eq!(
             wiring.messenger_buses,
             BTreeSet::from(["command.bus".to_owned()])
+        );
+        assert_eq!(
+            evidence
+                .messenger_senders
+                .as_ref()
+                .and_then(|table| table.get("override_only"))
+                .and_then(Option::as_deref),
+            Some("transport.failed")
+        );
+        assert!(
+            !evidence
+                .messenger_senders
+                .as_ref()
+                .unwrap()
+                .contains_key("missing")
         );
         let occurrences = |relation| {
             evidence
@@ -817,5 +833,18 @@ fn compiled_messenger_tables_keep_independent_evidence_across_container_views() 
             .coverage
             .iter()
             .all(|coverage| coverage.roots != ["compiled Messenger configuration"])
+    );
+    let mut sequential = hidden.clone();
+    sequential["definitions"][".senders"]["arguments"] =
+        json!([[reference("handler.alias"), reference("transport.async")]]);
+    let mut evidence = Evidence::default();
+    read_containers(&ordinary, &sequential, &mut evidence).unwrap();
+    assert_eq!(
+        evidence.messenger_senders.unwrap(),
+        [
+            ("0".to_owned(), Some(".handler".to_owned())),
+            ("1".to_owned(), Some("transport.async".to_owned()))
+        ]
+        .into()
     );
 }

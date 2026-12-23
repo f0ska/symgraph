@@ -4,13 +4,12 @@ Graph coverage is the current priority. The [component inventory](feasibility.md
 
 ## Next in priority order
 
-1. [ ] **Messenger stamps** — Account for visible transport overrides and received-message stamps when identifying possible senders and handlers.
-2. [ ] **Routing** — Link loaded route names and defaults to controller callables.
-3. [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
-4. [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
-5. [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
-6. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
-7. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
+1. [ ] **Routing** — Link loaded route names and defaults to controller callables.
+2. [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
+3. [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
+4. [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
+5. [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.
+6. [ ] **Security** — Map firewalls, authenticators and access rules, and identify candidate voters.
 
 ## Implemented
 
@@ -25,12 +24,17 @@ The [prototype specification](prototype.md) describes the supported queries and 
 - [x] **Messenger** — Connect message dispatches to bus-specific handler registrations and configured sender routes.
 - [x] **Messenger wrappers** — Trace possible origins through one PHP method that constructs or forwards a message.
 - [x] **Messenger envelopes** — Recover payloads from generic types and visible envelope operations.
+- [x] **Messenger stamps** — Interpret visible sender overrides and received transports for possible senders and handler origins.
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 
 ## Deferred investigations
+
+### Messenger
+
+- [ ] Trace middleware effects such as trusted redispatch and outbox forwarding.
 
 ### Performance
 

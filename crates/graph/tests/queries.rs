@@ -685,6 +685,19 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
     let mut registration = edge(&base, Relation::HandledBy, 3, &[&child], Some("command"));
     registration.details.handler_service = Some("handler".to_owned());
     registration.details.from_transport = Some("async".to_owned());
+    let mut another_registration = edge(&job, Relation::HandledBy, 77, &[&child], Some("command"));
+    another_registration.details.from_transport = Some("other".to_owned());
+    let mut stamped = edge(
+        &publisher,
+        Relation::DispatchesMessage,
+        20,
+        &[&job],
+        Some("command"),
+    );
+    stamped.details.stamps.received = StampEvidence::Present(Some("async".to_owned()));
+    stamped.details.stamps.transport_names =
+        StampEvidence::Present(Some(vec!["unused".to_owned()]));
+
     let sender_route = |source: &Identity, start| {
         let mut edge = edge(source, Relation::RoutedTo, start, &[], None);
         edge.details.transport = Some("unresolved_sender".to_owned());
@@ -698,13 +711,40 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         Some("command"),
     );
     wrapped.details.dispatch_path.push(DispatchPath {
+        stamps: Default::default(),
+        sending: None,
         wrapper: id(Kind::Method, "Publisher::wrapper"),
         dispatch: site(20),
         dispatcher: None,
     });
+    for (dispatch, override_stamp) in [
+        (
+            22,
+            StampEvidence::Present(Some(vec![
+                "unused".to_owned(),
+                "missing".to_owned(),
+                "unavailable".to_owned(),
+            ])),
+        ),
+        (23, StampEvidence::Present(Some(vec![]))),
+        (24, StampEvidence::Present(None)),
+        (25, StampEvidence::Possible),
+    ] {
+        let mut path = wrapped.details.dispatch_path[0].clone();
+        path.dispatch = site(dispatch);
+        path.stamps.transport_names = override_stamp;
+        wrapped.details.dispatch_path.push(path);
+    }
     let mut unknown = edge(&publisher, Relation::DispatchesMessage, 40, &[&job], None);
     unknown.details.dispatch_path = wrapped.details.dispatch_path.clone();
     let graph = Graph::new([Evidence {
+        messenger_senders: Some(
+            [
+                ("unused".to_owned(), Some("override.service".to_owned())),
+                ("unavailable".to_owned(), None),
+            ]
+            .into(),
+        ),
         message_hierarchies: [
             MessageHierarchy {
                 name: typed_job.name.clone(),
@@ -742,13 +782,7 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         }],
         occurrences: vec![
             edge(&publisher, Relation::Dispatches, 10, &[&event], None),
-            edge(
-                &publisher,
-                Relation::DispatchesMessage,
-                20,
-                &[&job],
-                Some("command"),
-            ),
+            stamped,
             wrapped,
             edge(
                 &publisher,
@@ -767,6 +801,7 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
             ),
             edge(&event, Relation::ListenedBy, 60, &[&parent], None),
             registration,
+            another_registration,
             edge(&job, Relation::HandledBy, 70, &[&other], Some("query")),
             route,
             sender_route(&namespace, 71),
@@ -821,15 +856,21 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
             .unwrap();
         assert_eq!(answer.total, 3);
         assert_eq!(answer.occurrences[0].locator, &site(location));
-        assert_eq!(answer.registrations.len(), if offset == 0 { 1 } else { 2 });
+        assert_eq!(answer.registrations.len(), [1, 2, 3][offset]);
         assert_eq!(answer.registrations[0].relation, relation);
-        assert_eq!(answer.incomplete_sources, [Producer::Php]);
+        assert_eq!(
+            answer.incomplete_sources,
+            [Producer::Php, Producer::Container]
+        );
     }
     let empty = graph
         .answer(Query::Origins, &parent.name, limit(1), 3, &[])
         .unwrap();
     assert!(empty.occurrences.is_empty() && empty.registrations.is_empty() && !empty.truncated);
-    assert_eq!(empty.incomplete_sources, [Producer::Php]);
+    assert_eq!(
+        empty.incomplete_sources,
+        [Producer::Php, Producer::Container]
+    );
     let other_origins = graph
         .answer(Query::Origins, &other.name, limit(1), 0, &[])
         .unwrap();
@@ -863,6 +904,42 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         )
         .unwrap();
     assert_eq!(incoming.total, 4);
+    assert_eq!(incoming.unresolved_count, 0);
+    assert_eq!(
+        incoming
+            .occurrences
+            .iter()
+            .find(|fact| fact.locator == &site(20))
+            .unwrap()
+            .details
+            .sending,
+        Some(DispatchSending::SkipReceived)
+    );
+    let wrapper = incoming
+        .occurrences
+        .iter()
+        .find(|fact| fact.locator == &site(25))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&wrapper.details.dispatch_path[1..])
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path["sending"].clone())
+            .collect::<Vec<_>>(),
+        [
+            serde_json::json!({"override_candidates": [
+                {"transport": "unused", "configured_service": "override.service"},
+                {"transport": "missing"},
+                {"transport": "unavailable"}
+            ]}),
+            serde_json::json!({"override_candidates": []}),
+            serde_json::json!("override_unknown"),
+            serde_json::json!("configured_routes_possible"),
+        ]
+    );
+
     for (subject, total) in [
         (r"message:App\Base", 4),
         (r"message:App\*", 4),
@@ -891,7 +968,10 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
             .iter()
             .all(|site| site.details.dispatch_path.is_empty())
     );
-    assert_eq!(incoming.incomplete_sources, [Producer::Php]);
+    assert_eq!(
+        incoming.incomplete_sources,
+        [Producer::Php, Producer::Container]
+    );
     assert!(matches!(
         graph.answer(
             Query::References,
@@ -911,7 +991,7 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
             &[],
         )
         .unwrap();
-    assert_eq!(dependencies.total, 5);
+    assert_eq!(dependencies.total, 6);
     assert_eq!(dependencies.incomplete_sources, [Producer::Container]);
     assert!(
         dependencies

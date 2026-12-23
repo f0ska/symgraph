@@ -27,7 +27,7 @@ return static function (ContainerConfigurator $container): void {
         'messenger' => [
             'default_bus' => 'command.bus',
             'buses' => ['command.bus' => [], 'query.bus' => []],
-            'transports' => ['async' => 'in-memory://'],
+            'transports' => ['async' => 'in-memory://', 'override_only' => 'in-memory://'],
             'routing' => [JobMessage::class => 'async'],
         ],
     ]);

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
@@ -65,7 +66,7 @@ pub struct Match<'a> {
     pub locator: &'a Locator,
     pub producer: Producer,
     #[serde(skip_serializing_if = "Details::is_empty")]
-    pub details: &'a Details,
+    pub details: Cow<'a, Details>,
     pub resolution: &'static str,
 }
 
@@ -99,6 +100,7 @@ pub struct Graph {
     coverage: Vec<CoverageSummary>,
     gap_scopes: BTreeSet<GapScope>,
     message_hierarchies: BTreeMap<String, MessageHierarchy>,
+    messenger_senders: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl Graph {
@@ -109,7 +111,21 @@ impl Graph {
         let mut inherited_methods = Vec::new();
 
         let mut message_hierarchies = Vec::new();
+        let mut messenger_senders = None;
         for source in sources {
+            if let Some(senders) = source.messenger_senders {
+                let known = messenger_senders.get_or_insert_with(BTreeMap::new);
+                for (alias, service) in senders {
+                    known
+                        .entry(alias)
+                        .and_modify(|previous| {
+                            if *previous != service {
+                                *previous = None;
+                            }
+                        })
+                        .or_insert(service);
+                }
+            }
             message_hierarchies.extend(source.message_hierarchies);
             nodes.extend(source.declarations);
             occurrences.extend(source.occurrences);
@@ -157,6 +173,13 @@ impl Graph {
             }
         }
         for occurrence in &mut occurrences {
+            if occurrence.relation == Relation::DispatchesMessage {
+                occurrence.details.sending =
+                    dispatch_sending(&occurrence.details.stamps, messenger_senders.as_ref());
+                for path in &mut occurrence.details.dispatch_path {
+                    path.sending = dispatch_sending(&path.stamps, messenger_senders.as_ref());
+                }
+            }
             occurrence.source = identities[&key(&occurrence.source)].identity.clone();
             for target in &mut occurrence.targets {
                 target.identity = identities[&key(&target.identity)].identity.clone();
@@ -292,6 +315,7 @@ impl Graph {
             inherited_methods: inherited_by_receiver,
             coverage,
             gap_scopes,
+            messenger_senders,
         }
     }
 
@@ -411,7 +435,7 @@ impl Graph {
         let subject = self.resolve_subject(query, subject)?;
         let matching = QueryMatching::new(self, query, subject);
         let selection = matching.select(argument_filters);
-        let incomplete_sources = matching.incomplete_sources(selection.alias_only);
+        let incomplete_sources = matching.incomplete_sources(&selection);
         let page = matching.page(&selection, limit, offset);
         Ok(Answer {
             query,
@@ -491,7 +515,7 @@ impl Graph {
             targets,
             locator: &occurrence.locator,
             producer: occurrence.producer,
-            details: &occurrence.details,
+            details: Cow::Borrowed(&occurrence.details),
             resolution: if occurrence.targets.is_empty() {
                 "unresolved"
             } else if occurrence
@@ -519,6 +543,52 @@ impl Graph {
             covered_roots,
             coverage: &self.coverage,
         }
+    }
+}
+
+fn dispatch_sending(
+    stamps: &DispatchStamps,
+    senders: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<DispatchSending> {
+    if matches!(stamps.received, StampEvidence::Present(_)) {
+        return Some(DispatchSending::SkipReceived);
+    }
+    match &stamps.transport_names {
+        StampEvidence::Absent if stamps.is_empty() => None,
+        StampEvidence::Absent | StampEvidence::Possible => {
+            Some(DispatchSending::ConfiguredRoutesPossible)
+        }
+        StampEvidence::Present(None) => Some(DispatchSending::OverrideUnknown),
+        StampEvidence::Present(Some(names)) => Some(DispatchSending::OverrideCandidates(
+            names
+                .iter()
+                .map(|name| SenderCandidate {
+                    transport: name.clone(),
+                    configured_service: senders
+                        .and_then(|table| table.get(name))
+                        .cloned()
+                        .flatten(),
+                })
+                .collect(),
+        )),
+    }
+}
+
+fn transport_eligible(stamps: &DispatchStamps, registration: &Occurrence) -> bool {
+    match (&stamps.received, &registration.details.from_transport) {
+        (StampEvidence::Present(Some(received)), Some(expected)) => received == expected,
+        _ => true,
+    }
+}
+
+fn dispatch_transport_eligible(dispatch: &Occurrence, registration: &Occurrence) -> bool {
+    let paths = &dispatch.details.dispatch_path;
+    if paths.is_empty() {
+        transport_eligible(&dispatch.details.stamps, registration)
+    } else {
+        paths
+            .iter()
+            .any(|path| transport_eligible(&path.stamps, registration))
     }
 }
 
@@ -598,21 +668,44 @@ impl<'a> QueryMatching<'a> {
         if query == Query::Origins {
             match occurrence.relation {
                 Relation::Dispatches => self.events.contains(&target.identity),
-                Relation::DispatchesMessage => {
-                    occurrence.details.bus.as_deref().is_some_and(|bus| {
-                        self.messages.iter().any(|(message, registered_bus)| {
-                            bus == *registered_bus
-                                && self
-                                    .graph
-                                    .message_matches(&target.identity.name, &message.name)
-                        })
-                    })
-                }
+                Relation::DispatchesMessage => self.registrations.iter().any(|registration| {
+                    self.registration_matches(occurrence, target, registration)
+                }),
                 _ => false,
             }
         } else {
             self.matches_subject(occurrence, target)
         }
+    }
+
+    fn registration_matches(
+        &self,
+        dispatch: &Occurrence,
+        target: &Target,
+        registration: &Occurrence,
+    ) -> bool {
+        match (dispatch.relation, registration.relation) {
+            (Relation::Dispatches, Relation::ListenedBy) => target.identity == registration.source,
+            (Relation::DispatchesMessage, Relation::HandledBy) => {
+                target.identity.kind == Kind::Message
+                    && registration.details.bus.is_some()
+                    && dispatch.details.bus == registration.details.bus
+                    && self
+                        .graph
+                        .message_matches(&target.identity.name, &registration.source.name)
+                    && dispatch_transport_eligible(dispatch, registration)
+            }
+            _ => false,
+        }
+    }
+
+    fn origin_path_matches(&self, occurrence: &Occurrence, path: &DispatchPath) -> bool {
+        occurrence.targets.iter().any(|target| {
+            self.registrations.iter().any(|registration| {
+                self.registration_matches(occurrence, target, registration)
+                    && transport_eligible(&path.stamps, registration)
+            })
+        })
     }
 
     fn select(&self, argument_filters: &[(usize, String)]) -> Selection<'a> {
@@ -712,46 +805,42 @@ impl<'a> QueryMatching<'a> {
     fn page(mut self, selection: &Selection<'a>, limit: NonZeroUsize, offset: usize) -> Page<'a> {
         let graph = self.graph;
         let query = self.query;
-        let matches: Vec<_> = selection
+        let page: Vec<_> = selection
             .occurrences
             .iter()
             .copied()
             .skip(offset)
             .take(limit.get())
+            .collect();
+        let matches = page
+            .iter()
             .map(|occurrence| {
-                graph.render_match(occurrence, |target| {
+                let mut item = graph.render_match(occurrence, |target| {
                     query == Query::Dependencies || self.matches_target(occurrence, target)
-                })
+                });
+                if query == Query::Origins && occurrence.relation == Relation::DispatchesMessage {
+                    let paths = &occurrence.details.dispatch_path;
+                    let eligible = |path: &DispatchPath| self.origin_path_matches(occurrence, path);
+                    if !paths.iter().all(eligible) {
+                        let paths = paths
+                            .iter()
+                            .filter(|path| eligible(path))
+                            .cloned()
+                            .collect();
+                        item.details.to_mut().dispatch_path = paths;
+                    }
+                }
+                item
             })
             .collect();
         let mut registrations = std::mem::take(&mut self.registrations);
         if !registrations.is_empty() {
-            let page_targets: BTreeSet<_> = matches
-                .iter()
-                .flat_map(|item| {
-                    item.targets
+            registrations.retain(|registration| {
+                page.iter().any(|occurrence| {
+                    occurrence
+                        .targets
                         .iter()
-                        .map(|target| (&target.target.identity, item.details.bus.as_deref()))
-                })
-                .collect();
-            registrations.retain(|item| {
-                let bus = match item.relation {
-                    Relation::HandledBy => {
-                        let Some(bus) = item.details.bus.as_deref() else {
-                            return false;
-                        };
-                        Some(bus)
-                    }
-                    _ => None,
-                };
-                page_targets.iter().any(|(target, target_bus)| {
-                    bus == *target_bus
-                        && if item.relation == Relation::HandledBy {
-                            target.kind == Kind::Message
-                                && graph.message_matches(&target.name, &item.source.name)
-                        } else {
-                            *target == &item.source
-                        }
+                        .any(|target| self.registration_matches(occurrence, target, registration))
                 })
             });
             registrations.sort_by_key(|item| {
@@ -777,7 +866,7 @@ impl<'a> QueryMatching<'a> {
         }
     }
 
-    fn incomplete_sources(&self, alias_only: bool) -> Vec<Producer> {
+    fn incomplete_sources(&self, selection: &Selection<'a>) -> Vec<Producer> {
         let Self {
             graph,
             query,
@@ -840,7 +929,7 @@ impl<'a> QueryMatching<'a> {
                                 subject.kind == Kind::Message
                             } else {
                                 subject.kind == Kind::Service
-                                    && !(alias_only
+                                    && !(selection.alias_only
                                         && scope.owner.is_none()
                                         && scope.relation == Some(Relation::Injects))
                             }
@@ -942,6 +1031,27 @@ impl<'a> QueryMatching<'a> {
             })
             .map(|scope| scope.producer)
             .collect::<BTreeSet<_>>();
+        let sender_gap = |sending: &Option<DispatchSending>| {
+            let Some(DispatchSending::OverrideCandidates(candidates)) = sending else {
+                return false;
+            };
+            candidates.iter().any(|candidate| {
+                candidate.configured_service.is_none()
+                    && graph
+                        .messenger_senders
+                        .as_ref()
+                        .is_none_or(|table| table.contains_key(&candidate.transport))
+            })
+        };
+        if selection.occurrences.iter().any(|occurrence| {
+            sender_gap(&occurrence.details.sending)
+                || occurrence.details.dispatch_path.iter().any(|path| {
+                    sender_gap(&path.sending)
+                        && (query != Query::Origins || self.origin_path_matches(occurrence, path))
+                })
+        }) {
+            incomplete_sources.insert(Producer::Container);
+        }
         let hierarchy_gap = match query {
             Query::References if subject.kind == Kind::Message => {
                 graph.occurrences.iter().any(|item| {
@@ -953,13 +1063,17 @@ impl<'a> QueryMatching<'a> {
             }
             Query::Origins => graph.occurrences.iter().any(|item| {
                 item.relation == Relation::DispatchesMessage
-                    && message_keys.iter().any(|(message, bus)| {
-                        item.details
-                            .bus
-                            .as_deref()
-                            .is_none_or(|known| known == *bus)
+                    && self.registrations.iter().any(|registration| {
+                        registration.relation == Relation::HandledBy
+                            && registration.details.bus.as_ref().is_some_and(|bus| {
+                                item.details.bus.as_ref().is_none_or(|known| known == bus)
+                            })
+                            && dispatch_transport_eligible(item, registration)
                             && item.targets.iter().any(|target| {
-                                graph.dispatch_match_uncertain(&target.identity.name, &message.1)
+                                graph.dispatch_match_uncertain(
+                                    &target.identity.name,
+                                    &registration.source.name,
+                                )
                             })
                     })
             }),

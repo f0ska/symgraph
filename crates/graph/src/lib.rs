@@ -109,8 +109,59 @@ pub struct Target {
     pub di_supported: bool,
 }
 
+/// Evidence for the last stamp of one stock Symfony stamp class.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StampEvidence<T> {
+    #[default]
+    Absent,
+    Possible,
+    Present(Option<T>),
+}
+
+impl<T> StampEvidence<T> {
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DispatchStamps {
+    #[serde(skip_serializing_if = "StampEvidence::is_absent")]
+    pub transport_names: StampEvidence<Vec<String>>,
+    #[serde(skip_serializing_if = "StampEvidence::is_absent")]
+    pub received: StampEvidence<String>,
+}
+
+impl DispatchStamps {
+    fn is_empty(&self) -> bool {
+        self.transport_names.is_absent() && self.received.is_absent()
+    }
+}
+
+/// Sender evidence under stock Messenger middleware and sender-locator behavior.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchSending {
+    SkipReceived,
+    ConfiguredRoutesPossible,
+    OverrideUnknown,
+    OverrideCandidates(Vec<SenderCandidate>),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct SenderCandidate {
+    pub transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_service: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DispatchPath {
+    #[serde(skip_serializing_if = "DispatchStamps::is_empty")]
+    pub stamps: DispatchStamps,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sending: Option<DispatchSending>,
     pub wrapper: Identity,
     pub dispatch: Locator,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +170,10 @@ pub struct DispatchPath {
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "DispatchStamps::is_empty")]
+    pub stamps: DispatchStamps,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sending: Option<DispatchSending>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,7 +200,9 @@ pub struct Details {
 
 impl Details {
     fn is_empty(&self) -> bool {
-        self.priority.is_none()
+        self.stamps.is_empty()
+            && self.sending.is_none()
+            && self.priority.is_none()
             && self.position.is_none()
             && self.dispatch_path.is_empty()
             && self.factory_method.is_none()
@@ -252,6 +309,8 @@ pub struct MessageHierarchy {
 
 #[derive(Default)]
 pub struct Evidence {
+    /// None means the stock locator table is unavailable. A key with no value has an unresolved service.
+    pub messenger_senders: Option<std::collections::BTreeMap<String, Option<String>>>,
     pub message_hierarchies: Vec<MessageHierarchy>,
     pub declarations: Vec<Declaration>,
     pub inherited_methods: Vec<InheritedMethod>,
