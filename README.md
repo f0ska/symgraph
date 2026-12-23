@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs and deprecated PHP in application code.
 
 ## Build and run
 
@@ -51,18 +51,22 @@ Use `origins` to find indexed PHP dispatch sites for a listener. Match each disp
 
 Use `message:<key>` with the exact, case-sensitive Messenger key. `references` finds direct PHP dispatches and possible paths through one PHP method wrapper across buses, including dispatches of types that match a configured parent, interface or wildcard key. `dependencies` shows configured handlers and sender routes. Use `origins` on a handler to find dispatches that match the registered message key on the confirmed bus. `callers` still shows only direct PHP calls. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
 
-## Check for broken links
+## Check the current files
 
-Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links.
+Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links and deprecated PHP.
 
 - Route names in PHP and Twig that are missing from the loaded routes
 - Listeners for workflows, places or transitions that are not configured
 - Listeners whose application event class is never constructed
+- PHP symbols, functions and syntax that Mago reports as deprecated
+
+The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The report states it in `php_version`.
 
 | Level | Action |
 | --- | --- |
 | `confirmed` | Treat it as an error. The exact name is absent from the dev exports under the [documented assumptions](docs/prototype.md#analyze-assumptions). |
 | `possible` | Search the code before acting on it. |
+| `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
 Before relying on an empty result, check that `status` is `complete` and read the `undecided` counts. Add `--diagnostics` to list undecided entries on stderr. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 

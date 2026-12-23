@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use project::{DEFAULT_CONSOLE, Selection};
 use protocol::{Operation, Output, Query};
 use serde_json::json;
+use symgraph_php::TargetVersion;
 
 mod application;
 mod client;
@@ -29,7 +30,7 @@ Use the same selection for every command.
   symgraph callers <callable>       Find direct PHP calls
   symgraph origins <callable>       Find dispatches for registered listeners and message handlers
 
-  symgraph analyze                  Check current files for broken links to Symfony configuration
+  symgraph analyze                  Check current files for broken links and deprecated PHP
 
 Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
 The 'event:<key>' subject selects the default dispatcher.
@@ -53,11 +54,14 @@ A filtered result excludes sites where a required positional string is unknown.
 
 Checks
   analyze reads current files in its own process and takes no subject or query options.
+  --php-version X.Y[.Z]  Analyze PHP for this version (default the newest that Mago knows)
   The route check covers PHP calls and the path and url functions in Twig templates.
   The workflow check covers application listeners of workflow.* events.
   The event class check covers application listeners of event classes that are never constructed.
+  The deprecation check covers deprecated PHP in application files.
   A confirmed finding names something absent from the dev exports.
   A possible finding needs a search before you act on it.
+  A deprecated finding works now and must change in a later PHP migration.
   The exit status is zero whenever a report is produced, with or without findings.
 
 The daemon starts on demand. Local edits do not refresh the graph.
@@ -76,7 +80,7 @@ enum Command {
         operation: Operation,
         standalone: bool,
     },
-    Analyze,
+    Analyze(TargetVersion),
     Rebuild,
     Stop,
 }
@@ -97,20 +101,30 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     let mut standalone = false;
     let mut project = None;
     let mut console = None;
+    let mut php_version = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let (option, inline) = arg.split_once('=').unwrap_or((&arg, ""));
-        if let Some(slot) = match option {
-            "--project" => Some(&mut project),
-            "--console" => Some(&mut console),
+        if let Some((slot, duplicate, missing)) = match option {
+            "--project" => Some((
+                &mut project,
+                "duplicate --project",
+                "missing or empty --project value",
+            )),
+            "--console" => Some((
+                &mut console,
+                "duplicate --console",
+                "missing or empty --console value",
+            )),
+            "--php-version" => Some((
+                &mut php_version,
+                "duplicate --php-version",
+                "missing or empty --php-version value",
+            )),
             _ => None,
         } {
             if slot.is_some() {
-                return Err(if option == "--project" {
-                    "duplicate --project"
-                } else {
-                    "duplicate --console"
-                });
+                return Err(duplicate);
             }
             let value = if arg == option {
                 args.next()
@@ -118,13 +132,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             } else {
                 Some(inline.to_owned())
             };
-            *slot = Some(value.filter(|value| !value.is_empty()).ok_or(
-                if option == "--project" {
-                    "missing or empty --project value"
-                } else {
-                    "missing or empty --console value"
-                },
-            )?);
+            *slot = Some(value.filter(|value| !value.is_empty()).ok_or(missing)?);
             continue;
         }
         let filter = if arg == "--arg" {
@@ -200,21 +208,29 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         }
         None => DEFAULT_CONSOLE.map(str::to_owned).into(),
     };
+    let target = php_version
+        .as_deref()
+        .map(str::parse::<TargetVersion>)
+        .transpose()
+        .map_err(|()| "--php-version must be X.Y or X.Y.Z")?;
     let command = match operands
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["analyze"] => Some(Command::Analyze),
+        ["analyze"] => Some(Command::Analyze(target.unwrap_or_default())),
         ["analyze", ..] => return Err("analyze does not accept a subject"),
         ["rebuild"] => Some(Command::Rebuild),
         ["daemon", "stop"] => Some(Command::Stop),
         _ => None,
     };
+    if target.is_some() && !matches!(command, Some(Command::Analyze(_))) {
+        return Err("--php-version is only accepted by analyze");
+    }
     if let Some(command) = command {
         if limit.is_some() || offset.is_some() || standalone || !argument_filters.is_empty() {
-            return Err(if matches!(command, Command::Analyze) {
+            return Err(if matches!(command, Command::Analyze(_)) {
                 "analyze does not accept query options"
             } else {
                 "control commands do not accept query options"
@@ -229,7 +245,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph analyze [--diagnostics] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
+            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -350,7 +366,7 @@ fn run(start: Instant) -> Result<(), String> {
                     ),
                 },
             },
-            Command::Analyze => run_analysis(&selection, diagnostics),
+            Command::Analyze(target) => run_analysis(&selection, target, diagnostics),
             Command::Rebuild => match client::execute(&selection, Operation::Rebuild)? {
                 client::Execution::TreeUnavailable => Err("committed Git tree unavailable".into()),
                 client::Execution::Daemon(response, reason) => present(
@@ -409,9 +425,13 @@ fn run_standalone(
     )
 }
 
-fn run_analysis(selection: &Selection, diagnostics: bool) -> Result<(), String> {
+fn run_analysis(
+    selection: &Selection,
+    target: TargetVersion,
+    diagnostics: bool,
+) -> Result<(), String> {
     let mut timings = Vec::new();
-    let output = match application::analyze(selection, &mut timings) {
+    let output = match application::analyze(selection, target, &mut timings) {
         Ok(result) => Output::Query {
             stdout: result.stdout,
             diagnostics: result.diagnostics.filter(|_| diagnostics),

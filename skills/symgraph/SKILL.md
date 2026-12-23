@@ -6,6 +6,7 @@ description: >-
   Find event dispatch sites with symgraph references event:KEY.
   Find possible dispatch sites for a listener or handler with symgraph origins CALLABLE.
   Check edited code for route names that are not loaded and listeners of unconfigured workflows or never constructed event classes with symgraph analyze.
+  Find deprecated PHP in application code with symgraph analyze.
 ---
 
 # SymGraph
@@ -87,6 +88,9 @@ description: >-
 - The route check covers names passed in Twig templates to the functions `path` and `url`.
 - The workflow check covers application listeners registered for `workflow.*` events on every exported dispatcher.
 - The event class check covers application listeners whose first parameter is an application class.
+- The deprecation check covers deprecated symbols, functions and syntax in application PHP.
+- `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
+- Another target PHP version → add `--php-version X.Y`.
 - PHP type errors, missing templates and other Twig errors → use the project's own tools.
 
 ### How do I act on an analyze report?
@@ -99,6 +103,10 @@ description: >-
 - `level: possible` → read `doubt` and search the code before acting on the finding.
 - `event_class_not_constructed` → search for the class in `subject`, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
 - `event_class_not_constructed` and the search finds no construction → report the listener as probably unused.
+- `level: deprecated` → the code works now and must change in a later PHP migration.
+- `level: deprecated` in code that you wrote or changed → replace the deprecated use.
+- `level: deprecated` elsewhere → leave the code and mention the finding.
+- `level: deprecated` → read `message` for the deprecated symbol. The finding has no `subject`.
 - `event_class_unknown` in `undecided` → the first listener parameter has no single class type. This includes listeners without parameters.
 - `status: unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
 - `status: complete` → the configuration was read.
@@ -106,6 +114,7 @@ description: >-
 - `undecided` → count of references, registrations or inputs that the check could not read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
 - `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
+- No `deprecations` finding → do not claim that the code has no deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
 - Exit status zero → a report was produced, with or without findings.
 - Number of findings → read `total`.

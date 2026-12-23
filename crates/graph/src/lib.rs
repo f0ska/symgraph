@@ -365,6 +365,8 @@ pub struct Evidence {
     pub first_parameter_classes: std::collections::BTreeMap<Identity, Identity>,
     /// The classes that `new` expressions in application PHP construct.
     pub constructed_classes: std::collections::BTreeSet<Identity>,
+    /// Deprecated uses in application PHP. Only extraction for `analyze` collects them.
+    pub deprecations: std::collections::BTreeSet<Deprecation>,
 }
 
 impl Evidence {

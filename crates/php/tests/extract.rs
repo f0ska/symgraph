@@ -1,5 +1,7 @@
 #[path = "extract/construction.rs"]
 mod construction;
+#[path = "extract/deprecations.rs"]
+mod deprecations;
 #[path = "extract/event_dispatcher.rs"]
 mod event_dispatcher;
 #[path = "extract/messenger.rs"]

@@ -243,16 +243,26 @@ pub(crate) fn extract_file<'arena>(
     }
 }
 
+/// The innermost declaration around a range, or its file.
+pub(crate) fn enclosing(
+    scopes: &[(Span, Span, Identity)],
+    location: &SourceLocation,
+    start: u32,
+    end: u32,
+) -> Identity {
+    scopes
+        .iter()
+        .filter(|(span, _, _)| span.start.offset <= start && end <= span.end.offset)
+        .min_by_key(|(span, _, identity)| (span.length(), identity))
+        .map_or_else(
+            || Identity::new(Kind::File, location.path.as_str()),
+            |(_, _, identity)| identity.clone(),
+        )
+}
+
 impl FileFacts<'_, '_> {
     fn enclosing(&self, start: u32, end: u32) -> Identity {
-        self.scopes
-            .iter()
-            .filter(|(span, _, _)| span.start.offset <= start && end <= span.end.offset)
-            .min_by_key(|(span, _, identity)| (span.length(), identity))
-            .map_or_else(
-                || Identity::new(Kind::File, self.location.path.as_str()),
-                |(_, _, identity)| identity.clone(),
-            )
+        enclosing(self.scopes, self.location, start, end)
     }
 
     fn record(

@@ -138,27 +138,34 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration. It accepts `--project`, `--console` and `--diagnostics`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, and reports deprecated PHP. It accepts `--project`, `--console`, `--diagnostics` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+
+### PHP version
+
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect no deprecations.
+
+The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
 ### Report
 
-Stdout is one JSON object with `environment`, `findings`, `total` and `checks`.
+Stdout is one JSON object with `environment`, `php_version`, `findings`, `total` and `checks`. `php_version` is the target version in the form `8.6.0`.
 
 | Field | Meaning |
 |---|---|
-| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site or listener registration. |
+| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site or listener registration. Deprecations with the same locator, reason and message are one finding. |
 | `findings[].check`, `reason` | The check and what it found. |
-| `findings[].level` | `confirmed` or `possible`. |
+| `findings[].level` | `confirmed`, `possible` or `deprecated`. |
 | `findings[].doubt` | For a `possible` finding, a fixed code that says why it can be wrong. |
-| `findings[].subject` | The missing route, the event key of a workflow registration, or the event class that is never constructed. An event on an additional dispatcher names its `dispatcher`. |
+| `findings[].message` | For a deprecation, the unchanged message from Mago. Only this text names the symbol. |
+| `findings[].subject` | Absent for a deprecation. Otherwise the missing route, the event key of a workflow registration, or the event class that is never constructed. An event on an additional dispatcher names its `dispatcher`. |
 | `findings[].source`, `locator` | The enclosing PHP symbol or file and the reference site, or the registered callable and its declaration. When only its class is declared in application PHP, `locator` is that class. A Twig locator has the kind `twig`, the project-relative `path` and the one-based `line`. |
 | `findings[].registration` | For a listener, the Console locator of its registration. A callable without a usable name, such as an anonymous closure, has no `source`, and its `locator` is the same Console locator. |
 | `total` | The number of findings at each level. |
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
-| `checks[].examined` | References and registrations compared with the configuration. |
+| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the application PHP files analyzed. |
 | `checks[].undecided` | References, registrations and inputs that could not be checked, counted by reason and separately from `examined`. |
 
-A `confirmed` finding means that the exact name is absent from the stock Symfony export under the [assumptions](#analyze-assumptions) below. A `possible` finding needs a search before anyone acts on it. An undecided entry is never a finding.
+A `confirmed` finding means that the exact name is absent from the stock Symfony export under the [assumptions](#analyze-assumptions) below. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
 Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread Twig templates count only in the route check.
 
@@ -252,6 +259,29 @@ The check covers registrations on the default and every exported additional disp
 - PHP outside the Composer autoload paths
 
 A registered callable whose first parameter has no single native class type is undecided with the reason `event_class_unknown`. This includes a callable without parameters.
+
+### Deprecations
+
+The check `deprecations` reports deprecated uses that Mago finds in application PHP. Every finding is `deprecated`, and its `reason` is the Mago code.
+
+| Source | Reported uses |
+|---|---|
+| Mago analyzer, every `deprecated-*` code and `implicit-float-to-int-cast` where PHP deprecates it | Classes, class constants, constants, properties, traits, functions, methods and closures marked `@deprecated` or `#[Deprecated]`, internal functions and methods that PHP deprecates, and language features such as incrementing a non-numeric string or using a float with a fraction as an array key |
+| Mago linter, every rule of its deprecation category that the target version enables | Syntax such as an implicitly nullable parameter, the casts `(integer)` and `(boolean)`, backticks and a semicolon after `case` |
+
+Both tools see a semicolon after `case`. It is one finding with the linter code `deprecated-switch-semicolon`.
+
+A Mago suppression comment removes its finding. Use `@mago-ignore` or `@mago-expect` with `analysis:<code>` for an analyzer code and `lint:<code>` for a linter code.
+
+An empty result does not prove that no deprecation exists.
+
+- Mago reports no call whose target it cannot infer.
+- In code that Mago treats as unreachable, only the linter reports deprecations.
+- Inside a function or class that is itself deprecated, Mago reports few uses of other deprecated symbols.
+- Mago does not know every PHP deprecation.
+- Deprecations of the container, Twig and the runtime are not checked.
+
+The target version affects only syntax and language features. Symbols marked as deprecated are reported at every version, and so are internal functions that a later version deprecates. Code behind a `PHP_VERSION_ID` guard is reported too.
 
 ### Analyze assumptions
 

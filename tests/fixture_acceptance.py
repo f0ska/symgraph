@@ -501,9 +501,9 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stderr, b"")
         report = json.loads(run.stdout)
-        self.assertEqual(set(report), {"environment", "findings", "total", "checks"})
+        self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks"})
         self.assertEqual(report["environment"], "dev")
-        self.assertEqual(report["total"], {"confirmed": 9, "possible": 2})
+        self.assertEqual(report["total"], {"confirmed": 9, "possible": 2, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
         php, twig = findings[:2], findings[2:]
         self.assertEqual(
@@ -537,13 +537,15 @@ class Acceptance(unittest.TestCase):
         }, {
             "check": "event_classes", "status": "complete", "examined": 3,
             "undecided": [{"reason": "event_class_unknown", "count": 10}],
+        }, {
+            "check": "deprecations", "status": "complete", "examined": 16, "undecided": [],
         }])
 
         diagnosed = self.analyze("--diagnostics")
         self.assertEqual(diagnosed.returncode, 0, diagnosed.stderr)
         self.assertEqual(diagnosed.stdout, run.stdout)
         lines = diagnosed.stderr.decode().splitlines()
-        routes, workflows, events = json.loads(next(line.removeprefix("diagnostics ") for line in lines
+        routes, workflows, events, _ = json.loads(next(line.removeprefix("diagnostics ") for line in lines
                                             if line.startswith("diagnostics ")))["checks"]
         undecided, template = routes["undecided"]
         listener, = workflows["undecided"]
@@ -649,6 +651,10 @@ class Acceptance(unittest.TestCase):
             (("--offset=1",), "query options"),
             (("--arg=0=value",), "query options"),
             ((SAVE,), "does not accept a subject"),
+            (("--php-version=",), "empty --php-version"),
+            (("--php-version", "8.5", "--php-version=8.4"), "duplicate --php-version"),
+            *(((f"--php-version={version}",), "must be x.y or x.y.z")
+              for version in ("8", "8.x", "8.+5", "8.256", "8.5.0.1")),
         ):
             with self.subTest(arguments=arguments), TemporaryDirectory() as directory:
                 self.expect_failure(self.analyze(*arguments, cwd=directory), diagnostic)
@@ -1012,6 +1018,16 @@ if ($argv[1] === 'debug:router') {
         finding, = report()["findings"]
         self.assertEqual((finding["subject"]["name"], finding["locator"]["line"]), ("gone", 3))
 
+        links.write_text("<?php function count_up(mixed $value) { return (integer) $value; }")
+        for options, version, levels in (
+            ((), "8.6.0", ["deprecated"]),
+            (("--php-version", "8.5"), "8.5.0", ["deprecated"]),
+            (("--php-version=8.4.1",), "8.4.1", []),
+        ):
+            current = json.loads(self.success(self.cli("analyze", *options)))
+            self.assertEqual([finding["level"] for finding in current["findings"]], levels)
+            self.assertEqual(current["php_version"], version)
+
         # An unfinished edit hides references without failing the command.
         links.write_text("<?php function link( {")
         current = report()
@@ -1179,6 +1195,9 @@ require 'bin/console';
                 self.assertIn(error, result.stderr)
         result = self.cli("daemon", "stop", "--standalone", "--project=missing")
         self.assertIn(b"query options", result.stderr)
+        for command in (("callers", SAVE), ("rebuild",), ("daemon", "stop")):
+            result = self.cli(*command, "--php-version=8.5", "--project=missing")
+            self.assertIn(b"only accepted by analyze", result.stderr)
 
     def test_concurrent_start_and_stale_socket(self):
         with ThreadPoolExecutor(max_workers=4) as pool:

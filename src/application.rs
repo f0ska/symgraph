@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use symgraph_graph::{Evidence, Gap, Graph, LookupError, Producer, SourceFailure};
+use symgraph_php::TargetVersion;
 
 use crate::project::Selection;
 
@@ -42,7 +43,11 @@ pub(crate) fn build(selection: &Selection, timings: &mut Timings) -> Result<Grap
 }
 
 /// Reads the current files and configuration once and checks them against each other.
-pub(crate) fn analyze(selection: &Selection, timings: &mut Timings) -> Result<QueryResult, String> {
+pub(crate) fn analyze(
+    selection: &Selection,
+    target: TargetVersion,
+    timings: &mut Timings,
+) -> Result<QueryResult, String> {
     let console: Evidence = phase(timings, "console", || {
         symgraph_console::extract(&selection.root, &selection.console)
     })
@@ -72,10 +77,12 @@ pub(crate) fn analyze(selection: &Selection, timings: &mut Timings) -> Result<Qu
             },
         }
     });
-    let php =
-        phase(timings, "php", || symgraph_php::extract(&selection.root)).map_err(source_failure)?;
+    let php = phase(timings, "php", || {
+        symgraph_php::extract_for_analysis(&selection.root, target)
+    })
+    .map_err(source_failure)?;
     let report = phase(timings, "checks", || {
-        symgraph_graph::analyze(&[php, twig, console], routes)
+        symgraph_graph::analyze(&[php, twig, console], routes, target.to_string())
     });
     let mut stdout = serde_json::to_string(&report).map_err(|_| "cannot serialize report")?;
     stdout.push('\n');

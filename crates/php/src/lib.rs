@@ -1,4 +1,5 @@
 mod arguments;
+mod deprecations;
 mod di;
 mod event_origins;
 mod facts;
@@ -8,6 +9,7 @@ mod method_references;
 mod resolution;
 mod routes;
 mod syntax;
+mod target_version;
 mod value_origins;
 
 use std::collections::BTreeMap;
@@ -26,10 +28,11 @@ use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_span::Span;
 use mago_syntax::parser::parse_file;
-use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
+use symgraph_graph::{Coverage, Deprecation, Evidence, Gap, Locator, Producer, SourceFailure};
 
 pub use inputs::vendor_paths;
 use method_references::MethodReferences;
+pub use target_version::TargetVersion;
 
 pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
     extract_with_wiring(root, &Default::default())
@@ -38,6 +41,20 @@ pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
 pub fn extract_with_wiring(
     root: &Path,
     wiring: &symgraph_graph::ConstructorWiring,
+) -> Result<Evidence, SourceFailure> {
+    extract_at(root, wiring, None)
+}
+
+/// Extracts the evidence of [`extract`] for `target` instead of the project version and adds
+/// the deprecated uses at that version.
+pub fn extract_for_analysis(root: &Path, target: TargetVersion) -> Result<Evidence, SourceFailure> {
+    extract_at(root, &Default::default(), Some(target))
+}
+
+fn extract_at(
+    root: &Path,
+    wiring: &symgraph_graph::ConstructorWiring,
+    target: Option<TargetVersion>,
 ) -> Result<Evidence, SourceFailure> {
     let root = root
         .canonicalize()
@@ -50,12 +67,18 @@ pub fn extract_with_wiring(
     };
     let sources =
         inputs::discover(&root, &mut coverage).map_err(|_| failure("php_discovery_failed"))?;
-    let version = sources
-        .manifest
-        .pointer("/config/platform/php")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|version| version.parse().ok())
-        .unwrap_or(PHPVersion::PHP85);
+    let version = target.map_or_else(
+        || {
+            sources
+                .manifest
+                .pointer("/config/platform/php")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|version| version.parse().ok())
+                .unwrap_or(PHPVersion::PHP85)
+        },
+        |target| target.0,
+    );
+    let deprecations = target.map(|target| deprecations::Deprecations::new(target.0));
     let Prelude {
         mut metadata,
         mut symbol_references,
@@ -166,6 +189,20 @@ pub fn extract_with_wiring(
         let artifacts = analyzer
             .analyze_with_artifacts(program, &mut result)
             .map_err(|_| failure("php_analysis_failed"))?;
+        if let Some(deprecations) = &deprecations {
+            for issue in deprecations.issues(&arena, &file, program, &names, &result) {
+                debug_assert_eq!(issue.span.file_id, file.id);
+                let location = &locations[&file.id];
+                let scopes = scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default();
+                let (start, end) = (issue.span.start.offset, issue.span.end.offset);
+                evidence.deprecations.insert(Deprecation {
+                    locator: location.span_locator(issue.span),
+                    code: issue.code,
+                    message: issue.message,
+                    source: facts::enclosing(scopes, location, start, end),
+                });
+            }
+        }
         let editor = artifacts
             .editor_data(&file.contents, &metadata)
             .unwrap_or_default();

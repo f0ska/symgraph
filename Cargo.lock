@@ -394,6 +394,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "indoc"
+version = "2.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -548,6 +557,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8805ca3491d0674d9f1e399e466b897bdc0be06d21144a3fa305a3a12088658"
 
 [[package]]
+name = "mago-casing"
+version = "1.68.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9ba6d5ffc927046a5200a68bb25a04622f0fb405a0e05234dcb33698a84440a"
+
+[[package]]
 name = "mago-codex"
 version = "1.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -637,6 +652,37 @@ dependencies = [
  "mago-span",
  "mago-syntax",
  "memchr",
+]
+
+[[package]]
+name = "mago-linter"
+version = "1.68.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a5eca719e61b8dee3911f9ffc7fd710a67ad0d032a518ea7640f62eace1ac5f"
+dependencies = [
+ "foldhash",
+ "indoc",
+ "mago-allocator",
+ "mago-bytes",
+ "mago-casing",
+ "mago-collector",
+ "mago-database",
+ "mago-extension",
+ "mago-names",
+ "mago-php-version",
+ "mago-phpdoc-syntax",
+ "mago-reporting",
+ "mago-span",
+ "mago-syntax",
+ "mago-syntax-core",
+ "mago-text-edit",
+ "mago-word",
+ "memchr",
+ "ordered-float",
+ "regex",
+ "schemars",
+ "strum 0.28.0",
+ "tracing",
 ]
 
 [[package]]
@@ -1389,6 +1435,7 @@ dependencies = [
  "mago-analyzer",
  "mago-codex",
  "mago-database",
+ "mago-linter",
  "mago-names",
  "mago-php-version",
  "mago-prelude",

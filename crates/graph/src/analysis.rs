@@ -1,5 +1,6 @@
 //! Checks that compare references in application code with loaded configuration.
 
+mod deprecations;
 mod events;
 mod listeners;
 mod workflows;
@@ -10,6 +11,7 @@ use serde::Serialize;
 
 use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure};
 
+pub use deprecations::Deprecation;
 pub use workflows::Workflow;
 
 const UNDECIDED_SAMPLE_LIMIT: usize = 50;
@@ -30,6 +32,8 @@ pub enum Level {
     Confirmed,
     /// The finding needs a search before anyone acts on it.
     Possible,
+    /// The code works now and must change in a later PHP migration.
+    Deprecated,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -47,7 +51,11 @@ pub struct Finding {
     /// Why a possible finding can be wrong.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doubt: Option<&'static str>,
-    pub subject: Identity,
+    /// What Mago says about a deprecated use. Only this text names the symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Identity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Identity>,
     /// The PHP or Twig site, or the registration when no PHP site is known.
@@ -61,6 +69,7 @@ pub struct Finding {
 pub struct Totals {
     pub confirmed: usize,
     pub possible: usize,
+    pub deprecated: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,7 +82,8 @@ pub struct UndecidedCount {
 pub struct Check {
     pub check: &'static str,
     pub status: Status,
-    /// References and registrations compared with the configuration. Undecided entries are counted separately.
+    /// References and registrations compared with the configuration, or analyzed PHP files.
+    /// Undecided entries are counted separately.
     pub examined: usize,
     pub undecided: Vec<UndecidedCount>,
 }
@@ -107,6 +117,8 @@ pub struct ReportDiagnostics {
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub environment: &'static str,
+    /// The PHP version that the application PHP was analyzed for.
+    pub php_version: String,
     pub findings: Vec<Finding>,
     pub total: Totals,
     pub checks: Vec<Check>,
@@ -115,9 +127,14 @@ pub struct Report {
 }
 
 /// Runs every check. Configuration that cannot be read makes only its own check unavailable.
-pub fn analyze(evidence: &[Evidence], routes: Result<BTreeSet<String>, SourceFailure>) -> Report {
+pub fn analyze(
+    evidence: &[Evidence],
+    routes: Result<BTreeSet<String>, SourceFailure>,
+    php_version: String,
+) -> Report {
     let mut report = Report {
         environment: ENVIRONMENT,
+        php_version,
         findings: Vec::new(),
         total: Totals::default(),
         checks: Vec::new(),
@@ -134,11 +151,13 @@ pub fn analyze(evidence: &[Evidence], routes: Result<BTreeSet<String>, SourceFai
         .collect();
     check_routes(evidence, routes, unread.clone(), &mut report);
     workflows::check(evidence, unread.clone(), &mut report);
-    events::check(evidence, unread, &mut report);
+    events::check(evidence, unread.clone(), &mut report);
+    deprecations::check(evidence, unread, &mut report);
     for finding in &report.findings {
         match finding.level {
             Level::Confirmed => report.total.confirmed += 1,
             Level::Possible => report.total.possible += 1,
+            Level::Deprecated => report.total.deprecated += 1,
         }
     }
     report
@@ -187,7 +206,8 @@ fn check_routes(
                         reason: "route_not_loaded",
                         level: Level::Confirmed,
                         doubt: None,
-                        subject: Identity::new(Kind::Route, name),
+                        message: None,
+                        subject: Some(Identity::new(Kind::Route, name)),
                         source: Some(reference.source.clone()),
                         locator: reference.locator.clone(),
                         registration: None,

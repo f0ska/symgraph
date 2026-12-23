@@ -1,17 +1,18 @@
 # SymGraph backlog
 
-Checks that find broken links between PHP and Symfony configuration are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
+Checks that find broken links between PHP and Symfony configuration and deprecated PHP are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
 
 ## Next in priority order
 
-Maintain the checks of the [`analyze` command](prototype.md#analyze). PHP type errors remain the responsibility of Mago. Each finding has one of two levels.
+Maintain the checks of the [`analyze` command](prototype.md#analyze). PHP type errors remain the responsibility of Mago. Each finding has one of three levels.
 
 - `confirmed` means that the exact route, workflow, place or transition name is absent from the stock Symfony exports under the [documented assumptions](prototype.md#analyze-assumptions). It can be wrong in an atypical application.
 - `possible` means that an agent must check the finding by search first. Every event class finding has this level.
+- `deprecated` means that the code works now and must change in a later PHP migration. Every deprecation finding has this level.
 
 Add an exception for a case under these assumptions only after a real false finding.
 
-The planned route, workflow and event class checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) found no false finding, so no exception was added. No further check has a priority yet.
+The planned route, workflow, event class and deprecation checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
 
 ## Implemented
 
@@ -22,6 +23,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
 - [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
+- [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
@@ -80,7 +82,7 @@ In trials on a representative application, agents without SymGraph answered 12 o
 
 Prioritize upgrade risks. Combine PHP and Twig analysis with Symfony configuration and graph evidence. Exclude formatting, style checks and team conventions.
 
-- [ ] Trace deprecated PHP symbols, Symfony services and aliases, configuration options and Twig functions, filters and tags to application code. Distinguish direct uses from potential exposure through wrappers.
+- [ ] Trace deprecated Symfony services and aliases, configuration options and Twig functions, filters and tags to application code. The [deprecation check](prototype.md#deprecations) covers PHP symbols and syntax. Distinguish direct uses from potential exposure through wrappers.
 - [ ] Report the affected package, deprecation version, removal version and replacement when supported by evidence. Keep unknown versions explicit. Evaluate filtering by package and target version.
 - [ ] Distinguish static findings from deprecations observed at runtime. Preserve source locations and coverage limits when grouping duplicate reports.
 - [ ] Detect broken service references, incompatible arguments, invalid listener or handler registrations, and missing templates or Twig callables. Require sufficient coverage before reporting a missing dependency as an error.

@@ -18,6 +18,15 @@ fn reference(line: u32, name: Result<&str, &'static str>) -> RouteReference {
     }
 }
 
+fn deprecation(line: u32, message: &str) -> Deprecation {
+    Deprecation {
+        locator: site(line),
+        code: "deprecated-method",
+        message: message.to_owned(),
+        source: Identity::new(Kind::Method, "Example::run"),
+    }
+}
+
 fn evidence() -> [Evidence; 2] {
     let php = Evidence {
         route_references: vec![
@@ -62,7 +71,16 @@ fn evidence() -> [Evidence; 2] {
 
 #[test]
 fn route_report_separates_findings_from_undecided_references() {
-    let report = analyze(&evidence(), Ok(["home".to_owned()].into()));
+    let mut evidence = evidence();
+    evidence[0].application_files = ["src/Example.php".to_owned()].into();
+    evidence[0].deprecations = [
+        deprecation(6, "Call to deprecated method: `Api::old`."),
+        deprecation(5, "Call to deprecated method: `Api::older`."),
+        deprecation(5, "Call to deprecated method: `Api::old`."),
+        deprecation(5, "Call to deprecated method: `Api::old`."),
+    ]
+    .into();
+    let report = analyze(&evidence, Ok(["home".to_owned()].into()), "8.6.0".into());
     let finding = |line: u32| {
         json!({
             "check": "routes",
@@ -73,10 +91,21 @@ fn route_report_separates_findings_from_undecided_references() {
             "locator": {"kind": "php", "path": "src/Example.php", "start": line * 10, "end": line * 10 + 1, "line": line},
         })
     };
+    let deprecated = |line: u32, method: &str| {
+        json!({
+            "check": "deprecations",
+            "reason": "deprecated-method",
+            "level": "deprecated",
+            "message": format!("Call to deprecated method: `Api::{method}`."),
+            "source": {"kind": "method", "name": "Example::run"},
+            "locator": site(line),
+        })
+    };
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
         json!({
             "environment": "dev",
+            "php_version": "8.6.0",
             "findings": [finding(3), finding(9), {
                 "check": "routes",
                 "reason": "route_not_loaded",
@@ -84,8 +113,8 @@ fn route_report_separates_findings_from_undecided_references() {
                 "subject": {"kind": "route", "name": "missing"},
                 "source": {"kind": "file", "name": "templates/a.html.twig"},
                 "locator": {"kind": "twig", "path": "templates/a.html.twig", "line": 1},
-            }],
-            "total": {"confirmed": 3, "possible": 0},
+            }, deprecated(5, "old"), deprecated(5, "older"), deprecated(6, "old")],
+            "total": {"confirmed": 3, "possible": 0, "deprecated": 3},
             "checks": [{
                 "check": "routes",
                 "status": "complete",
@@ -105,6 +134,11 @@ fn route_report_separates_findings_from_undecided_references() {
                 "status": "complete",
                 "examined": 0,
                 "undecided": [{"reason": "php_parse_error", "count": 1}],
+            }, {
+                "check": "deprecations",
+                "status": "complete",
+                "examined": 1,
+                "undecided": [{"reason": "php_parse_error", "count": 1}],
             }],
         })
     );
@@ -122,6 +156,7 @@ fn failed_route_export_leaves_only_undecided_evidence() {
             producer: Producer::Router,
             reason: "Console command failed",
         }),
+        "8.6.0".into(),
     );
     assert!(report.findings.is_empty());
     let check = &report.checks[0];
@@ -267,6 +302,7 @@ fn workflow_event_keys_are_compared_with_configured_names() {
                 Some(Identity::new(Kind::Function, "App\\handle")),
             )]),
             Ok(Default::default()),
+            "8.6.0".into(),
         );
         let check = &report.checks[1];
         assert_eq!(check.examined, usize::from(expected.is_ok()), "{event}");
@@ -302,7 +338,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
         ),
         (Identity::event("workflow.order.changed", None), None),
     ]);
-    let report = analyze(&evidence, Ok(Default::default()));
+    let report = analyze(&evidence, Ok(Default::default()), "8.6.0".into());
     let finding = |mut value: serde_json::Value, position: usize| {
         value["check"] = json!("workflows");
         value["reason"] = json!("workflow_not_configured");
@@ -352,7 +388,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
         producer: Producer::Container,
         reason: "unsupported workflow definition",
     });
-    let report = analyze(&evidence, Ok(Default::default()));
+    let report = analyze(&evidence, Ok(Default::default()), "8.6.0".into());
     assert!(report.findings.is_empty());
     assert_eq!(report.checks[0].status, Status::Complete);
     let check = &report.checks[1];
@@ -464,7 +500,7 @@ fn event_classes_are_compared_with_constructed_classes() {
         occurrences: listeners(&registrations),
         ..Evidence::default()
     };
-    let report = analyze(&[php, dev], Ok(Default::default()));
+    let report = analyze(&[php, dev], Ok(Default::default()), "8.6.0".into());
 
     let finding = |kind: &str, source: &str, event: &str, line, position: usize| {
         json!({
