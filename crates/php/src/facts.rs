@@ -11,9 +11,9 @@ use mago_syntax::walker::MutWalker;
 use symgraph_graph::*;
 
 use crate::{
+    SourceLocation,
     arguments::{Signature, call_strings, syntax_signature},
     event_origins::{self, EventOrigins},
-    locator,
     messenger::MessengerOrigins,
     method_references::MethodReferences,
     resolution::{function_candidates, is_private_method, method_overrides},
@@ -23,15 +23,15 @@ pub(crate) type Scopes = BTreeMap<FileId, Vec<(Span, Span, Identity)>>;
 
 pub(crate) fn declarations(
     metadata: &CodebaseMetadata,
-    paths: &BTreeMap<FileId, String>,
+    locations: &BTreeMap<FileId, SourceLocation>,
     evidence: &mut Evidence,
 ) -> Scopes {
     let mut scopes = Scopes::new();
     let mut add = |identity: Identity, span: Span, name_span: Option<Span>| {
-        if let (Some(path), Some(name_span)) = (paths.get(&span.file_id), name_span) {
+        if let (Some(location), Some(name_span)) = (locations.get(&span.file_id), name_span) {
             evidence.declarations.push(Declaration {
                 identity: identity.clone(),
-                locator: Some(locator(path, name_span)),
+                locator: Some(location.span_locator(name_span)),
             });
             scopes
                 .entry(span.file_id)
@@ -69,7 +69,7 @@ pub(crate) fn declarations(
             class.span,
             class.name_span,
         );
-        if !paths.contains_key(&class.span.file_id)
+        if !locations.contains_key(&class.span.file_id)
             || class.name_span.is_none()
             || !(class.kind.is_class() || class.kind.is_enum())
         {
@@ -85,7 +85,7 @@ pub(crate) fn declarations(
             };
             if method.name_span.is_none()
                 || method.flags.is_magic_method()
-                || !paths.contains_key(&method.span.file_id)
+                || !locations.contains_key(&method.span.file_id)
                 || !metadata
                     .get_method_visibility_by_id(&receiver)
                     .is_some_and(|visibility| !visibility.is_private())
@@ -138,7 +138,7 @@ struct FileFacts<'data, 'arena> {
     editor: &'data EditorFileData,
     methods: &'data MethodReferences<'data>,
     scopes: &'data [(Span, Span, Identity)],
-    path: &'data str,
+    location: &'data SourceLocation,
     excluded_names: BTreeSet<u32>,
     evidence: &'data mut Evidence,
     gaps: &'data mut Vec<Gap>,
@@ -153,7 +153,7 @@ pub(crate) fn extract_file<'arena>(
     names: &ResolvedNames<'arena>,
     metadata: &CodebaseMetadata,
     (editor, mut artifacts, methods): (&EditorFileData, &AnalysisArtifacts, &MethodReferences<'_>),
-    (path, scopes): (&str, &[(Span, Span, Identity)]),
+    (location, scopes): (&SourceLocation, &[(Span, Span, Identity)]),
     (evidence, gaps): (&mut Evidence, &mut Vec<Gap>),
     (origins, messenger, signatures, version): (
         &mut EventOrigins,
@@ -172,7 +172,7 @@ pub(crate) fn extract_file<'arena>(
         editor,
         methods,
         scopes,
-        path,
+        location,
         excluded_names,
         evidence,
         gaps,
@@ -212,16 +212,12 @@ impl FileFacts<'_, '_> {
             .filter(|(span, _, _)| span.start.offset <= start && end <= span.end.offset)
             .min_by_key(|(span, _, identity)| (span.length(), identity))
             .map_or_else(
-                || Identity::new(Kind::File, self.path),
+                || Identity::new(Kind::File, self.location.path.as_str()),
                 |(_, _, identity)| identity.clone(),
             );
         targets.sort();
         targets.dedup();
-        let locator = Locator::Php {
-            path: self.path.into(),
-            start,
-            end,
-        };
+        let locator = self.location.locator(start, end);
         if targets.is_empty() {
             self.gaps.push(Gap {
                 bus: None,
@@ -371,7 +367,7 @@ impl FileFacts<'_, '_> {
                 );
             }
             if let Some((targets, partially_resolved, stamps)) = self.messenger.dispatch_targets(
-                locator(self.path, span),
+                self.location.span_locator(span),
                 args,
                 self.version,
                 (artifacts, self.names, self.metadata, self.methods),
@@ -441,7 +437,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
         };
         self.messenger.record_call(
-            self.path,
+            self.location,
             call,
             self.version,
             (artifacts, self.names, self.metadata, self.methods),
@@ -449,7 +445,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
         );
         let (positional, shape) = call_strings(call, self.version, artifacts);
         self.origins
-            .record_call(locator(self.path, call.span()), shape);
+            .record_call(self.location.span_locator(call.span()), shape);
         // The invocation is recorded first, before any derived dispatch edge.
         self.evidence.occurrences[occurrence_index].call_arguments = positional;
     }
@@ -469,7 +465,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             self.messenger.record_method(
                 identity,
                 method,
-                self.path,
+                self.location,
                 self.version,
                 (artifacts, self.names, self.metadata, self.methods),
             );
@@ -479,7 +475,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 artifacts,
                 self.names,
                 (self.metadata, self.methods),
-                self.path,
+                self.location,
             );
         }
     }

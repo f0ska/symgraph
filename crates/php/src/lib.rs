@@ -67,7 +67,7 @@ pub fn extract_with_wiring(
     drop(database);
 
     let mut application = Vec::new();
-    let mut paths = BTreeMap::new();
+    let mut locations = BTreeMap::new();
     let mut clone_overrides = di::CloneOverrides::default();
     for (paths_to_scan, file_type) in [
         (sources.vendor, FileType::Vendored),
@@ -76,7 +76,7 @@ pub fn extract_with_wiring(
         for path in paths_to_scan {
             let file =
                 File::read(&root, &path, file_type).map_err(|_| failure("php_file_unreadable"))?;
-            paths.insert(file.id, String::from_utf8_lossy(&file.name).into_owned());
+            let path = String::from_utf8_lossy(&file.name).into_owned();
             let arena = LocalArena::new();
             let program = parse_file(&arena, &file);
             if program.has_errors() {
@@ -84,7 +84,8 @@ pub fn extract_with_wiring(
                     bus: None,
                     reason: "php_parse_error",
                     locator: Some(Locator::Php {
-                        path: paths[&file.id].clone(),
+                        path,
+                        line: 1,
                         start: 0,
                         end: file.size,
                     }),
@@ -100,7 +101,22 @@ pub fn extract_with_wiring(
                 }
                 metadata.extend(scan_program(&arena, &file, program, &names, version));
                 if file_type == FileType::Host {
+                    locations.insert(
+                        file.id,
+                        SourceLocation {
+                            path,
+                            lines: file.lines.clone(),
+                        },
+                    );
                     application.push(file);
+                } else {
+                    locations.insert(
+                        file.id,
+                        SourceLocation {
+                            path,
+                            lines: file.lines,
+                        },
+                    );
                 }
             }
         }
@@ -113,7 +129,7 @@ pub fn extract_with_wiring(
     );
 
     let mut evidence = Evidence::default();
-    let scopes = facts::declarations(&metadata, &paths, &mut evidence);
+    let scopes = facts::declarations(&metadata, &locations, &mut evidence);
     let mut origins = event_origins::EventOrigins::new(version);
     let mut messenger = messenger::MessengerOrigins::default();
     let mut signatures = BTreeMap::new();
@@ -148,7 +164,7 @@ pub fn extract_with_wiring(
             &metadata,
             (&editor, &artifacts, &methods),
             (
-                &paths[&file.id],
+                &locations[&file.id],
                 scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
             ),
             (&mut evidence, &mut coverage.gaps),
@@ -201,10 +217,22 @@ fn failure(reason: &'static str) -> SourceFailure {
     }
 }
 
-fn locator(path: &str, span: Span) -> Locator {
-    Locator::Php {
-        path: path.to_owned(),
-        start: span.start.offset,
-        end: span.end.offset,
+struct SourceLocation {
+    path: String,
+    lines: Vec<u32>,
+}
+
+impl SourceLocation {
+    fn locator(&self, start: u32, end: u32) -> Locator {
+        Locator::Php {
+            path: self.path.clone(),
+            start,
+            end,
+            line: self.lines.partition_point(|&offset| offset <= start) as u32,
+        }
+    }
+
+    fn span_locator(&self, span: Span) -> Locator {
+        self.locator(span.start.offset, span.end.offset)
     }
 }

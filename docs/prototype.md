@@ -84,7 +84,7 @@ When a different terminal definition and the default are both shared, undecorate
 | Messenger message | handled_by | PHP method |
 | Messenger message | routed_to | Sender service |
 
-Preserve each edge's producer, resolution and locator. Use file and source range for PHP, command and JSON record path for Console. A listener target keeps the registered receiver and method, with the declaring method's locator as an additional navigation location when available. References to either the registered method or its inherited declaration return the same registration. Keep multiple services of one class separate. Never promote an injection or a registration to a direct PHP call.
+Preserve each edge's producer, resolution and locator. PHP locators contain the project-relative `path`, one-based `line` containing `start`, and a zero-based half-open byte range `[start, end)`. Console locators contain the command and JSON record path. A listener target keeps the registered receiver and method, with the declaring method's locator as an additional navigation location when available. References to either the registered method or its inherited declaration return the same registration. Keep multiple services of one class separate. Never promote an injection or a registration to a direct PHP call.
 
 Use `resolved` for an unambiguous fact within its source, `possible` for justified candidates and `unresolved` for an observed dependency with no target. Retain unresolved observations on their source. Keep candidates grouped by occurrence. A configured listener can be resolved as a registration even when actual delivery is unknown.
 
@@ -98,7 +98,7 @@ Messenger message identities use exact, case-sensitive keys across buses. Use `m
 
 ## Output
 
-Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details.
+Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details. PHP coordinates for occurrences, target declarations, inner dispatches and diagnostic gaps describe the indexed snapshot.
 
 Run `dependencies service:<product-id>` to find its configured factory service and `references service:<factory-id>` to find services configured to use that factory. A `created_by` occurrence includes `details.factory_method` when the export supplies a usable method name. This is configuration evidence. PHP method lookups use PHP symbol identities and their own evidence.
 

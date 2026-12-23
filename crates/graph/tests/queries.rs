@@ -11,6 +11,7 @@ fn site(start: u32) -> Locator {
         path: "src/Example.php".to_owned(),
         start,
         end: start + 1,
+        line: 1,
     }
 }
 

@@ -29,6 +29,8 @@ The [prototype specification](prototype.md) describes the supported queries and 
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
 - [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
+- [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
+- [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 
 ## Deferred investigations

@@ -412,6 +412,10 @@ final class DefaultNotice {
                     path: "src/app.php".into(),
                     start,
                     end: start + call.len() as u32,
+                    line: 1 + callers.as_bytes()[..start as usize]
+                        .iter()
+                        .filter(|&&byte| byte == b'\n')
+                        .count() as u32,
                 }
             })
             .collect();
@@ -506,6 +510,10 @@ final class DefaultNotice {
             path: "src/app.php".into(),
             start,
             end: start + call.len() as u32,
+            line: 1 + callers.as_bytes()[..start as usize]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count() as u32,
         }
     })
     .collect();

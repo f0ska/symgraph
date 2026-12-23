@@ -276,7 +276,9 @@ function invoke(Wrapper $possible, Publisher $publisher, Namesake $namesake, Job
         .collect();
     assert_eq!(outer.len(), 4, "{outer:?}");
     let text = |locator: &Locator| match locator {
-        Locator::Php { path, start, end } => {
+        Locator::Php {
+            path, start, end, ..
+        } => {
             let contents = match path.as_str() {
                 "src/app.php" => source,
                 "src/invocations.php" => invocations,

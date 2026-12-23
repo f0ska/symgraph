@@ -118,10 +118,23 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     let snippets: Vec<_> = calls
         .iter()
         .map(|item| {
-            let Locator::Php { path, start, end } = &item.locator else {
+            let Locator::Php {
+                path,
+                start,
+                end,
+                line,
+            } = &item.locator
+            else {
                 panic!("PHP locator required")
             };
             assert_eq!(path, "src/app.php");
+            assert_eq!(
+                *line as usize,
+                1 + source.as_bytes()[..*start as usize]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+            );
             &source[*start as usize..*end as usize]
         })
         .collect();
@@ -253,6 +266,15 @@ class Worker { public function work(): void {} }
                 .any(|call| call.targets.iter().any(|item| item.identity.name == target))
         );
     }
+    let worker = evidence
+        .declarations
+        .iter()
+        .find(|item| item.identity.name == "Pkg\\Worker::work")
+        .unwrap();
+    assert!(matches!(
+        &worker.locator,
+        Some(Locator::Php { path, line: 7, .. }) if path == "deps/demo/package/src/library.php"
+    ));
     assert_eq!(evidence.coverage[0].counts["vendor_files"], 1);
     assert!(
         evidence

@@ -28,12 +28,12 @@ use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
 use crate::{
+    SourceLocation,
     arguments::{
         ArgumentEffects, ArgumentTypes, ArgumentValue, BoundArguments, CallArgument, CallShape,
         Signature, UnpackedArray, argument_value_is_safe, constant_read_is_safe,
         discarded_arguments_are_safe, metadata_signature, visit_array_values,
     },
-    locator,
     method_references::MethodReferences,
     resolution::method_overrides,
     syntax::{assignment_statement, instance_call, ordinary_local, statement_value, variable},
@@ -702,7 +702,7 @@ impl MessengerOrigins {
 
     pub(super) fn record_call<'arena>(
         &mut self,
-        path: &str,
+        location: &SourceLocation,
         call: &Call<'arena>,
         version: PHPVersion,
         (artifacts, names, metadata, methods): (
@@ -720,7 +720,7 @@ impl MessengerOrigins {
             artifacts,
             scope: Some((b"", names, metadata)),
         };
-        let site = locator(path, call.span());
+        let site = location.span_locator(call.span());
         let empty = BTreeMap::new();
         let locals = self.locals_at_call.get(&site).unwrap_or(&empty);
         let resolver = PayloadResolver {
@@ -806,7 +806,7 @@ impl MessengerOrigins {
                 .any(|argument| matches!(argument, CallArgument::UnknownSpread))
         {
             self.calls.insert(
-                locator(path, call.span()),
+                location.span_locator(call.span()),
                 MessageArguments {
                     positional,
                     shape,
@@ -820,7 +820,7 @@ impl MessengerOrigins {
         &mut self,
         identity: &Identity,
         method: &Method<'arena>,
-        path: &str,
+        location: &SourceLocation,
         version: PHPVersion,
         (artifacts, names, metadata, methods): (
             &AnalysisArtifacts,
@@ -900,7 +900,7 @@ impl MessengerOrigins {
                     break;
                 }
                 self.locals_at_call
-                    .insert(locator(path, call.span()), locals.clone());
+                    .insert(location.span_locator(call.span()), locals.clone());
                 let Some((receiver, _)) = instance_call(call) else {
                     break;
                 };
@@ -940,7 +940,7 @@ impl MessengerOrigins {
                         .or_default()
                         .push(MessageWrapper {
                             method: identity.clone(),
-                            dispatch: locator(path, call.span()),
+                            dispatch: location.span_locator(call.span()),
                             stamps: resolver.dispatch_stamps(
                                 call.get_argument_list(),
                                 &signature,

@@ -49,8 +49,16 @@ impl Identity {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Locator {
-    Php { path: String, start: u32, end: u32 },
-    Console { command: String, path: String },
+    Php {
+        path: String,
+        start: u32,
+        end: u32,
+        line: u32,
+    },
+    Console {
+        command: String,
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]

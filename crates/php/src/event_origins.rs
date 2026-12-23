@@ -14,12 +14,12 @@ use mago_syntax::{cst::*, walker::MutWalker};
 use symgraph_graph::*;
 
 use crate::{
+    SourceLocation,
     arguments::{
         ArgumentEffects, ArgumentTypes, ArgumentValue, CallArgument, CallShape, Signature,
         UnpackedArray, argument_value_is_safe, constant_read_is_safe, discarded_arguments_are_safe,
         empty_arguments, exact_string, literal, metadata_signature, visit_array_values,
     },
-    locator,
     method_references::MethodReferences,
     resolution::{function_candidates, method_overrides},
     syntax::{
@@ -313,7 +313,7 @@ impl EventOrigins {
         artifacts: &AnalysisArtifacts,
         names: &ResolvedNames<'_>,
         (metadata, methods): (&CodebaseMetadata, &MethodReferences<'_>),
-        path: &str,
+        location: &SourceLocation,
     ) {
         let MethodBody::Concrete(body) = &method.body else {
             return;
@@ -634,7 +634,7 @@ impl EventOrigins {
             }
             dispatches.push(Wrapper {
                 name: identity.clone(),
-                dispatch: locator(path, call.span()),
+                dispatch: location.span_locator(call.span()),
                 event_class: class
                     .original_name
                     .to_string()

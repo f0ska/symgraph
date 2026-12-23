@@ -298,7 +298,10 @@ class Acceptance(unittest.TestCase):
         callers = self.query("callers", SAVE)
         self.assertEqual(callers["total"], 2)
         first, second = callers["occurrences"]
-        self.assertNotEqual(first["locator"], second["locator"])
+        self.assertEqual(
+            [(call["locator"]["path"], call["locator"]["line"]) for call in (first, second)],
+            [("src/Processor.php", 13), ("src/Processor.php", 14)],
+        )
         for call in (first, second):
             self.assertEqual(call["relation"], "calls")
             self.assertEqual(call["source"]["name"], PROCESS)
@@ -706,8 +709,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertEqual(len(answer["registrations"]), 1)
         def location(fact):
             locator = fact["locator"]
-            prefix = (self.root / locator["path"]).read_bytes()[:locator["start"]]
-            return locator["path"], prefix.count(b"\n") + 1
+            return locator["path"], locator["line"]
 
         self.assertCountEqual(
             [location(fact) for fact in answer["occurrences"]],
@@ -717,7 +719,11 @@ echo json_encode(['definitions' => ['fixture.service' => [
         )
         wrapped, = [fact for fact in answer["occurrences"]
                     if fact["source"]["name"] == r"Fixture\WiredDispatch::throughWrapper"]
-        self.assertEqual(len(wrapped["details"]["dispatch_path"]), 2)
+        self.assertCountEqual(
+            [(path["dispatch"]["path"], path["dispatch"]["line"])
+             for path in wrapped["details"]["dispatch_path"]],
+            [("src/WiredDispatch.php", 36), ("src/WiredDispatch.php", 37)],
+        )
         for fact in answer["occurrences"]:
             self.assertEqual(fact["resolution"], "possible")
             self.assertEqual(names(fact), {"fixture.named"})
