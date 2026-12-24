@@ -90,3 +90,7 @@ Run `symgraph --help` or `symgraph -h` for a command summary. For coding agents,
 For automatic discovery, copy the [symgraph skill directory](skills/symgraph/) to your agent's skills directory. Refresh that copy when updating the binary. You can compare the installed skill with `symgraph --skill`.
 
 See the [query contract](docs/prototype.md#output), [daemon lifecycle](docs/daemon.md), [fixture answer key](tests/fixtures/symfony/README.md) and [agent trials](docs/experiment.md#agent-trials).
+
+## License
+
+SymGraph is available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
