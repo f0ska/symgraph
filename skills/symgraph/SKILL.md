@@ -19,7 +19,7 @@ description: >-
 - Pass `--project DIR` to select the local Symfony application directory from elsewhere.
 - Select the Symfony directory whether it is the Git repository root or a subdirectory.
 - Use the default `php bin/console` when it can supply dev exports.
-- Pass a quoted PHP script path to `--console` as one argument, for example `--console "'bin/custom console'"`.
+- Pass a quoted path of a PHP script or of an executable wrapper script with a shebang to `--console` as one argument, for example `--console "'bin/custom console'"`.
 - Pass a trusted local or remote Console command prefix to `--console` as one argument, for example `--console 'docker exec container php /app/bin/console'`.
 - Keep the PHP and Composer inputs available locally in the selected Symfony directory.
 - Use matching project and Console options for queries, rebuild and daemon stop.

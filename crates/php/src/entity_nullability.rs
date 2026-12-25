@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use mago_codex::{
     identifier::method::MethodIdentifier,
     metadata::{
-        CodebaseMetadata, attribute::AttributeMetadata, property::PropertyMetadata,
+        CodebaseMetadata,
+        attribute::{AttributeArgumentMetadata, AttributeMetadata},
+        property::PropertyMetadata,
         ttype::TypeMetadata,
     },
+    ttype::expander::{TypeExpansionOptions, expand_union},
 };
 use mago_database::file::FileId;
 use mago_span::{HasSpan, Span};
@@ -198,10 +201,13 @@ fn mapping_allows_null(
         return None;
     }
     if let Some(column) = attributes("Column").next() {
-        return Some(nullable(metadata, column).map(|nullable| nullable == Some(true)));
+        return Some(
+            nullable(metadata, column)
+                .map(|nullable| nullable == Some(true) && !has_simple_array_type(metadata, column)),
+        );
     }
     if attributes("ManyToOne").next().is_none() {
-        match argument(metadata, attributes("OneToOne").next()?, b"mappedBy") {
+        match argument_value(metadata, attributes("OneToOne").next()?, b"mappedBy") {
             Ok(None | Some(Argument::Null)) => {}
             Ok(Some(Argument::Text)) => return None,
             Ok(Some(Argument::Boolean(_))) | Err(UnknownArgument) => {
@@ -224,23 +230,37 @@ fn strip_mapping_namespace(name: &[u8]) -> Option<&[u8]> {
     namespace.eq_ignore_ascii_case(NAMESPACE).then_some(short)
 }
 
+/// Doctrine converts a database null in a `simple_array` column to an empty array.
+/// A column whose type is not inferred does not count.
+fn has_simple_array_type(metadata: &CodebaseMetadata, column: &AttributeMetadata) -> bool {
+    let Ok(Some(argument)) = argument(metadata, column, b"type") else {
+        return false;
+    };
+    let Some(mut ty) = argument.value_type.clone() else {
+        return false;
+    };
+    // Mago leaves a constant such as `Types::SIMPLE_ARRAY` as a reference.
+    expand_union(metadata, &mut ty, &TypeExpansionOptions::default());
+    ty.get_single_literal_string_value() == Some(b"simple_array".as_slice())
+}
+
 /// The `nullable` argument. `None` means that Doctrine applies the default of the mapping.
 fn nullable(
     metadata: &CodebaseMetadata,
     attribute: &AttributeMetadata,
 ) -> Result<Option<bool>, UnknownArgument> {
-    match argument(metadata, attribute, b"nullable")? {
+    match argument_value(metadata, attribute, b"nullable")? {
         None | Some(Argument::Null) => Ok(None),
         Some(Argument::Boolean(value)) => Ok(Some(value)),
         Some(Argument::Text) => Err(UnknownArgument),
     }
 }
 
-fn argument(
+fn argument<'a>(
     metadata: &CodebaseMetadata,
-    attribute: &AttributeMetadata,
+    attribute: &'a AttributeMetadata,
     name: &[u8],
-) -> Result<Option<Argument>, UnknownArgument> {
+) -> Result<Option<&'a AttributeArgumentMetadata>, UnknownArgument> {
     // The installed Doctrine version decides the position of a parameter.
     let constructor = metadata.get_declaring_method(attribute.name.as_ref(), b"__construct");
     let mut found = None;
@@ -256,7 +276,15 @@ fn argument(
             found = Some(argument);
         }
     }
-    let Some(argument) = found else {
+    Ok(found)
+}
+
+fn argument_value(
+    metadata: &CodebaseMetadata,
+    attribute: &AttributeMetadata,
+    name: &[u8],
+) -> Result<Option<Argument>, UnknownArgument> {
+    let Some(argument) = argument(metadata, attribute, name)? else {
         return Ok(None);
     };
     let ty = argument.value_type.as_ref().ok_or(UnknownArgument)?;

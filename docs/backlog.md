@@ -24,6 +24,8 @@ Two proposals were rejected.
 
 The planned route, workflow, event class, deprecation, entity nullability and certain error checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
 
+Later use on a Symfony bundle and its demo application found one false finding, for `simple_array` columns, and it became an exception of the entity nullability check.
+
 ## Implemented
 
 The [CLI specification](prototype.md) describes the supported queries, checks and coverage limits.
@@ -34,7 +36,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
 - [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
 - [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP and Composer `autoload-dev` paths at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
-- [x] **Entity nullability** — Report native property and getter types in application PHP that reject a null their Doctrine attribute mapping allows, as `possible` findings.
+- [x] **Entity nullability** — Report native property and getter types in application PHP that reject a null their Doctrine attribute mapping allows, as `possible` findings. A `simple_array` column is excluded, because Doctrine converts its null to an empty array.
 - [x] **Certain errors** — Report constants of missing classes, rejected arguments of application methods and method calls on null that throw whenever they run, as `confirmed` findings decided from Mago’s issues.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
@@ -51,6 +53,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
 - [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys, and resolve a method that a class inherits from a parent or a trait.
+- [x] **Console wrapper scripts** — Execute a script passed to `--console` directly when its shebang names an interpreter other than PHP.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
@@ -83,6 +86,7 @@ In trials on a representative application, agents without SymGraph answered 12 o
 ### Agent evaluation
 
 - [ ] Extend the [fixture trials](experiment.md#agent-trials) to matched investigations with and without SymGraph on a representative application. Compare answer completeness, unsupported conclusions, tool calls, token use and elapsed time.
+- [ ] Find out why agents skip the graph queries. During the rewrite of a Symfony bundle, agents ran `analyze` about 70 times and `dependencies`, `references` and `origins` never. `analyze` reported nothing except the false `simple_array` finding, which is now fixed. The project has few routes and events and no workflows, so repeat the observation on a larger application before drawing conclusions.
 
 ### Performance
 

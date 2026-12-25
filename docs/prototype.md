@@ -293,11 +293,13 @@ The check covers properties that application PHP declares, including those of tr
 
 | Mapping | Allows null |
 |---|---|
-| `Column` | Only with `nullable: true` |
+| `Column` | Only with `nullable: true` and a type other than `simple_array` |
 | `ManyToOne` or `OneToOne` without `JoinColumn` | Always |
 | `ManyToOne` or `OneToOne` with `JoinColumn` | When any `JoinColumn` has `nullable: true`, `nullable: null` or no `nullable` |
 
 These defaults were verified against `doctrine/orm` 2.20, 3.7.7 and 3.8. A positional argument is bound through the constructor of the installed attribute class, because the position of `nullable` differs between versions.
+
+Doctrine converts a database null in a `simple_array` column to an empty array. The check recognizes the type as a string or as a class constant such as `Types::SIMPLE_ARRAY`. It does not read the Doctrine configuration, so it also reports nothing for a custom type registered under the name `simple_array`.
 
 | Finding | Case |
 |---|---|

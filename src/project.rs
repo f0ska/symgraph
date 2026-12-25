@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -6,6 +8,41 @@ pub(crate) const DEFAULT_CONSOLE: [&str; 2] = ["php", "bin/console"];
 pub(crate) struct Selection {
     pub(crate) root: PathBuf,
     pub(crate) console: Vec<String>,
+}
+
+/// Runs a lone script path with PHP unless its shebang line names another interpreter.
+pub(crate) fn console_command(root: &Path, mut words: Vec<String>) -> Vec<String> {
+    if let [script] = words.as_slice()
+        && script.contains('/')
+        && !has_other_interpreter(&root.join(script))
+    {
+        words.insert(0, "php".to_owned());
+    }
+    words
+}
+
+fn has_other_interpreter(script: &Path) -> bool {
+    // Linux reads at most 256 bytes of a shebang line.
+    let mut start = Vec::new();
+    if !script.is_file()
+        || File::open(script)
+            .and_then(|file| file.take(256).read_to_end(&mut start))
+            .is_err()
+    {
+        return false;
+    }
+    let line = start
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let Some(interpreter) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    // The name can follow `env` and can carry a version, as in `php8.4`.
+    !interpreter
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|word| word.rsplit(|byte| *byte == b'/').next())
+        .any(|name| name.starts_with(b"php"))
 }
 
 pub(crate) fn tree(root: &Path) -> Option<String> {

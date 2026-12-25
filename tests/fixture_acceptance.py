@@ -1177,6 +1177,19 @@ require 'bin/console';
         for private in (command, str(self.root)):
             self.assertNotIn(private.encode(), fallback.stdout + fallback.stderr)
 
+    def test_console_script_interpreter(self):
+        script = self.root / "bin/launcher"
+        for shebang, body in (
+            ("#!/bin/sh", 'exec php bin/console "$@"\n'),
+            ("#!/usr/bin/env -S php -d memory_limit=-1", "<?php require 'bin/console';\n"),
+        ):
+            with self.subTest(shebang=shebang):
+                script.write_text(f"{shebang}\n{body}")
+                # Only a script for another interpreter is executed directly.
+                script.chmod(0o700 if shebang == "#!/bin/sh" else 0o600)
+                result = self.callers("--console=./bin/launcher", "--standalone")
+                self.assertEqual(self.count(result), 1)
+
     def test_invalid_selection(self):
         for options, error in (
             (("--project=",), b"empty --project"),

@@ -31,7 +31,7 @@ Substitute your project's fully qualified PHP names and exact Symfony keys. Appl
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
-The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a PHP script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. The selection options also apply to `analyze`. Use the same selection with queries, `rebuild` and `daemon stop`.
+The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. The selection options also apply to `analyze`. Use the same selection with queries, `rebuild` and `daemon stop`.
 
 If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`) replaced by a single backslash (`\`). Exact service, event and message keys take priority.
 

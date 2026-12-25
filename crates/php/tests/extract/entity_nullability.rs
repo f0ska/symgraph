@@ -16,6 +16,7 @@ namespace Doctrine\ORM\Mapping;
 #[\Attribute] final class OneToOne {
     public function __construct(?string $targetEntity = null, ?string $mappedBy = null) {}
 }
+final class Types { public const SIMPLE_ARRAY = 'simple_array'; public const JSON = 'json'; }
 trait JoinColumnProperties {
     public function __construct(
         ?string $name = null,
@@ -110,6 +111,9 @@ class E {
     #[\doctrine\orm\mapping\COLUMN('c', 'string', \TRUE)] private string $positional;
     #[ORM\Column(nullable: UNKNOWN)] private string $unknown;
     #[ORM\Column('c', 'string', false, true)] private string $unbound;
+    #[ORM\Column(type: 'simple_array', nullable: true)] private array $list;
+    #[ORM\Column(type: ORM\Types::SIMPLE_ARRAY, nullable: true)] private array $listConstant;
+    #[ORM\Column(type: ORM\Types::JSON, nullable: true)] private array $json;
     #[ORM\ManyToOne] private E $association;
     #[ORM\ManyToOne, ORM\JoinColumn] private E $joinDefault;
     #[ORM\ManyToOne, ORM\JoinColumn(nullable: null)] private E $joinNull;
@@ -133,6 +137,9 @@ class E {
         ("E::$positional", "property"),
         ("E::$unknown", unknown),
         ("E::$unbound", unknown),
+        ("E::$list", "accepted"),
+        ("E::$listConstant", "accepted"),
+        ("E::$json", "property"),
         ("E::$association", "property"),
         ("E::$joinDefault", "property"),
         ("E::$joinNull", "property"),
@@ -155,17 +162,19 @@ class E {
     // The fourth argument is `nullable` in ORM 2.20.
     let older = DOCTRINE.replace("        ?bool $deferrable = null,\n", "");
     fs::write(project.0.join("vendor/doctrine/mapping.php"), older).unwrap();
-    expected[12].1 = "accepted";
+    expected[15].1 = "accepted";
     let evidence = extract_for_analysis(&project.0, target).unwrap();
     assert_outcomes(source, &evidence, &expected);
 
     // Positions have no meaning without the attribute class.
     fs::remove_file(project.0.join("vendor/doctrine/mapping.php")).unwrap();
     expected[3].1 = unknown;
-    expected[12].1 = unknown;
+    // The constant is declared next to the attribute classes.
+    expected[7].1 = "property";
+    expected[15].1 = unknown;
     let evidence = extract_for_analysis(&project.0, target).unwrap();
     let mut expected = expected.to_vec();
-    expected.insert(15, ("E::$inversePositional", unknown));
+    expected.insert(18, ("E::$inversePositional", unknown));
     assert_outcomes(source, &evidence, &expected);
 }
 
@@ -193,6 +202,7 @@ class E extends Base {
     /** @var string */
     #[ORM\Column(nullable: true)] private ?string $documented;
     #[ORM\Column(nullable: true)] private mixed $anything;
+    #[ORM\Column(type: 'simple_array', nullable: true)] private ?array $list;
     #[ORM\Column] private ?string $required;
     #[ORM\ManyToOne, ORM\JoinColumn(nullable: false)] private ?E $owner;
     public function __construct(#[ORM\Column(nullable: true)] private string $promoted) {}
@@ -209,6 +219,7 @@ class E extends Base {
     public function getOther(E $other): string { return $other->documented; }
     public function getAnything(): string|int { return $this->anything; }
     public function getAbstract(): string { return ''; }
+    public function getList(): array { return $this->list; }
     public function getRequired(): ?string { return $this->required; }
     public function getOwner(): E { return $this->owner; }
 }
@@ -226,6 +237,7 @@ class E extends Base {
             ("E::$untyped", "E::getUntyped"),
             ("E::$documented", "accepted"),
             ("E::$anything", "E::getAnything"),
+            ("E::$list", "accepted"),
             ("E::$required", "accepted"),
             ("E::$owner", "accepted"),
             ("E::$promoted", "property"),

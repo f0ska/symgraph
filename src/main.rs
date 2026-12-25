@@ -21,7 +21,7 @@ const HELP: &str = r#"SymGraph — explore PHP and Symfony dependencies
 
 Select the local Symfony application directory and its trusted Console command.
   --project DIR   Symfony application directory (default current directory)
-  --console CMD   Quoted PHP script path or command prefix (default "php bin/console")
+  --console CMD   Quoted script path or command prefix (default "php bin/console")
 
 Use the same selection for every command.
 
@@ -200,15 +200,9 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     }
     let project = PathBuf::from(project.as_deref().unwrap_or("."));
     let console = match console {
-        Some(value) => {
-            let mut words = shlex::split(&value)
-                .filter(|words| words.first().is_some_and(|word| !word.is_empty()))
-                .ok_or("invalid --console command")?;
-            if words.len() == 1 && words[0].contains('/') {
-                words.insert(0, "php".to_owned());
-            }
-            words
-        }
+        Some(value) => shlex::split(&value)
+            .filter(|words| words.first().is_some_and(|word| !word.is_empty()))
+            .ok_or("invalid --console command")?,
         None => DEFAULT_CONSOLE.map(str::to_owned).into(),
     };
     let target = php_version
@@ -342,6 +336,7 @@ fn run(start: Instant) -> Result<(), String> {
         if !root.is_dir() {
             return Err("application root unavailable".into());
         }
+        let console = project::console_command(&root, console);
         let selection = Selection { root, console };
         match command {
             Command::Query {
