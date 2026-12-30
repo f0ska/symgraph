@@ -83,13 +83,16 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "priority=-3, position=1, callable_type=closure", listeners)
         report = self.text("analyze").splitlines()
         self.assertEqual(report[:2], [
-            "9 confirmed, 2 possible, 0 deprecated (dev environment, PHP 8.6.0)",
+            "9 confirmed, 12 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
         ])
-        self.assertEqual(report[7:9], [
+        self.assertEqual(report[8:10], [
             "", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing",
         ])
-        self.assertEqual(len(report), 19)
+        self.assertIn(
+            "templates/links.html.twig:6: confirmed routes/route_not_loaded: route fixture.gone; "
+            "template possibly unused", report)
+        self.assertEqual(len(report), 30)
         # The query leaves out the possible implementations, and the call to the interface is certain.
         interface = self.text("--standalone", "callers", r"Fixture\Operation::run")
         self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
@@ -555,7 +558,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         report = json.loads(run.stdout)
         self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks"})
         self.assertEqual(report["environment"], "dev")
-        self.assertEqual(report["total"], {"confirmed": 9, "possible": 2, "deprecated": 0})
+        self.assertEqual(report["total"], {"confirmed": 9, "possible": 12, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
         php, twig = findings[:2], findings[2:]
         self.assertEqual(
@@ -576,9 +579,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "subject": {"kind": "route", "name": name},
             "source": {"kind": "file", "name": path},
             "locator": {"kind": "twig", "path": path, "line": line},
-        } for name, path, line in (
-            ("fixture.gone", "templates/links.html.twig", 6),
-            ("fixture.shared", "templates/shared/menu.html.twig", 1),
+        } | mark for name, path, line, mark in (
+            ("fixture.gone", "templates/links.html.twig", 6, {"template_possibly_unused": True}),
+            ("fixture.shared", "templates/shared/menu.html.twig", 1, {}),
         )])
         self.assertEqual(report["checks"], [{
             "check": "routes", "status": "complete", "examined": 12,
@@ -590,11 +593,16 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "check": "event_classes", "status": "complete", "examined": 3,
             "undecided": [{"reason": "event_class_unknown", "count": 10}],
         }, {
-            "check": "deprecations", "status": "complete", "examined": 16, "undecided": [],
+            "check": "deprecations", "status": "complete", "examined": 18, "undecided": [],
         }, {
             "check": "entity_nullability", "status": "complete", "examined": 0, "undecided": [],
         }, {
-            "check": "certain_errors", "status": "complete", "examined": 16, "undecided": [],
+            "check": "certain_errors", "status": "complete", "examined": 18, "undecided": [],
+        }, {
+            "check": "templates", "status": "complete", "examined": 16,
+            "undecided": [{"reason": "template_name_dynamic", "count": 2},
+                          {"reason": "template_name_unknown", "count": 1},
+                          {"reason": "vendor_template_overridden", "count": 1}],
         }])
 
         diagnosed = self.analyze("--diagnostics")
@@ -663,6 +671,56 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "registration": {"kind": "console", "command": "debug:event-dispatcher", "path": f"/{event}/0"},
         } for event in (r"Fixture\DroppedEvent", "fixture.dropped")])
 
+    def test_analyze_templates(self):
+        run = self.analyze("--diagnostics")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+
+        def finding(path, user=None):
+            user = {"subject": {"kind": "file", "name": f"templates/{user}"}} if user else {}
+            return {
+                "check": "templates", "level": "possible", "doubt": "use_not_visible",
+                "reason": "template_used_only_by_unused" if user else "template_not_used",
+                "source": {"kind": "file", "name": f"templates/{path}"},
+                "locator": {"kind": "twig", "path": f"templates/{path}", "line": 1},
+            } | user
+
+        self.assertEqual([entry for entry in report["findings"] if entry["check"] == "templates"], [
+            finding("archive/list.html.twig"),
+            finding("archive/row.html.twig", "archive/list.html.twig"),
+            finding("commented.html.twig"),
+            finding("cycle/first.html.twig", "cycle/second.html.twig"),
+            finding("cycle/second.html.twig", "cycle/first.html.twig"),
+            finding("letters/any.html.twig"),
+            finding("letters/note.txt.twig", "letters/any.html.twig"),
+            finding("links.html.twig"),
+            finding("pages/closed.html.twig"),
+            finding("theme/banner.html.twig"),
+        ])
+        diagnostics = json.loads(next(line.removeprefix("diagnostics ")
+                                      for line in run.stderr.decode().splitlines()
+                                      if line.startswith("diagnostics ")))["checks"][-1]
+        override, order, refund, unknown = diagnostics["undecided"]
+        self.assertEqual(override, {
+            "reason": "vendor_template_overridden",
+            "locator": {"kind": "twig", "line": 1, "path": "vendor/symfony/twig-bridge/Resources/views"
+                                                           "/Email/default/notification/body.txt.twig"},
+            "subject": {"kind": "file", "name": "templates/email/default/notification/body.txt.twig"},
+        })
+        for entry, name in ((order, "order"), (refund, "refund-short")):
+            self.assertEqual((entry["reason"], entry["subject"]),
+                             ("template_name_dynamic", {"kind": "file", "name": f"templates/mail/{name}.html.twig"}))
+            self.assertEqual(self.source_text(entry), "$template .= '.html.twig'")
+        self.assertEqual(unknown, {
+            "reason": "template_name_unknown",
+            "locator": {"kind": "twig", "path": "templates/pages/home.html.twig", "line": 4},
+            "source": {"kind": "file", "name": "templates/pages/home.html.twig"},
+        })
+        # Every template is used, reported or listed as undecided.
+        templates = len(list((FIXTURE / "templates").rglob("*.twig")))
+        listed = sum("subject" in entry for entry in diagnostics["undecided"])
+        self.assertEqual(report["checks"][-1]["examined"] + listed, templates)
+
     def test_analyze_without_route_export(self):
         for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
             with self.subTest(status=status, payload=payload), TemporaryDirectory() as directory:
@@ -677,6 +735,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 check, *others = report["checks"]
                 self.assertEqual((check["status"], check["examined"]), ("unavailable", 0))
                 self.assertEqual({other["status"] for other in others}, {"complete"})
+                self.assertIn({"reason": "router_export_unavailable", "count": 1}, others[-1]["undecided"])
                 self.assertIn(b'"producer":"router"', run.stderr)
 
     def test_analyze_without_twig_export(self):
@@ -699,6 +758,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 check = report["checks"][0]
                 self.assertEqual(check["status"], "complete")
                 self.assertIn({"reason": "twig_export_unavailable", "count": 1}, check["undecided"])
+                templates = report["checks"][-1]
+                self.assertEqual((templates["check"], templates["status"], templates["examined"]),
+                                 ("templates", "unavailable", 0))
                 diagnostics = json.loads(next(line.removeprefix("diagnostics ")
                                               for line in run.stderr.decode().splitlines()
                                               if line.startswith("diagnostics ")))

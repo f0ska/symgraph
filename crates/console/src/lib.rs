@@ -1,5 +1,6 @@
 mod messenger;
 mod routes;
+mod template_names;
 mod templates;
 mod wiring;
 mod workflows;
@@ -19,7 +20,7 @@ use symgraph_graph::{
     Relation, Resolution, SourceFailure, Target,
 };
 
-pub use routes::loaded_routes;
+pub use routes::{LoadedRoutes, loaded_routes};
 pub use templates::template_roots;
 
 pub const ENVIRONMENT: &str = "dev";
@@ -132,14 +133,27 @@ fn exit_failure(status: ExitStatus) -> String {
     format!("Console command failed with exit status {code}{meaning}")
 }
 
-pub fn extract(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {
-    extract_with_wiring(root, command).map(|(evidence, _)| evidence)
+/// Extracts the evidence of [`extract_with_wiring`] and adds the names of Twig templates in the
+/// container.
+pub fn extract_for_analysis(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {
+    let (mut evidence, _, [ordinary, hidden]) = read_exports(root, command)?;
+    template_names::read_container(&ordinary, CONTAINER, &mut evidence);
+    template_names::read_container(&hidden, HIDDEN_CONTAINER, &mut evidence);
+    Ok(evidence)
 }
 
 pub fn extract_with_wiring(
     root: &Path,
     command: &[String],
 ) -> Result<(Evidence, symgraph_graph::ConstructorWiring), SourceFailure> {
+    read_exports(root, command).map(|(evidence, wiring, _)| (evidence, wiring))
+}
+
+/// Returns the evidence with the ordinary and the hidden container export.
+fn read_exports(
+    root: &Path,
+    command: &[String],
+) -> Result<(Evidence, symgraph_graph::ConstructorWiring, [Value; 2]), SourceFailure> {
     let mut evidence = Evidence::default();
     let ordinary = CONTAINER.read(root, command)?;
     let hidden = HIDDEN_CONTAINER.read(root, command)?;
@@ -168,7 +182,7 @@ pub fn extract_with_wiring(
             Some(&dispatcher),
         )?;
     }
-    Ok((evidence, wiring))
+    Ok((evidence, wiring, [ordinary, hidden]))
 }
 
 struct Collector<'a> {

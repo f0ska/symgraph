@@ -3,7 +3,6 @@
 //! Mago reports what its types forbid. Only native declarations, the control flow of one
 //! function and the absence of a class prove that PHP throws.
 
-mod local_changes;
 mod null_receiver;
 mod rejected_call;
 
@@ -35,10 +34,13 @@ use mago_syntax::{
 use symgraph_graph::{Evidence, Identity, MagoIssue, Undecided};
 
 use crate::{
-    SourceLocation, declaration_limits::DeclarationLimits, facts,
-    method_references::MethodReferences, resolution::function_candidates,
+    SourceLocation,
+    declaration_limits::DeclarationLimits,
+    facts,
+    local_changes::{Body, LocalChanges},
+    method_references::MethodReferences,
+    resolution::function_candidates,
 };
-use local_changes::LocalChanges;
 use rejected_call::RejectedCall;
 
 /// The issues that throw as far as application and vendor PHP shows.
@@ -204,12 +206,6 @@ impl Candidates {
 }
 
 #[derive(Clone, Copy)]
-enum Body<'ast, 'arena> {
-    Statements(&'ast [Statement<'arena>]),
-    Expression(&'arena Expression<'arena>),
-}
-
-#[derive(Clone, Copy)]
 struct Function<'a, 'ast, 'arena> {
     /// None for a property hook.
     metadata: Option<&'a FunctionLikeMetadata>,
@@ -280,8 +276,15 @@ impl<'a, 'ast, 'arena> Sites<'a, 'ast, 'arena> {
         self.metadata.get_class_like(self.file.names.resolve(name)?)
     }
 
-    fn changes(&self, function: &Function<'a, 'ast, 'arena>) -> LocalChanges {
-        LocalChanges::of(function, self.file.names, self.metadata, self.file.methods)
+    fn changes(&self, function: &Function<'a, 'ast, 'arena>) -> LocalChanges<'arena> {
+        LocalChanges::of(
+            function.body,
+            function.returns_reference,
+            function.captured,
+            self.file.names,
+            self.metadata,
+            self.file.methods,
+        )
     }
 
     fn missing_class(&mut self, access: &ClassConstantAccess<'arena>) {

@@ -4,8 +4,10 @@ use serde::Serialize;
 
 mod analysis;
 mod query;
+mod template_names;
 pub use analysis::*;
 pub use query::*;
+pub use template_names::*;
 
 const ENVIRONMENT: &str = "dev";
 
@@ -69,6 +71,11 @@ pub enum Locator {
         path: String,
     },
     Twig {
+        path: String,
+        line: u32,
+    },
+    /// A YAML or XML configuration file.
+    Config {
         path: String,
         line: u32,
     },
@@ -385,6 +392,21 @@ pub struct Evidence {
     pub certain_errors: std::collections::BTreeSet<MagoIssue>,
     /// Expressions that would be in `certain_errors` if all PHP had been read.
     pub undecided_errors: std::collections::BTreeSet<Undecided>,
+    /// The places that can name a Twig template. Only extraction for `analyze` collects them.
+    pub template_names: std::collections::BTreeSet<TemplateName>,
+    /// Calls that load a template with an unknown name, and configuration that was not read.
+    /// Such a call in a template has the file of this template as its source.
+    pub undecided_template_names: std::collections::BTreeSet<Undecided>,
+    /// The templates of the project under the loader roots.
+    pub templates: std::collections::BTreeSet<Template>,
+    /// The names for which the loader opens a template that is not in `templates`, such as a
+    /// vendor template.
+    pub other_template_names: std::collections::BTreeSet<String>,
+    /// Set when the container finds anonymous Twig components of Symfony UX. Only extraction
+    /// for `analyze` reads it.
+    pub component_templates: Option<ComponentTemplates>,
+    /// Set when the loader roots of Twig could not be read, so that `templates` is empty.
+    pub twig_failure: Option<SourceFailure>,
 }
 
 impl Evidence {
@@ -393,9 +415,12 @@ impl Evidence {
     }
 }
 
-/// A directory of templates that the Twig loader reads.
+/// A directory of templates that the Twig loader reads. A directory of several namespaces is one
+/// root in each, and the roots of a namespace keep the order of the loader.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TemplateRoot {
+    /// Without `@`. None is the main namespace.
+    pub namespace: Option<String>,
     /// Relative to the project, or absolute when Console reports a directory outside it.
     pub path: String,
     pub locator: Locator,

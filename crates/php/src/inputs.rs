@@ -21,6 +21,11 @@ pub(crate) struct Inputs {
     /// Whether an input exists that none of these sets contains, including package inputs and
     /// the `autoload-dev` paths. Set only with the `development` inputs.
     pub unread: bool,
+    /// The canonical `directories` of [`configuration_paths`]. Set only with the `development`
+    /// inputs.
+    pub configuration: Vec<PathBuf>,
+    /// The canonical roots of `application` and `development`.
+    pub php_roots: BTreeSet<PathBuf>,
 }
 
 /// Finds the PHP of the project. The `development` inputs stay empty unless requested.
@@ -87,7 +92,7 @@ pub(crate) fn discover(
         packages: &packages_roots,
     };
     let first_root_gap = coverage.gaps.len();
-    let application = discovery.collect_application(&manifest, &mut links, coverage)?;
+    let (application, roots) = discovery.collect_application(&manifest, &mut links, coverage)?;
     unread |= coverage.gaps.len() > first_root_gap;
     application_gaps.extend_from_slice(&coverage.gaps[first_root_gap..]);
     vendor.retain(|path| !application.contains(path));
@@ -119,6 +124,13 @@ pub(crate) fn discover(
     if vendor_root.is_some() {
         coverage.counts.insert("vendor_files".into(), vendor.len());
     }
+    let configuration = if with_development {
+        discovery.configuration(&roots)
+    } else {
+        Vec::new()
+    };
+    let mut php_roots = roots;
+    php_roots.append(&mut development.roots);
     coverage
         .counts
         .insert("application_files".into(), application.len());
@@ -131,6 +143,8 @@ pub(crate) fn discover(
         development_gaps: development.gaps,
         dependency_helpers: development.helpers,
         unread,
+        configuration,
+        php_roots,
     })
 }
 
@@ -152,6 +166,46 @@ pub fn vendor_paths(root: &Path) -> Vec<PathBuf> {
         root,
         &json(&root.join("composer.json")).unwrap_or(Value::Null),
     )
+}
+
+/// The canonical paths that decide which configuration of a project is read.
+#[derive(Debug, Default)]
+pub struct ConfigurationPaths {
+    /// `config` in the project and beside each Composer application root, and every `config`
+    /// inside an application root other than the project.
+    pub directories: Vec<PathBuf>,
+    /// The PHP of the application and of the `autoload-dev` paths.
+    pub php_files: BTreeSet<PathBuf>,
+    /// The Composer roots that hold `php_files`.
+    pub php_roots: BTreeSet<PathBuf>,
+}
+
+/// The configuration paths of the project at the canonical `root`.
+pub fn configuration_paths(root: &Path) -> ConfigurationPaths {
+    let manifest = json(&root.join("composer.json")).unwrap_or(Value::Null);
+    let discovery = ApplicationDiscovery {
+        project: root,
+        vendor: &vendor_directories(root, &manifest),
+        packages: &BTreeSet::new(),
+    };
+    let mut coverage = Coverage {
+        producer: symgraph_graph::Producer::Php,
+        roots: Vec::new(),
+        counts: Default::default(),
+        gaps: Vec::new(),
+    };
+    let (mut php_files, mut php_roots) = discovery
+        .collect_application(&manifest, &mut Vec::new(), &mut coverage)
+        .unwrap_or_default();
+    let directories = discovery.configuration(&php_roots);
+    let mut development = discovery.collect_development(&manifest);
+    php_files.append(&mut development.files);
+    php_roots.append(&mut development.roots);
+    ConfigurationPaths {
+        directories,
+        php_files,
+        php_roots,
+    }
 }
 
 /// Whether every PHP file behind `links` that extraction did not follow was read elsewhere.
@@ -259,6 +313,8 @@ struct Collected {
 #[derive(Default)]
 struct Development {
     files: BTreeSet<PathBuf>,
+    /// The roots that hold `files`.
+    roots: BTreeSet<PathBuf>,
     gaps: Vec<Gap>,
     /// Projects map test helpers of their dependencies here. They are not project code.
     helpers: BTreeSet<PathBuf>,
@@ -273,12 +329,56 @@ struct ApplicationDiscovery<'a> {
 }
 
 impl ApplicationDiscovery<'_> {
+    fn configuration(&self, roots: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        const NAME: &str = "config";
+        let mut found = BTreeSet::new();
+        let mut add = |path: PathBuf| {
+            if let Ok(path) = path.canonicalize()
+                && path.is_dir()
+                && path.starts_with(self.project)
+                && !self.in_vendor(&path)
+            {
+                found.insert(path);
+            }
+        };
+        add(self.project.join(NAME));
+        let mut pending = Vec::new();
+        for root in roots.iter().filter(|root| *root != self.project) {
+            if let Some(parent) = root.parent() {
+                add(parent.join(NAME));
+            }
+            pending.push(root.clone());
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(directory) = pending.pop() {
+            let Ok(directory) = directory.canonicalize() else {
+                continue;
+            };
+            if !directory.starts_with(self.project)
+                || self.in_vendor(&directory)
+                || !visited.insert(directory.clone())
+            {
+                continue;
+            }
+            for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    if entry.file_name() == NAME {
+                        add(entry.path());
+                    }
+                    pending.push(entry.path());
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// Returns the files of the application and the roots that hold them.
     fn collect_application(
         &self,
         manifest: &Value,
         links: &mut Vec<PathBuf>,
         coverage: &mut Coverage,
-    ) -> io::Result<BTreeSet<PathBuf>> {
+    ) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
         let mut collected = Collected::default();
         let mut mappings = manifest
             .get("autoload")
@@ -302,20 +402,18 @@ impl ApplicationDiscovery<'_> {
             }
         }
 
-        coverage
-            .roots
-            .extend(collected.roots.into_iter().map(|path| {
-                let relative = path
-                    .strip_prefix(self.project)
-                    .expect("application root is within project");
-                if relative.as_os_str().is_empty() {
-                    ".".into()
-                } else {
-                    relative.to_string_lossy().into_owned()
-                }
-            }));
+        coverage.roots.extend(collected.roots.iter().map(|path| {
+            let relative = path
+                .strip_prefix(self.project)
+                .expect("application root is within project");
+            if relative.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                relative.to_string_lossy().into_owned()
+            }
+        }));
         links.append(&mut collected.links);
-        Ok(collected.files)
+        Ok((collected.files, collected.roots))
     }
 
     /// Reads what it can, because this code must not prevent the analysis of the application.
@@ -366,6 +464,7 @@ impl ApplicationDiscovery<'_> {
         development.links = own.links;
         development.links.append(&mut helpers.links);
         development.files = own.files;
+        development.roots = own.roots;
         development.helpers = helpers.files;
         development
     }
@@ -627,7 +726,7 @@ fn collect(root: &Path, files: &mut BTreeSet<PathBuf>, links: &mut Vec<PathBuf>)
     Ok(())
 }
 
-fn php_path(path: &Path) -> bool {
+pub(crate) fn php_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("php"))
 }

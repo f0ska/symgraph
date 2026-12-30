@@ -60,6 +60,7 @@ pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report
                 source: Some(source.clone()),
                 locator: locator.clone(),
                 registration: None,
+                template_possibly_unused: false,
             }
         }));
     }

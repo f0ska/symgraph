@@ -141,7 +141,7 @@ fn unsupported_exports_fail_with_their_source() {
 #[test]
 fn loaded_route_names_follow_locale_and_alias_generation() {
     let route = |defaults: Value, aliases: Value| json!({"path": "/", "defaults": defaults, "aliases": aliases});
-    let names = routes::read_routes(&json!({
+    let loaded = routes::read_routes(&json!({
         "home": {"path": "/", "defaults": []},
         "shop.en": route(
             json!({"_locale": "en", "_canonical_route": "shop"}),
@@ -152,13 +152,13 @@ fn loaded_route_names_follow_locale_and_alias_generation() {
     }))
     .unwrap();
     assert_eq!(
-        names.iter().map(String::as_str).collect::<Vec<_>>(),
+        loaded.names.iter().map(String::as_str).collect::<Vec<_>>(),
         [
             "42", "home", "old_shop", "other.en", "plain.en", "shop", "shop.en", "store",
             "store.en", "store.fr",
         ]
     );
-    assert!(routes::read_routes(&json!([])).unwrap().is_empty());
+    assert!(routes::read_routes(&json!([])).unwrap().names.is_empty());
 
     for unsupported in [
         json!("private marker"),
@@ -170,6 +170,105 @@ fn loaded_route_names_follow_locale_and_alias_generation() {
         let failure = routes::read_routes(&unsupported).unwrap_err();
         assert_eq!(failure.producer, Producer::Router);
         assert_eq!(failure.reason, "unsupported route JSON schema");
+    }
+}
+
+#[test]
+fn exports_contribute_template_names() {
+    let names = |names: BTreeSet<symgraph_graph::TemplateName>| {
+        assert!(names.iter().all(|name| name.exact && !name.loading_site));
+        names
+            .into_iter()
+            .map(|name| match name.locator {
+                Locator::Console { path, .. } => {
+                    let text = name.text.parts().iter().map(|part| match part {
+                        symgraph_graph::NamePart::Literal(text) => text.as_str(),
+                        symgraph_graph::NamePart::Unknown => "?",
+                    });
+                    (text.collect(), path)
+                }
+                locator => panic!("unexpected locator {locator:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = |name: &str, path: &str| (name.to_owned(), path.to_owned());
+    let loaded = routes::read_routes(&json!({
+        "a/b": {"path": "/ignored.html.twig", "defaults": {
+            "template": "page.html.twig",
+            "options": {"nested": ["deep.html.twig", "directory/", 1, "%dir%/a%%.html.twig"]},
+        }},
+    }))
+    .unwrap();
+    assert_eq!(
+        names(loaded.template_names),
+        [
+            named("deep.html.twig", "/a~1b/defaults/options/nested/0"),
+            named("page.html.twig", "/a~1b/defaults/template"),
+            named("?/a%.html.twig", "/a~1b/defaults/options/nested/3"),
+        ]
+    );
+
+    let mut evidence = Evidence::default();
+    template_names::read_container(
+        &json!({"definitions": {
+            "service": {
+                "class": "ignored.html.twig",
+                "arguments": [
+                    {"class": "Inline", "arguments": ["inline.html.twig"], "tags": []},
+                    {"key.html.twig": "Label"},
+                    "%dir%/x",
+                    "shop/%theme%.html.twig",
+                ],
+                "tags": [{"name": "controller", "parameters": {"template": "@Shop\\\\tag.html.twig"}}],
+            },
+        }, "aliases": [], "services": []}),
+        HIDDEN_CONTAINER,
+        &mut evidence,
+    );
+    assert_eq!(
+        names(evidence.template_names),
+        [
+            named(
+                "@Shop/tag.html.twig",
+                "/definitions/service/tags/0/parameters/template"
+            ),
+            named(
+                "inline.html.twig",
+                "/definitions/service/arguments/0/arguments/0"
+            ),
+            named(
+                "key.html.twig",
+                "/definitions/service/arguments/1/key.html.twig"
+            ),
+            named("shop/?.html.twig", "/definitions/service/arguments/3"),
+        ]
+    );
+    assert_eq!(evidence.component_templates, None);
+}
+
+#[test]
+fn component_templates_lie_below_the_directory_of_the_finder() {
+    let id = "ux.twig_component.component_template_finder";
+    for (arguments, directory) in [
+        (json!([{"type": "service", "id": "twig"}, "ui//"]), "ui/"),
+        (
+            json!([{"type": "service", "id": "twig"}, null]),
+            "components/",
+        ),
+        (json!({"$directory": "@Shop/parts"}), "@Shop/parts/"),
+    ] {
+        let mut evidence = Evidence::default();
+        template_names::read_container(
+            &json!({"definitions": {id: {"arguments": arguments}}}),
+            CONTAINER,
+            &mut evidence,
+        );
+        let components = evidence.component_templates.unwrap();
+        assert_eq!(components.directory, directory);
+        assert_eq!(
+            components.locator,
+            CONTAINER.locator("/definitions/ux.twig_component.component_template_finder")
+        );
     }
 }
 
@@ -189,15 +288,17 @@ fn template_roots_come_only_from_loader_paths() {
             .iter()
             .map(|root| match &root.locator {
                 Locator::Console { command, path } => {
-                    (root.path.as_str(), command.as_str(), path.as_str())
+                    assert_eq!(command, "debug:twig");
+                    (root.namespace.as_deref(), root.path.as_str(), path.as_str())
                 }
                 locator => panic!("unexpected locator {locator:?}"),
             })
             .collect::<Vec<_>>(),
         [
-            ("templates", "debug:twig", "/loader_paths/(None)/0"),
-            ("/shared", "debug:twig", "/loader_paths/(None)/1"),
-            ("vendor/a", "debug:twig", "/loader_paths/@a~1b/1"),
+            (None, "templates", "/loader_paths/(None)/0"),
+            (None, "/shared", "/loader_paths/(None)/1"),
+            (Some("a/b"), "templates", "/loader_paths/@a~1b/0"),
+            (Some("a/b"), "vendor/a", "/loader_paths/@a~1b/1"),
         ]
     );
     let without_paths = json!({"functions": {}});

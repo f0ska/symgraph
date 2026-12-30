@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns the relationships and their source locations as text, one per line, or as JSON. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, and deprecated PHP.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns the relationships and their source locations as text, one per line, or as JSON. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, deprecated PHP, and Twig templates that nothing visible uses.
 
 ## Install and run
 
@@ -73,7 +73,7 @@ Use `message:<key>` with the exact, case-sensitive Messenger key. `references` f
 
 ## Check the current files
 
-Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links, entity properties and getters that reject a null their mapping allows, PHP that throws an error whenever it runs, and deprecated PHP.
+Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links, entity properties and getters that reject a null their mapping allows, PHP that throws an error whenever it runs, deprecated PHP and unused Twig templates.
 
 - Route names in PHP and Twig that are missing from the loaded routes
 - Listeners for workflows, places or transitions that are not configured
@@ -81,16 +81,17 @@ Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuratio
 - Doctrine attribute mappings that allow null where the native type of the property or its getter rejects it
 - PHP symbols, functions and syntax that Mago reports as deprecated, also in tests under the Composer `autoload-dev` paths
 - Constants of missing classes, missing or null arguments of application methods and method calls on null, only where PHP certainly throws
+- Twig templates that no visible code uses, also when other unused templates name them
 
 The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The first line of the report states it.
 
 | Level | Action |
 | --- | --- |
 | `confirmed` | Treat it as an error. The exact name is absent from the dev exports, or PHP throws whenever it runs the expression, under the [documented assumptions](docs/prototype.md#analyze-assumptions). |
-| `possible` | Search the code before acting on it. |
+| `possible` | Search the code before acting on it. `template possibly unused` at the end of any finding means that it lies in a template that the report lists as unused. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 

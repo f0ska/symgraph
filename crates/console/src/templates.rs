@@ -1,6 +1,6 @@
 //! Template directories of the dev Twig loader.
 
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 use serde_json::Value;
 use symgraph_graph::{Evidence, Identity, Kind, Producer, SourceFailure, TemplateRoot};
@@ -31,7 +31,8 @@ pub fn template_roots(
     read_template_roots(&TEMPLATES.read(root, command)?)
 }
 
-/// Reads each distinct path once. The export also holds private global values.
+/// Reads every path of every namespace in the order of the loader. The export also holds private
+/// global values.
 pub(crate) fn read_template_roots(value: &Value) -> Result<Vec<TemplateRoot>, SourceFailure> {
     let unsupported = || TEMPLATES.failure("unsupported Twig JSON schema");
     // Symfony omits `loader_paths` when no filesystem loader has a path.
@@ -42,18 +43,17 @@ pub(crate) fn read_template_roots(value: &Value) -> Result<Vec<TemplateRoot>, So
     let Some(namespaces) = value.get("loader_paths") else {
         return Ok(Vec::new());
     };
-    let mut seen = BTreeSet::new();
     let mut roots = Vec::new();
     for (namespace, paths) in entries(namespaces).ok_or_else(unsupported)? {
         let parent = pointer("/loader_paths", &namespace);
         for (index, path) in entries(paths).ok_or_else(unsupported)? {
             let path = path.as_str().ok_or_else(unsupported)?;
-            if seen.insert(path) {
-                roots.push(TemplateRoot {
-                    path: path.to_owned(),
-                    locator: TEMPLATES.locator(&pointer(&parent, &index)),
-                });
-            }
+            roots.push(TemplateRoot {
+                // Symfony shows the main namespace as `(None)`.
+                namespace: namespace.strip_prefix('@').map(str::to_owned),
+                path: path.to_owned(),
+                locator: TEMPLATES.locator(&pointer(&parent, &index)),
+            });
         }
     }
     Ok(roots)

@@ -235,6 +235,14 @@ fn report_separates_findings_from_undecided_entries() {
                     {"reason": "class_declaration_unread", "count": 1},
                     {"reason": "php_parse_error", "count": 1},
                 ],
+            }, {
+                "check": "templates",
+                "status": "complete",
+                "examined": 0,
+                "undecided": [
+                    {"reason": "php_parse_error", "count": 2},
+                    {"reason": "twig_export_unavailable", "count": 1},
+                ],
             }],
         })
     );

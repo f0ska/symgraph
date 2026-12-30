@@ -12,6 +12,8 @@ mod event_dispatcher;
 mod messenger;
 #[path = "extract/routes.rs"]
 mod routes;
+#[path = "extract/template_names.rs"]
+mod template_names;
 
 use std::fs;
 use std::path::PathBuf;

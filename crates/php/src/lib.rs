@@ -8,12 +8,14 @@ mod entity_nullability;
 mod event_origins;
 mod facts;
 mod inputs;
+mod local_changes;
 mod messenger;
 mod method_references;
 mod resolution;
 mod routes;
 mod syntax;
 mod target_version;
+mod template_names;
 mod value_origins;
 
 use std::collections::BTreeMap;
@@ -35,7 +37,7 @@ use mago_syntax::parser::parse_file;
 use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
 
 use declaration_limits::DeclarationLimits;
-pub use inputs::vendor_paths;
+pub use inputs::{ConfigurationPaths, configuration_paths, vendor_paths};
 use method_references::MethodReferences;
 pub use target_version::TargetVersion;
 
@@ -52,7 +54,8 @@ pub fn extract_with_wiring(
 
 /// Extracts the evidence of [`extract`] for `target` instead of the project version and adds
 /// the deprecated uses at that version, including those in Composer `autoload-dev` paths,
-/// the mapped entity properties and the expressions that certainly throw.
+/// the mapped entity properties, the expressions that certainly throw, and the names of Twig
+/// templates in application, `autoload-dev`, vendor and configuration PHP.
 pub fn extract_for_analysis(root: &Path, target: TargetVersion) -> Result<Evidence, SourceFailure> {
     extract_at(root, &Default::default(), Some(target))
 }
@@ -105,6 +108,17 @@ fn extract_at(
     if sources.unread {
         limits.unread();
     }
+    let mut template_names = template_names::TemplateNames::default();
+    if target.is_some() {
+        template_names::Configuration {
+            root: &root,
+            directories: &sources.configuration,
+            vendor: &vendor_paths(&root),
+            analyzed: &[&sources.application, &sources.development],
+            analyzed_roots: &sources.php_roots,
+        }
+        .read(&mut template_names);
+    }
     for (paths_to_scan, file_type) in [
         (sources.vendor, FileType::Vendored),
         (sources.application, FileType::Host),
@@ -131,23 +145,13 @@ fn extract_at(
                     limits.declarations(program.statements.as_slice(), &names);
                 }
                 metadata.extend(scan_program(&arena, &file, program, &names, version));
+                let location = SourceLocation::of(&file);
+                if target.is_some() && file_type == FileType::Vendored {
+                    template_names.vendor(&file, program, &names, &location);
+                }
+                locations.insert(file.id, location);
                 if file_type == FileType::Host {
-                    locations.insert(
-                        file.id,
-                        SourceLocation {
-                            path,
-                            lines: file.lines.clone(),
-                        },
-                    );
                     application.push(file);
-                } else {
-                    locations.insert(
-                        file.id,
-                        SourceLocation {
-                            path,
-                            lines: file.lines,
-                        },
-                    );
                 }
             }
         }
@@ -222,6 +226,19 @@ fn extract_at(
                 &locations,
                 &evidence.application_files,
             );
+            template_names.analyzed(
+                program,
+                &names,
+                &locations[&file.id],
+                template_names::Analysis {
+                    file: &file,
+                    artifacts: &artifacts,
+                    methods: &methods,
+                    metadata: &metadata,
+                    scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+                    version,
+                },
+            );
         }
         let first_occurrence = evidence.occurrences.len();
         let first_gap = coverage.gaps.len();
@@ -279,8 +296,11 @@ fn extract_at(
             (version, &plugins, deprecations),
             (metadata, symbol_references),
             &mut limits,
+            &mut template_names,
             &mut evidence,
         );
+        template_names.vendor_files(&root, &sources.dependency_helpers);
+        template_names.finish(&root, &loaded.0, &locations, version, &mut evidence);
         errors.decide(
             &root,
             sources.dependency_helpers,
@@ -332,6 +352,13 @@ struct SourceLocation {
 }
 
 impl SourceLocation {
+    fn of(file: &File) -> Self {
+        Self {
+            path: String::from_utf8_lossy(&file.name).into_owned(),
+            lines: file.lines.clone(),
+        }
+    }
+
     fn locator(&self, start: u32, end: u32) -> Locator {
         Locator::Php {
             path: self.path.clone(),

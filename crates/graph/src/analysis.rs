@@ -1,11 +1,12 @@
 //! Checks that compare application code with loaded configuration and entity mappings, and
-//! report the deprecations and certain errors in it.
+//! report the deprecations, certain errors and unused templates in it.
 
 mod certain_errors;
 mod deprecations;
 mod entities;
 mod events;
 mod listeners;
+mod templates;
 mod workflows;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +53,7 @@ impl MagoIssue {
             source: Some(self.source.clone()),
             locator: self.locator.clone(),
             registration: None,
+            template_possibly_unused: false,
         }
     }
 }
@@ -95,6 +97,9 @@ pub struct Finding {
     /// The Console record of the registered listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration: Option<Locator>,
+    /// The finding lies in a template that the check `templates` reports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub template_possibly_unused: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -114,8 +119,8 @@ pub struct UndecidedCount {
 pub struct Check {
     pub check: &'static str,
     pub status: Status,
-    /// References and registrations compared with the configuration, analyzed PHP files, or
-    /// mapped entity properties.
+    /// References and registrations compared with the configuration, analyzed PHP files, mapped
+    /// entity properties, or templates.
     /// Undecided entries are counted separately.
     pub examined: usize,
     pub undecided: Vec<UndecidedCount>,
@@ -131,12 +136,32 @@ pub struct Undecided {
     pub source: Option<Identity>,
 }
 
+/// An undecided entry in the diagnostics of a check.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct UndecidedEntry {
+    #[serde(flatten)]
+    pub entry: Undecided,
+    /// The template whose use is undecided. Entries with a template are always listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Identity>,
+}
+
+impl From<Undecided> for UndecidedEntry {
+    fn from(entry: Undecided) -> Self {
+        Self {
+            entry,
+            subject: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct CheckDiagnostics {
     pub check: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<SourceFailure>,
-    pub undecided: Vec<Undecided>,
+    /// Every entry with a template, then a sample of the others.
+    pub undecided: Vec<UndecidedEntry>,
     pub undecided_count: usize,
     pub undecided_truncated: bool,
 }
@@ -144,7 +169,8 @@ pub struct CheckDiagnostics {
 #[derive(Debug, Serialize)]
 pub struct ReportDiagnostics {
     pub environment: &'static str,
-    /// Why no Twig template was read. The route check still reports PHP references.
+    /// Why no Twig template was read. The route check still reports PHP references, and the
+    /// check `templates` is unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub twig_unavailable: Option<SourceFailure>,
     pub checks: Vec<CheckDiagnostics>,
@@ -176,7 +202,9 @@ pub fn analyze(
         checks: Vec::new(),
         diagnostics: ReportDiagnostics {
             environment: ENVIRONMENT,
-            twig_unavailable: None,
+            twig_unavailable: evidence
+                .iter()
+                .find_map(|source| source.twig_failure.clone()),
             checks: Vec::new(),
         },
     };
@@ -186,12 +214,15 @@ pub fn analyze(
         .flat_map(|source| &source.application_gaps)
         .map(unread_input)
         .collect();
+    let routes_unavailable = routes.is_err();
     check_routes(evidence, routes, unread.clone(), &mut report);
     workflows::check(evidence, unread.clone(), &mut report);
     events::check(evidence, unread.clone(), &mut report);
     deprecations::check(evidence, unread.clone(), &mut report);
     entities::check(evidence, unread.clone(), &mut report);
-    certain_errors::check(evidence, unread, &mut report);
+    certain_errors::check(evidence, unread.clone(), &mut report);
+    templates::check(evidence, unread, routes_unavailable, &mut report);
+    templates::mark_findings(&mut report.findings);
     for finding in &report.findings {
         match finding.level {
             Level::Confirmed => report.total.confirmed += 1,
@@ -250,6 +281,7 @@ fn check_routes(
                         source: Some(reference.source.clone()),
                         locator: reference.locator.clone(),
                         registration: None,
+                        template_possibly_unused: false,
                     });
                 }
             }
@@ -265,7 +297,7 @@ impl Report {
         unavailable: Option<SourceFailure>,
         examined: usize,
         mut findings: Vec<Finding>,
-        mut undecided: Vec<Undecided>,
+        undecided: Vec<impl Into<UndecidedEntry>>,
     ) {
         findings.sort_by(|a, b| {
             (&a.locator, &a.subject, &a.registration).cmp(&(
@@ -276,10 +308,10 @@ impl Report {
         });
         self.findings.extend(findings);
 
-        undecided.sort();
+        let undecided: Vec<UndecidedEntry> = undecided.into_iter().map(Into::into).collect();
         let mut counts = BTreeMap::<_, usize>::new();
-        for entry in &undecided {
-            *counts.entry(entry.reason).or_default() += 1;
+        for undecided in &undecided {
+            *counts.entry(undecided.entry.reason).or_default() += 1;
         }
         self.checks.push(Check {
             check,
@@ -296,13 +328,20 @@ impl Report {
         });
 
         let undecided_count = undecided.len();
-        undecided.truncate(UNDECIDED_SAMPLE_LIMIT);
+        let (mut listed, mut sample): (Vec<_>, Vec<_>) = undecided
+            .into_iter()
+            .partition(|undecided| undecided.subject.is_some());
+        listed.sort_by(|a, b| (&a.subject, &a.entry).cmp(&(&b.subject, &b.entry)));
+        sample.sort();
+        let is_truncated = sample.len() > UNDECIDED_SAMPLE_LIMIT;
+        sample.truncate(UNDECIDED_SAMPLE_LIMIT);
+        listed.extend(sample);
         self.diagnostics.checks.push(CheckDiagnostics {
             check,
             unavailable,
-            undecided,
+            undecided: listed,
             undecided_count,
-            undecided_truncated: undecided_count > UNDECIDED_SAMPLE_LIMIT,
+            undecided_truncated: is_truncated,
         });
     }
 }

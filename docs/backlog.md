@@ -1,10 +1,10 @@
 # SymGraph backlog
 
-Checks that find broken links between PHP and Symfony configuration, mismatches between entity mappings and PHP types, PHP that certainly throws, and deprecated PHP are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
+Checks that find broken links between PHP and Symfony configuration, mismatches between entity mappings and PHP types, PHP that certainly throws, deprecated PHP, and unused Twig templates are the current priority. The [component inventory](feasibility.md#component-inventory) describes the available evidence and its limits.
 
 ## Next in priority order
 
-Incorrect behavior of existing features comes first. New features come after it, starting with Twig. The order follows a review of the agent sessions that used SymGraph on real applications from 2026-12-23 to 2026-12-30.
+Incorrect behavior of existing features comes first. New features come after it. The order follows a review of the agent sessions that used SymGraph on real applications from 2026-12-23 to 2026-12-30.
 
 ### Fix existing features
 
@@ -12,17 +12,23 @@ No known defect is open.
 
 ### Add new features
 
-1. [ ] **Twig template use** — Connect templates to every place that can name them: PHP render calls, the `#[Template]` attribute, Twig tags and functions such as `include`, `extends`, `use` and `from`, and configuration such as form themes. Mark a finding in a template that nothing visible uses. In one application, a text search found no use of the templates behind 15 of 16 confirmed route findings. Keep dynamic template names undecided. This is the first part of the [Twig graph coverage](#graph-coverage).
-2. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
-3. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
-4. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
+1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
+2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
+3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
+4. [ ] **Undecided templates** — The [template check](prototype.md#templates) left 182 of 1,940 templates in [five applications](experiment.md#template-use-on-real-applications) undecided. These parts of their names are unknown.
+   - Parameters and getters in PHP methods that compose the name of a mail template, 90 templates
+   - A property or a getter that supplies the start of a name in PHP, 44 templates
+   - A Twig variable or an attribute of one, 36 templates
+   - Other values in PHP, 6 templates
+   - The status code in the name of an error page that a project overrides, 6 templates
+5. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
 ### Maintain the checks
 
 Maintain the checks of the [`analyze` command](prototype.md#analyze). The [certain error check](prototype.md#certain-errors) reports a Mago issue only when native declarations and control flow prove that PHP throws. Every other PHP type error remains the responsibility of Mago. Each finding has one of three levels.
 
 - `confirmed` means that the code is wrong under the [documented assumptions](prototype.md#analyze-assumptions). The exact route, workflow, place or transition name is absent from the stock Symfony exports, or the PHP expression throws whenever it runs. It can be wrong in an atypical application.
-- `possible` means that an agent must check the finding by search first. The check does not see everything that decides the case. Every event class and entity nullability finding has this level, and its `doubt` names what was not checked.
+- `possible` means that an agent must check the finding by search first. The check does not see everything that decides the case. Every event class, entity nullability and template finding has this level, and its `doubt` names what was not checked.
 - `deprecated` means that the code works now and must change in a later PHP migration. Every deprecation finding has this level.
 
 Add an exception for a case under these assumptions only after a real false finding.
@@ -37,7 +43,7 @@ Two proposals were rejected.
 - A ranking of the declarations that cause `mixed` types.
 - The opposite nullability direction, where the mapping forbids null and the PHP type allows it.
 
-The planned route, workflow, event class, deprecation, entity nullability and certain error checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
+The planned route, workflow, event class, deprecation, entity nullability, certain error and template checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
 
 Later use on a Symfony bundle and its demo application found one false finding, for `simple_array` columns, and it became an exception of the entity nullability check.
 
@@ -57,6 +63,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP and Composer `autoload-dev` paths at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.
 - [x] **Entity nullability** — Report native property and getter types in application PHP that reject a null their Doctrine attribute mapping allows, as `possible` findings. A `simple_array` column is excluded, because Doctrine converts its null to an empty array.
 - [x] **Certain errors** — Report constants of missing classes, rejected arguments of application methods and method calls on null that throw whenever they run, as `confirmed` findings decided from Mago’s issues.
+- [x] **Twig template use** — Report templates that nothing visible uses, as `possible` findings, by following template names from PHP, configuration and Console exports through the templates that they reach. Mark the findings of other checks in these templates, and keep templates with a dynamic name undecided.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
@@ -100,7 +107,7 @@ Keep these features working and fix defects. Extend them only for a real applica
 
 In trials on a representative application, agents without SymGraph answered 12 of 12 Workflow and 9 of 9 Twig navigation questions correctly. Reconsider these areas when a real task shows a gap.
 
-- [ ] **Twig** — After [template use](#add-new-features), resolve template references back to routes and PHP callables.
+- [ ] **Twig** — Resolve template references back to routes and PHP callables. The [template check](prototype.md#templates) already collects the names.
 - [ ] **Routing** — Link loaded route names and defaults to controller callables.
 - [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
 - [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.

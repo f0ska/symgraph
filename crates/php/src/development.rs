@@ -1,4 +1,4 @@
-//! Deprecated uses in the PHP of the Composer `autoload-dev` paths, such as tests.
+//! Deprecated uses and template names in the PHP of the Composer `autoload-dev` paths, such as tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -18,11 +18,18 @@ use mago_syntax::parser::parse_file;
 use symgraph_graph::Evidence;
 
 use crate::{
-    SourceLocation, declaration_limits::DeclarationLimits, deprecations::Deprecations, facts,
-    inputs::unread, parse_error,
+    SourceLocation,
+    declaration_limits::DeclarationLimits,
+    deprecations::Deprecations,
+    facts,
+    inputs::unread,
+    method_references::MethodReferences,
+    parse_error,
+    template_names::{Analysis, TemplateNames},
 };
 
-/// Adds the deprecated uses in `files` to `evidence`, and nothing else about them.
+/// Adds the deprecated uses in `files` to `evidence` and their strings to `template_names`, and
+/// nothing else about them.
 /// It takes over the metadata of the application because these classes must not change
 /// any other evidence, and returns the metadata with them. Call it when the rest of the
 /// extraction from application PHP is finished.
@@ -33,6 +40,7 @@ pub(crate) fn extract(
     (version, plugins, deprecations): (PHPVersion, &PluginRegistry, &Deprecations),
     (mut metadata, mut symbol_references): (CodebaseMetadata, SymbolReferences),
     limits: &mut DeclarationLimits,
+    template_names: &mut TemplateNames,
     evidence: &mut Evidence,
 ) -> (CodebaseMetadata, SymbolReferences) {
     let mut readable = Vec::new();
@@ -55,8 +63,7 @@ pub(crate) fn extract(
         let names = NameResolver::new(&arena).resolve(program);
         limits.declarations(program.statements.as_slice(), &names);
         metadata.extend(scan_program(&arena, &file, program, &names, version));
-        let lines = file.lines.clone();
-        locations.insert(file.id, SourceLocation { path, lines });
+        locations.insert(file.id, SourceLocation::of(&file));
         readable.push(file);
     }
     if readable.is_empty() {
@@ -82,13 +89,30 @@ pub(crate) fn extract(
             plugins,
             Settings::new(version),
         )
-        .analyze(program, &mut result);
-        if analyzed.is_err() {
+        .with_editor_artifacts()
+        .analyze_with_artifacts(program, &mut result);
+        let Ok(artifacts) = analyzed else {
             let path = root.join(&locations[&file.id].path);
             let gap = unread("php_analysis_failed", root, &path);
             evidence.development_gaps.push(gap);
             continue;
-        }
+        };
+        let editor = artifacts
+            .editor_data(&file.contents, &metadata)
+            .unwrap_or_default();
+        template_names.analyzed(
+            program,
+            &names,
+            &locations[&file.id],
+            Analysis {
+                file: &file,
+                artifacts: &artifacts,
+                methods: &MethodReferences::new(&editor),
+                metadata: &metadata,
+                scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+                version,
+            },
+        );
         evidence.development_files += 1;
         evidence.deprecations.extend(deprecations.uses(
             &arena,

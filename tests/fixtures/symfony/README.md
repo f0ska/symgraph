@@ -58,7 +58,7 @@ The fixture registers the anonymous closure at [bin/console:15](bin/console#L15)
 
 ## Analyze answer key
 
-`symgraph analyze` reports eleven findings. Two are in `Fixture\Links::broken`, two in Twig templates, five are workflow listeners and two are listeners of an event class that is never constructed. The names in `Links::known` cover a route, an alias, a localized route, an explicit locale suffix and a localized alias. All five generate a URL in the fixture.
+`symgraph analyze` reports 21 findings. Two are in `Fixture\Links::broken`, two are route names in Twig templates, five are workflow listeners, two are listeners of an event class that is never constructed and ten are unused templates. The names in `Links::known` cover a route, an alias, a localized route, an explicit locale suffix and a localized alias. All five generate a URL in the fixture.
 
 | Site in `Links::broken` | Expected evidence |
 | --- | --- |
@@ -70,8 +70,8 @@ The routes are defined in [config/routes.php](config/routes.php).
 
 | Site in `templates` | Expected evidence |
 | --- | --- |
-| `path('fixture.gone')` in `links.html.twig` | A `confirmed` finding `route_not_loaded` at line 6. |
-| `url('fixture.shared')` in `shared/menu.html.twig` | One `confirmed` finding `route_not_loaded` at line 1. The loader reads the file through the default root and the `@shared` root. |
+| `path('fixture.gone')` in `links.html.twig` | A `confirmed` finding `route_not_loaded` at line 6, marked with `template_possibly_unused`, because nothing names the template. |
+| `url('fixture.shared')` in `shared/menu.html.twig` | One `confirmed` finding `route_not_loaded` at line 1. The loader reads the file through the default root and the `@shared` root. The finding has no mark, because a used page includes the template. |
 | `path(route)` in `links.html.twig` | One undecided reference with reason `route_name_unknown`. |
 | The other names in `links.html.twig` | Three loaded names, one of them in an interpolated string. The names in a comment, text, a `verbatim` block, a string and an attribute call are not references. |
 
@@ -93,6 +93,28 @@ The workflows `article` and `order.return` are configured in [config/services.ph
 | `onSent` on `fixture.sent` | No finding. The code constructs `ResentEvent`, a descendant of the parameter type `SentEvent`. |
 
 The other ten registrations of fixture methods declare no parameter. They are undecided with reason `event_class_unknown`.
+
+The check `templates` covers the 19 files in [templates](templates). The names in PHP are in [src/Pages.php](src/Pages.php), and the loader paths and the form theme are in [config/services.php](config/services.php). Ten templates are `possible` findings, six are used and three are undecided.
+
+| Template | Expected evidence |
+| --- | --- |
+| `archive/list.html.twig`, `archive/row.html.twig` | A chain of two unused templates. The first is `template_not_used`. The second is `template_used_only_by_unused` with the first as `subject`. |
+| `cycle/first.html.twig`, `cycle/second.html.twig` | Each names only the other. Both are `template_used_only_by_unused`. |
+| `commented.html.twig` | `template_not_used`. Only a PHP comment and a Twig comment name it. |
+| `pages/home.html.twig`, `pages/about.html.twig` | Used. `Pages::show` composes both names from the values that all its calls pass. |
+| `pages/closed.html.twig` | `template_not_used`. No call of `Pages::show` passes `closed`. |
+| `grid/price.html.twig` | Used. `Pages::grid` passes the name to a setter that is unrelated to Twig. |
+| `form/theme.html.twig` | Used. Only the configuration of TwigBundle names it. |
+| `mail/order.html.twig`, `mail/refund-short.html.twig` | Undecided with reason `template_name_dynamic` at the last `.=` in `Pages::mail`. The known start `mail/` leaves every other template unaffected. |
+| `email/default/notification/body.txt.twig` | Undecided with reason `vendor_template_overridden`. The loader opens it before the template of the Twig bridge with the same name. |
+| `shared/banner.html.twig` | Used. `@shared/banner.html.twig` opens the file in the first root of the namespace. |
+| `theme/banner.html.twig` | `template_not_used`. It lies in the second root, so the name `@shared/banner.html.twig` does not open it. |
+| `shared/menu.html.twig` | Used by `pages/home.html.twig`. |
+| `letters/any.html.twig` | `template_not_used`. It includes `kind ~ '.txt.twig'`. |
+| `letters/note.txt.twig` | `template_used_only_by_unused`. The name with only a suffix stands in an unused template, so it leaves nothing undecided. |
+| `links.html.twig` | `template_not_used`. |
+
+`{{ include(widget) }}` in `pages/home.html.twig` is one undecided entry with reason `template_name_unknown` and without a template.
 
 ## Framework answer key
 

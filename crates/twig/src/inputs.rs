@@ -26,7 +26,9 @@ pub(crate) fn discover(project: &Path, roots: &[TemplateRoot], vendor: &[&Path])
         templates: &mut inputs.templates,
         directories: BTreeSet::new(),
     };
-    for root in roots {
+    let mut paths = BTreeSet::new();
+    // A path can belong to several namespaces.
+    for root in roots.iter().filter(|root| paths.insert(&root.path)) {
         let mut unread = BTreeSet::new();
         discovery.collect(&project.join(&root.path), true, &mut unread);
         inputs.gaps.extend(
@@ -92,12 +94,18 @@ impl Discovery<'_> {
     }
 
     fn in_vendor(&self, path: &Path) -> bool {
-        self.vendor.iter().any(|vendor| path.starts_with(vendor))
+        is_below(self.vendor, path)
     }
 }
 
+pub(crate) fn is_below(directories: &[impl AsRef<Path>], path: &Path) -> bool {
+    directories
+        .iter()
+        .any(|directory| path.starts_with(directory))
+}
+
 /// Resolves `..` without following links.
-fn normalized(path: &Path) -> PathBuf {
+pub(crate) fn normalized(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

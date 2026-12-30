@@ -211,6 +211,9 @@ fn finding(finding: &Value) -> String {
     {
         line.push_str(&format!("; registration={}", place(registration)));
     }
+    if finding["template_possibly_unused"] == true {
+        line.push_str("; template possibly unused");
+    }
     line
 }
 
@@ -326,6 +329,9 @@ impl Text {
             }
             line.push_str(&format!("{title}: {}", word(&entry["reason"])));
             push_source(&mut line, entry);
+            if let Some(subject) = entry.get("subject") {
+                line.push_str(&format!(": {}", identity(subject)));
+            }
             self.line(&line);
         }
         let hidden = count(&record[total]).saturating_sub(entries.len() as u64);
@@ -406,8 +412,22 @@ mod tests {
                     "source": {"kind": "method", "name": "App\\B::run"},
                     "locator": {"kind": "php", "path": "src/B.php", "start": 1, "end": 2, "line": 5},
                 },
+                {
+                    "check": "routes", "reason": "route_not_loaded", "level": "confirmed",
+                    "subject": {"kind": "route", "name": "gone"},
+                    "source": {"kind": "file", "name": "a.html.twig"},
+                    "locator": {"kind": "twig", "path": "a.html.twig", "line": 2},
+                    "template_possibly_unused": true,
+                },
+                {
+                    "check": "templates", "reason": "template_used_only_by_unused",
+                    "level": "possible", "doubt": "use_not_visible",
+                    "subject": {"kind": "file", "name": "b.html.twig"},
+                    "source": {"kind": "file", "name": "a.html.twig"},
+                    "locator": {"kind": "twig", "path": "a.html.twig", "line": 1},
+                },
             ],
-            "total": {"confirmed": 1, "possible": 1, "deprecated": 1},
+            "total": {"confirmed": 2, "possible": 2, "deprecated": 1},
             "checks": [
                 {"check": "routes", "status": "unavailable", "examined": 0, "undecided": [
                     {"reason": "php_parse_error", "count": 1},
@@ -419,12 +439,14 @@ mod tests {
         assert_eq!(
             result(&report, 0),
             "\
-1 confirmed, 1 possible, 1 deprecated (dev environment, PHP 8.6.0)
+2 confirmed, 2 possible, 1 deprecated (dev environment, PHP 8.6.0)
 routes: unavailable, 0 examined, undecided: 1 php_parse_error, 4 route_name_unknown
 deprecations: complete, 7 examined
 
 src/B.php:5: confirmed certain_errors/too-few-arguments in App\\B::run: Too few arguments.
+a.html.twig:2: confirmed routes/route_not_loaded: route gone; template possibly unused
 src/Order.php:9: possible entity_nullability/property_rejects_null: App\\Order::$note; doubt=null_not_seen
+a.html.twig:1: possible templates/template_used_only_by_unused: b.html.twig; doubt=use_not_visible
 src/a.php:3: deprecated deprecations/deprecated-method: Call to\\ndeprecated method.
 "
         );
@@ -490,6 +512,15 @@ src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.
                 }, {"reason": "twig_export_unavailable"}],
                 "undecided_count": 5,
                 "undecided_truncated": true,
+            }, {
+                "check": "templates",
+                "undecided": [{
+                    "reason": "template_name_dynamic",
+                    "locator": {"kind": "twig", "path": "a.html.twig", "line": 4},
+                    "subject": {"kind": "file", "name": "b.html.twig"},
+                }],
+                "undecided_count": 1,
+                "undecided_truncated": false,
             }],
         });
         assert_eq!(
@@ -501,6 +532,7 @@ routes unavailable: router Console command failed
 a.html.twig:2: undecided routes: route_name_unknown
 undecided routes: twig_export_unavailable
 undecided routes: 3 more
+a.html.twig:4: undecided templates: template_name_dynamic: b.html.twig
 "
         );
     }

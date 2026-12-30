@@ -111,8 +111,8 @@ The text leaves out byte offsets, `producer`, the `resolved` resolution, the `de
 - The first line has the totals. In an answer it also names the subject, and its declaration when a listed target has it. The page, the incomplete sources and the state of each check follow, so that a cut output keeps them.
 - Each occurrence, finding, registration and diagnostic entry is one line. Control characters in names and messages are escaped.
 - An occurrence is `place: source relation target (declaration) [marks]; details; via wrapper at place`. The marks are `possible`, `unresolved`, `candidate` and `di_supported`. `other targets possible` marks an occurrence whose uncertain targets the query leaves out, so the listed target is resolved. Details have the form `name=value`, with nested values as JSON. `via` is an entry of `details.dispatch_path`.
-- A finding is `place: level check/reason in source: subject or message; doubt=code; registration=place`. Confirmed findings come first, then possible and deprecated ones. The `source` is absent when it is the file of the place or the class of the named property.
-- A diagnostic entry is `place: undecided check: reason in source` or `place: gap producer: reason`. An entry without a place starts with the next word.
+- A finding is `place: level check/reason in source: subject or message; doubt=code; registration=place`. `; template possibly unused` at the end marks a finding in a template that the check `templates` reports. Confirmed findings come first, then possible and deprecated ones. The `source` is absent when it is the file of the place or the class of the named property.
+- A diagnostic entry is `place: undecided check: reason in source: subject` or `place: gap producer: reason`. Only an undecided template has a `subject`. An entry without a place starts with the next word.
 - A place is `path:line`, or the Console command and JSON Pointer of a Console locator.
 - Services, events and messages have the prefix that a query subject needs.
 
@@ -156,11 +156,11 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP and PHP that throws an error whenever it runs. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP, PHP that throws an error whenever it runs and Twig templates that nothing visible uses. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect neither deprecations, entity mappings nor certain errors.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect neither deprecations, entity mappings, certain errors nor template names.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
@@ -170,24 +170,25 @@ With `--json`, stdout is one JSON object with `environment`, `php_version`, `fin
 
 | Field | Meaning |
 |---|---|
-| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site, listener registration, or property or getter that rejects null. Deprecations or certain errors with the same locator, reason and message are one finding. |
+| `findings` | Every finding, without pagination and in a deterministic order. There is one finding per reference site, listener registration, property or getter that rejects null, or unused template. Deprecations or certain errors with the same locator, reason and message are one finding. |
 | `findings[].check`, `reason` | The check and what it found. |
 | `findings[].level` | `confirmed`, `possible` or `deprecated`. |
 | `findings[].doubt` | For a `possible` finding, a fixed code that says why it can be wrong. |
 | `findings[].message` | For a deprecation or a certain error, the unchanged message from Mago. Only this text names the symbol. |
-| `findings[].subject` | Absent for a deprecation and a certain error. Otherwise the missing route, the event key of a workflow registration, the event class that is never constructed, or the mapped property as `Class::$property` with its declaring class. The kind `property` appears only in this report, and queries do not accept it. An event on an additional dispatcher names its `dispatcher`. |
+| `findings[].subject` | Absent for a deprecation and a certain error. Otherwise the missing route, the event key of a workflow registration, the event class that is never constructed, the mapped property as `Class::$property` with its declaring class, or another unused template that names or can name the reported one. A finding `template_not_used` has none. The kind `property` appears only in this report, and queries do not accept it. An event on an additional dispatcher names its `dispatcher`. |
 | `findings[].source`, `locator` | The enclosing PHP symbol or file and the reference site, or the registered callable and its declaration. For entity nullability, the class and its property, or the getter and its declaration. When only its class is declared in application PHP, `locator` is that class. A Twig locator has the kind `twig`, the project-relative `path` and the one-based `line`. |
 | `findings[].registration` | For a listener, the Console locator of its registration. A callable without a usable name, such as an anonymous closure, has no `source`, and its `locator` is the same Console locator. |
+| `findings[].template_possibly_unused` | `true` for a finding of another check in a template that the check `templates` reports. Otherwise absent. It changes neither the level nor the totals. |
 | `total` | The number of findings at each level. |
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
-| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. |
-| `checks[].undecided` | References, registrations, mapped properties, expressions and inputs that could not be checked, counted by reason and separately from `examined`. |
+| `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. For templates, those that are used or reported. |
+| `checks[].undecided` | References, registrations, mapped properties, expressions, templates and inputs that could not be checked, counted by reason and separately from `examined`. |
 
 A `confirmed` finding means that the code is wrong under the [assumptions](#analyze-assumptions) below. The exact route, workflow, place or transition name is absent from the stock Symfony export, or PHP throws an `Error` whenever it runs the expression. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
-Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the route check.
+Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the checks `deprecations` and `templates`. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the checks `routes` and `templates`.
 
-`--diagnostics` keeps stdout identical. It adds diagnostics on stderr that name the reason for an unavailable check or Twig export and list at most 50 undecided locators per check. Separate lines report phase timings.
+`--diagnostics` keeps stdout identical. It adds diagnostics on stderr that name the reason for an unavailable check or Twig export and list at most 50 undecided locators per check, and every undecided template. Separate lines report phase timings.
 
 The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
 
@@ -282,7 +283,7 @@ A registered callable whose first parameter has no single native class type is u
 
 The check `deprecations` reports deprecated uses that Mago finds in application PHP and in the root package’s Composer `autoload-dev` paths, which usually hold the tests. Every finding is `deprecated`, and its `reason` is the Mago code.
 
-The `autoload-dev` files are analyzed after the application, so their classes add no finding to another check. They can only remove a [certain error](#certain-errors) or leave it undecided. Mappings into the vendor directory are skipped here. A mapping that names no readable path in the project is undecided with the reason `composer_development_root_unavailable`. Unreadable files and directories there are undecided too and do not stop the other checks. Queries do not read these files.
+The `autoload-dev` files are analyzed after the application, so their classes add no finding to another check. They can only remove a [certain error](#certain-errors) or leave it undecided, and name a [template](#templates). Mappings into the vendor directory are skipped here. A mapping that names no readable path in the project is undecided with the reason `composer_development_root_unavailable`. Unreadable files and directories there are undecided too and do not stop the other checks. Queries do not read these files.
 
 | Source | Reported uses |
 |---|---|
@@ -373,6 +374,90 @@ Candidates are decided after the `autoload-dev` files are loaded. The check then
 
 A candidate is undecided with the reason `class_declaration_unread` when its class, or a descendant that matters, can be declared in PHP that was not read. This includes vendor and `autoload-dev` PHP. A file with a parse error counts only when it contains the short name of such a class.
 
+### Templates
+
+The check `templates` reports project templates that nothing visible uses. It covers the `*.twig` files of the [route check](#twig-templates). It starts at the template names outside project templates and follows the names in each template that it reaches. A template that only unused templates name is therefore unused too.
+
+| Finding | Case |
+|---|---|
+| `template_not_used` | No other project template names it or can name it. |
+| `template_used_only_by_unused` | Other project templates name it or can name it, and all of them are reported too. `subject` is the first of them by path. A composed name that only matches counts here, so `subject` does not prove a use. |
+
+Every finding is `possible` with the doubt `use_not_visible`, because a name can come from a place that the check does not read. The locator is line 1 of the template.
+
+#### Where names come from
+
+Every string in code that names a template is a use, not only the argument of a render call. This finds the setters of bundles that store a name and include it later. These places count.
+
+- Application PHP and PHP in the `autoload-dev` paths, attributes included. A template that only tests name counts as used.
+- PHP, YAML and XML files in the `config` directories of the project and of its bundles, for every environment, and the files that they name
+- Vendor PHP and vendor templates below a loader root. Vendor templates count as used.
+- Project templates, in every tag, function and filter. Such a name counts only when its template is used.
+- The arguments and tags of services in the container exports, and the defaults of the routes in the router export
+
+A name in a comment, a `verbatim` block or the text of a template is no use.
+
+#### How a name finds its template
+
+A name is compared after the normalization of the Twig filesystem loader. When several roots of a namespace contain the same path, only the file in the first root has the name. A file can have several names, also through links.
+
+A composed name is a sequence of known and unknown text. The check reads concatenation, interpolation, `sprintf`, `.=` and the Twig operators `~` and `format`. When Mago or the calls of the enclosing method show every value of a part, each value gives a complete name. A parameter that occurs twice in a name has the same value in both places. The calls decide only for a method that is not public, overrides no vendor method and cannot be called in a way that the check does not see. Otherwise the sequence leaves the templates that match it undecided. After an unknown part followed by `..`, no directory before it is known.
+
+In a string of a YAML or XML file, a Console export or PHP configuration outside application code, `%name%` is an unknown part and `%%` is a percent sign. The value of the parameter is not looked up. In application PHP a percent sign is plain text.
+
+A stock site is the template argument of a stock Symfony or Twig call, tag or attribute. A complete name there is a use of the template with exactly this name, whatever its ending.
+
+| Text | Sources | Templates that stay undecided |
+|---|---|---|
+| Ends in `.twig` and has an unknown part | All. In vendor code only with known text at the start | Those with a name that equals the sequence |
+| Ends in `.twig`, is complete and names no project or vendor template | Application, `autoload-dev` and configuration PHP, and project templates | Those with a name that ends with it after a `/` |
+| Does not end in `.twig`, starts with known text and contains a directory | The same, except a complete name at a stock site | Those with a name that starts with it |
+| Is another incomplete text with a letter or digit | Stock sites in the same sources | Those with a name that equals the sequence |
+
+Vendor code contributes no other incomplete name. Generators would otherwise match every template with a common file name.
+
+#### Undecided templates and inputs
+
+An undecided template has a `subject` in `--diagnostics`, which lists all of them. The `locator` is the place that prevents the decision. When several names match, it is the one with the most known text.
+
+| Reason | Case |
+|---|---|
+| `template_name_dynamic` | A used place composes a name that can be this template, or a template that names it. |
+| `vendor_template_overridden` | The loader opens the template before a vendor template with the same name, and nothing visible names it. The locator is the vendor template. |
+| `component_template` | Symfony UX can open the template as an anonymous component. It lies below the directory of the component finder, or below `components` in a namespace, as `@Shop/components/Button.html.twig` for `<twig:Shop:Button>`. The locator is the Console record of its finder. |
+
+`examined` plus the undecided entries with a `subject` is the number of project templates. The other undecided entries have no `subject`. Their locator in a YAML or XML file has the kind `config`, the project-relative `path` and the one-based `line`.
+
+| Reason | Case |
+|---|---|
+| `template_name_unknown` | A stock call, tag or attribute loads a template, and nothing of its name is known. It changes the result of no template, because a string counts where it is written. |
+| `configuration_import_unread` | A configuration file names a file or pattern that is not read. |
+| `configuration_directory_unreadable`, `configuration_file_unreadable`, `configuration_syntax_error` | A configuration input cannot be read. |
+| `router_export_unavailable` | The router export failed, so the names in route defaults are missing. |
+
+The unread inputs of the route check and of the `autoload-dev` paths count here too. Without a usable Twig export the check is `unavailable`. An application without Twig has zero `examined` templates.
+
+#### Limits of the template check
+
+A used template can be reported when its name comes from one of these places.
+
+- A value from a database, a request, an environment variable, a translation or JavaScript
+- PHP outside the Composer autoload and `config` paths, such as migrations and scripts
+- Text without the `.twig` extension that a convention completes, such as an empty `@Template` annotation or `Bundle:Dir:file`
+- A directory in YAML, XML or a Console export that other code completes to a name
+- A name in a PHPDoc annotation, such as `@Template("admin/list.html.twig")`
+- Configuration that an undecided entry `configuration_import_unread` names
+- The argument of a configured method call that no configuration file read here contains, because the container export omits it
+- A path through more than one link that leads back to a directory on the path
+- A plain attribute of a `<twig:Name>` tag
+
+An unused template can be missing from the findings for these reasons.
+
+- A string that equals a template name counts as a use without proof that it is loaded.
+- Every existing name in a list of candidates counts, although Twig loads only the first one.
+- Vendor templates count as used, and so do the templates that they name.
+- A custom Twig loader that takes precedence over the filesystem loader is not seen.
+
 ### Analyze assumptions
 
 These assumptions apply to every check.
@@ -393,6 +478,10 @@ The workflow check also relies on the following assumptions.
 The workflow and event class checks also rely on the following assumption.
 
 - The default listener export describes the application's `event_dispatcher`.
+
+The template check also relies on the following assumption.
+
+- The `loader_paths` of the Twig export describe every loader that the application uses.
 
 The certain error check also relies on the following assumptions.
 

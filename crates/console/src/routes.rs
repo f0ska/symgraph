@@ -1,11 +1,11 @@
-//! Route names that the dev router can generate.
+//! Route names that the dev router can generate, and the template names in its routes.
 
 use std::{collections::BTreeSet, path::Path};
 
 use serde_json::Value;
-use symgraph_graph::{Producer, SourceFailure};
+use symgraph_graph::{Producer, SourceFailure, TemplateName};
 
-use crate::{Export, entries, exported_name, field};
+use crate::{Export, entries, exported_name, field, pointer, template_names};
 
 pub(crate) const ROUTES: Export = Export {
     command: "debug:router",
@@ -14,19 +14,29 @@ pub(crate) const ROUTES: Export = Export {
     options: &["--show-aliases"],
 };
 
-/// Reads every name that `UrlGenerator::generate` accepts for some locale.
-pub fn loaded_routes(root: &Path, command: &[String]) -> Result<BTreeSet<String>, SourceFailure> {
+#[derive(Debug, Default)]
+pub struct LoadedRoutes {
+    /// Every name that `UrlGenerator::generate` accepts for some locale.
+    pub names: BTreeSet<String>,
+    /// The names of Twig templates in the defaults of the routes.
+    pub template_names: BTreeSet<TemplateName>,
+}
+
+pub fn loaded_routes(root: &Path, command: &[String]) -> Result<LoadedRoutes, SourceFailure> {
     read_routes(&ROUTES.read(root, command)?)
 }
 
-pub(crate) fn read_routes(value: &Value) -> Result<BTreeSet<String>, SourceFailure> {
+pub(crate) fn read_routes(value: &Value) -> Result<LoadedRoutes, SourceFailure> {
     let unsupported = || ROUTES.failure("unsupported route JSON schema");
     let mut names = BTreeSet::new();
+    let mut template_names = BTreeSet::new();
     for (name, route) in entries(value).ok_or_else(unsupported)? {
         let defaults = route
             .get("defaults")
             .filter(|defaults| defaults.is_object() || defaults.is_array())
             .ok_or_else(unsupported)?;
+        let path = pointer(&pointer("", &name), "defaults");
+        template_names::collect(defaults, &path, ROUTES, &mut template_names);
         let aliases = match route.get("aliases") {
             None => Vec::new(),
             Some(aliases) => aliases
@@ -54,7 +64,10 @@ pub(crate) fn read_routes(value: &Value) -> Result<BTreeSet<String>, SourceFailu
         names.insert(name);
         names.extend(aliases);
     }
-    Ok(names)
+    Ok(LoadedRoutes {
+        names,
+        template_names,
+    })
 }
 
 fn has_locale_suffix(name: &str, canonical: &str) -> bool {

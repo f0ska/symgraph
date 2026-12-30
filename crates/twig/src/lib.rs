@@ -1,28 +1,59 @@
-//! Route names that Twig templates pass to the `path` and `url` functions.
+//! Twig templates with the names of routes and templates in their code, and the template names in
+//! YAML and XML configuration.
 
+mod calls;
+mod configuration;
 mod inputs;
 mod lexer;
+mod loader_names;
 mod routes;
+mod template_names;
 
 use std::{fs, path::Path};
 
-use symgraph_graph::{Evidence, Gap, Identity, Kind, Locator, RouteReference, TemplateRoot};
+use symgraph_graph::{
+    ComponentTemplates, Evidence, Gap, Identity, Kind, Locator, RouteReference, Template,
+    TemplateName, TemplateRoot, Undecided,
+};
 
-/// Reads every template of `roots` that lies in the project and outside the `vendor` directories.
-/// `root` must be canonical. A root or template that cannot be read becomes a route gap.
-pub fn extract(root: &Path, roots: &[TemplateRoot], vendor: &[impl AsRef<Path>]) -> Evidence {
+pub use configuration::{Configuration, extract_configuration};
+
+/// Reads every template of `roots` that lies in the project and outside the `vendor` directories,
+/// and the template names in vendor templates. `root` must be canonical. A root or project
+/// template that cannot be read becomes a route gap.
+pub fn extract(
+    root: &Path,
+    roots: &[TemplateRoot],
+    vendor: &[impl AsRef<Path>],
+    components: Option<&ComponentTemplates>,
+) -> Evidence {
     let vendor: Vec<_> = vendor.iter().map(AsRef::as_ref).collect();
     let inputs = inputs::discover(root, roots, &vendor);
+    let mut loader = loader_names::read(root, roots, &vendor, &inputs.templates);
     let mut evidence = Evidence {
         route_gaps: inputs.gaps,
+        other_template_names: loader.others,
         ..Evidence::default()
     };
     for file in inputs.templates {
-        let path = file
-            .strip_prefix(root)
-            .expect("template is within project")
-            .to_string_lossy()
-            .into_owned();
+        let path = relative(root, &file).expect("template is within project");
+        let names = loader.templates.remove(&file).unwrap_or_default();
+        evidence.templates.insert(Template {
+            path: path.clone(),
+            component_finder: components
+                .filter(|components| {
+                    names
+                        .names
+                        .iter()
+                        .any(|name| is_component(name, &components.directory))
+                })
+                .map(|components| components.locator.clone()),
+            replaces: names.replaces.map(|file| Locator::Twig {
+                path: vendor_path(root, &file, &loader.vendor[&file]),
+                line: 1,
+            }),
+            names: names.names,
+        });
         let locator = |line| Locator::Twig {
             path: path.clone(),
             line,
@@ -34,21 +65,90 @@ pub fn extract(root: &Path, roots: &[TemplateRoot], vendor: &[impl AsRef<Path>])
             continue;
         };
         match lexer::tokenize(&source) {
-            Ok(tokens) => evidence
-                .route_references
-                .extend(
-                    routes::references(&tokens).map(|(line, name)| RouteReference {
-                        name,
-                        source: Identity::new(Kind::File, path.clone()),
-                        locator: locator(line),
-                    }),
-                ),
+            Ok(tokens) => {
+                evidence
+                    .route_references
+                    .extend(
+                        routes::references(&tokens).map(|(line, name)| RouteReference {
+                            name,
+                            source: Identity::new(Kind::File, path.clone()),
+                            locator: locator(line),
+                        }),
+                    );
+                add_names(&tokens, &path, false, &mut evidence);
+            }
             Err(line) => evidence
                 .route_gaps
                 .push(gap("twig_syntax_error", locator(line))),
         }
     }
+    for (file, logical) in &loader.vendor {
+        if let Ok(source) = fs::read(file)
+            && let Ok(tokens) = lexer::tokenize(&source)
+        {
+            let path = vendor_path(root, file, logical);
+            add_names(&tokens, &path, true, &mut evidence);
+        }
+    }
     evidence
+}
+
+/// Whether the component finder opens the name. `<twig:Shop:Button>` is a template in `components`
+/// of the namespace `Shop`, whatever the configured directory is.
+fn is_component(name: &str, directory: &str) -> bool {
+    name.starts_with(directory)
+        || name
+            .strip_prefix('@')
+            .and_then(|name| name.split_once('/'))
+            .is_some_and(|(_, path)| path.starts_with("components/"))
+}
+
+/// Records what the code of one template can name.
+fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: &mut Evidence) {
+    for site in template_names::sites(tokens) {
+        let locator = Locator::Twig {
+            path: path.to_owned(),
+            line: site.line,
+        };
+        let mut is_known = site.values.is_empty();
+        for text in site.values {
+            let usable = if vendor {
+                text.can_name_template_in_vendor(site.loading)
+            } else {
+                text.can_name_template(site.loading)
+            };
+            is_known |= usable;
+            if usable {
+                evidence.template_names.insert(TemplateName {
+                    text,
+                    locator: locator.clone(),
+                    loading_site: site.loading,
+                    exact: vendor,
+                });
+            }
+        }
+        if site.loading && !is_known && !vendor {
+            evidence.undecided_template_names.insert(Undecided {
+                reason: "template_name_unknown",
+                locator: Some(locator),
+                source: Some(Identity::new(Kind::File, path)),
+            });
+        }
+    }
+}
+
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The path of a vendor template in the project. A vendor directory can be a link to a place
+/// outside it, so `logical` is the path that the loader uses.
+fn vendor_path(root: &Path, file: &Path, logical: &Path) -> String {
+    relative(root, file)
+        .or_else(|| relative(root, logical))
+        .unwrap_or_else(|| logical.to_string_lossy().into_owned())
 }
 
 fn gap(reason: &'static str, locator: Locator) -> Gap {

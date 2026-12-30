@@ -13,36 +13,45 @@ use crate::{
     method_references::MethodReferences, resolution::function_candidates, syntax::variable,
 };
 
-use super::{Body, Function};
+#[derive(Clone, Copy)]
+pub(crate) enum Body<'ast, 'arena> {
+    Statements(&'ast [Statement<'arena>]),
+    Expression(&'arena Expression<'arena>),
+}
 
 #[derive(Default)]
-pub(super) struct LocalChanges {
+pub(crate) struct LocalChanges<'arena> {
     /// A variable and the offset after which it has its new value.
     bindings: Vec<(Vec<u8>, u32)>,
+    /// The variables that `=` and `.=` write as a whole, with the value of `=`.
+    assignments: Vec<(&'arena [u8], Option<&'arena Expression<'arena>>)>,
     /// Variables that can change where no binding is visible, such as references.
     hidden: BTreeSet<Vec<u8>>,
     all_hidden: bool,
 }
 
-impl LocalChanges {
-    pub(super) fn of<'arena>(
-        function: &Function<'_, '_, 'arena>,
+impl<'arena> LocalChanges<'arena> {
+    /// `captured` are the variables that a closure takes from its parent.
+    pub(crate) fn of(
+        body: Body<'_, 'arena>,
+        returns_reference: bool,
+        captured: Option<&ClosureUseClause<'_>>,
         names: &ResolvedNames<'arena>,
         metadata: &CodebaseMetadata,
         methods: &MethodReferences<'_>,
     ) -> Self {
         let mut changes = Self {
             // A generator can yield a local variable by reference.
-            all_hidden: function.returns_reference,
+            all_hidden: returns_reference,
             ..Self::default()
         };
-        changes.capture_references(function.captured);
+        changes.capture_references(captured);
         let mut walker = Changes {
             names,
             metadata,
             methods,
         };
-        match function.body {
+        match body {
             Body::Statements(statements) => {
                 for statement in statements {
                     walker.walk_statement(statement, &mut changes);
@@ -64,18 +73,38 @@ impl LocalChanges {
         }
     }
 
-    pub(super) fn is_hidden(&self, variable: &[u8]) -> bool {
+    pub(crate) fn is_hidden(&self, variable: &[u8]) -> bool {
         self.all_hidden || self.hidden.contains(variable)
     }
 
-    pub(super) fn binds(&self, variable: &[u8]) -> bool {
+    pub(crate) fn binds(&self, variable: &[u8]) -> bool {
         self.binds_between(variable, 0, u32::MAX)
     }
 
-    pub(super) fn binds_between(&self, variable: &[u8], start: u32, end: u32) -> bool {
+    pub(crate) fn binds_between(&self, variable: &[u8], start: u32, end: u32) -> bool {
         self.bindings
             .iter()
             .any(|(name, offset)| name == variable && (start..=end).contains(offset))
+    }
+
+    /// The values that `=` gives `variable`, or None when anything except `=` and `.=` can
+    /// write it.
+    pub(crate) fn assigned_values(
+        &self,
+        variable: &[u8],
+    ) -> Option<Vec<&'arena Expression<'arena>>> {
+        let assignments = || {
+            self.assignments
+                .iter()
+                .filter(|(name, _)| *name == variable)
+        };
+        let writes = self
+            .bindings
+            .iter()
+            .filter(|(name, _)| name == variable)
+            .count();
+        (!self.is_hidden(variable) && writes == assignments().count())
+            .then(|| assignments().filter_map(|(_, value)| *value).collect())
     }
 
     fn bind(&mut self, target: &Expression<'_>, offset: u32) {
@@ -131,7 +160,7 @@ impl<'a, 'arena> Changes<'a, 'arena> {
         &self,
         arguments: &ArgumentList<'arena>,
         targets: Option<Vec<&FunctionLikeMetadata>>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         let mut unpacked = false;
         for (index, argument) in arguments.arguments.iter().enumerate() {
@@ -201,24 +230,33 @@ fn parameter<'a>(
     })
 }
 
-impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena> {
+impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges<'arena>> for Changes<'_, 'arena> {
     // Nested functions and classes have their own variables.
-    fn walk_function(&mut self, _: &'ast mago_syntax::cst::Function<'arena>, _: &mut LocalChanges) {
+    fn walk_function(
+        &mut self,
+        _: &'ast mago_syntax::cst::Function<'arena>,
+        _: &mut LocalChanges<'arena>,
+    ) {
     }
-    fn walk_class(&mut self, _: &'ast Class<'arena>, _: &mut LocalChanges) {}
-    fn walk_interface(&mut self, _: &'ast Interface<'arena>, _: &mut LocalChanges) {}
-    fn walk_trait(&mut self, _: &'ast Trait<'arena>, _: &mut LocalChanges) {}
-    fn walk_enum(&mut self, _: &'ast Enum<'arena>, _: &mut LocalChanges) {}
-    fn walk_arrow_function(&mut self, _: &'ast ArrowFunction<'arena>, _: &mut LocalChanges) {}
+    fn walk_class(&mut self, _: &'ast Class<'arena>, _: &mut LocalChanges<'arena>) {}
+    fn walk_interface(&mut self, _: &'ast Interface<'arena>, _: &mut LocalChanges<'arena>) {}
+    fn walk_trait(&mut self, _: &'ast Trait<'arena>, _: &mut LocalChanges<'arena>) {}
+    fn walk_enum(&mut self, _: &'ast Enum<'arena>, _: &mut LocalChanges<'arena>) {}
+    fn walk_arrow_function(
+        &mut self,
+        _: &'ast ArrowFunction<'arena>,
+        _: &mut LocalChanges<'arena>,
+    ) {
+    }
 
-    fn walk_closure(&mut self, closure: &'ast Closure<'arena>, changes: &mut LocalChanges) {
+    fn walk_closure(&mut self, closure: &'ast Closure<'arena>, changes: &mut LocalChanges<'arena>) {
         changes.capture_references(closure.use_clause.as_ref());
     }
 
     fn walk_anonymous_class(
         &mut self,
         class: &'ast AnonymousClass<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         if let Some(arguments) = &class.argument_list {
             self.walk_partial_argument_list(arguments, changes);
@@ -228,7 +266,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_partial_argument_list(
         &mut self,
         arguments: &'ast PartialArgumentList<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         for value in arguments
             .arguments
@@ -242,9 +280,16 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_assignment(
         &mut self,
         assignment: &'ast Assignment<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         changes.bind(assignment.lhs, assignment.span().end.offset);
+        if let Some(name) = variable(assignment.lhs)
+            && (assignment.operator.is_assign()
+                || matches!(assignment.operator, AssignmentOperator::Concat(_)))
+        {
+            let value = assignment.operator.is_assign().then_some(assignment.rhs);
+            changes.assignments.push((name, value));
+        }
         if let Expression::UnaryPrefix(UnaryPrefix {
             operator: UnaryPrefixOperator::Reference(_),
             ..
@@ -257,7 +302,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_unary_prefix(
         &mut self,
         unary: &'ast UnaryPrefix<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         match unary.operator {
             UnaryPrefixOperator::Reference(_) => changes.hide(unary.operand),
@@ -271,12 +316,16 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_unary_postfix(
         &mut self,
         unary: &'ast UnaryPostfix<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         changes.bind(unary.operand, unary.span().end.offset);
     }
 
-    fn walk_in_foreach(&mut self, foreach: &'ast Foreach<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_foreach(
+        &mut self,
+        foreach: &'ast Foreach<'arena>,
+        changes: &mut LocalChanges<'arena>,
+    ) {
         let offset = foreach.target.span().end.offset;
         if let Some(key) = foreach.target.key() {
             changes.bind(key, offset);
@@ -287,7 +336,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_try_catch_clause(
         &mut self,
         clause: &'ast TryCatchClause<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         if let Some(variable) = &clause.variable {
             changes
@@ -296,13 +345,13 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
         }
     }
 
-    fn walk_in_unset(&mut self, unset: &'ast Unset<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_unset(&mut self, unset: &'ast Unset<'arena>, changes: &mut LocalChanges<'arena>) {
         for value in &unset.values {
             changes.bind(value, unset.span().end.offset);
         }
     }
 
-    fn walk_in_global(&mut self, global: &'ast Global<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_global(&mut self, global: &'ast Global<'arena>, changes: &mut LocalChanges<'arena>) {
         for variable in &global.variables {
             if let Variable::Direct(variable) = variable {
                 changes.hidden.insert(variable.name.to_vec());
@@ -310,7 +359,11 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
         }
     }
 
-    fn walk_in_static(&mut self, statics: &'ast Static<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_static(
+        &mut self,
+        statics: &'ast Static<'arena>,
+        changes: &mut LocalChanges<'arena>,
+    ) {
         for item in &statics.items {
             changes.hidden.insert(item.variable().name.to_vec());
         }
@@ -319,7 +372,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_indirect_variable(
         &mut self,
         _: &'ast IndirectVariable<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         changes.all_hidden = true;
     }
@@ -327,20 +380,20 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_nested_variable(
         &mut self,
         _: &'ast NestedVariable<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         changes.all_hidden = true;
     }
 
     /// A jump makes the source order useless.
-    fn walk_in_goto(&mut self, _: &'ast Goto<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_goto(&mut self, _: &'ast Goto<'arena>, changes: &mut LocalChanges<'arena>) {
         changes.all_hidden = true;
     }
 
     fn walk_in_construct(
         &mut self,
         construct: &'ast Construct<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         changes.all_hidden |= construct.is_import() || matches!(construct, Construct::Eval(_));
     }
@@ -348,14 +401,14 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, LocalChanges> for Changes<'_, 'arena>
     fn walk_in_instantiation(
         &mut self,
         new: &'ast Instantiation<'arena>,
-        changes: &mut LocalChanges,
+        changes: &mut LocalChanges<'arena>,
     ) {
         if let Some(arguments) = &new.argument_list {
             self.arguments(arguments, self.constructor(new.class), changes);
         }
     }
 
-    fn walk_in_call(&mut self, call: &'ast Call<'arena>, changes: &mut LocalChanges) {
+    fn walk_in_call(&mut self, call: &'ast Call<'arena>, changes: &mut LocalChanges<'arena>) {
         let targets = match call {
             Call::Function(function) => match function.function.unparenthesized() {
                 Expression::Identifier(name) => {

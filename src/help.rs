@@ -18,7 +18,7 @@ Use the same selection for every command.
   symgraph origins <callable>       Find dispatches for registered listeners and message handlers
 
   symgraph analyze                  Check current files for broken links, entity null mismatches,
-                                    certain PHP errors and deprecated PHP
+                                    certain PHP errors, deprecated PHP and unused Twig templates
 
   symgraph rebuild                  Refresh the graph from current files
   symgraph daemon stop              Finish pending work and stop the daemon
@@ -69,6 +69,7 @@ const CHECK_DETAILS: &str = r#"  The route check covers PHP calls and the path a
   The deprecation check covers deprecated PHP in application files.
   The entity nullability check covers Doctrine attribute mappings that allow null where PHP rejects it.
   The certain error check covers a few PHP errors that occur whenever the code runs.
+  The template check covers Twig templates that no visible PHP, template or configuration uses.
   A confirmed finding names something absent from the dev exports or throws whenever it runs.
   A possible finding needs a search before you act on it.
   A deprecated finding works now and must change in a later PHP migration.
@@ -141,8 +142,8 @@ Arguments
 
 const ANALYZE: &str = r#"Usage: symgraph analyze [options]
 
-Check current files for broken links, entity null mismatches, certain PHP errors
-and deprecated PHP, and print a report. Reads the files without the daemon.
+Check current files for broken links, entity null mismatches, certain PHP errors,
+deprecated PHP and unused Twig templates, and print a report. Reads the files without the daemon.
 
 Arguments: none
 "#;

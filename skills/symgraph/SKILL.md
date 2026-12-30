@@ -9,6 +9,7 @@ description: >-
   Find entity properties and getters that reject a null their Doctrine mapping allows with symgraph analyze.
   Find PHP that certainly throws, such as a missing class, a missing argument or a method call on null, with symgraph analyze.
   Find deprecated PHP in application code and tests with symgraph analyze.
+  Find Twig templates that nothing visible uses with symgraph analyze.
 ---
 
 # SymGraph
@@ -52,6 +53,7 @@ description: >-
 - A place is `path:line`, or a Console command with a JSON pointer into its output.
 - Occurrence line → `place: source relation target (declaration) [marks]; details; via wrapper at place`.
 - Finding line → `place: level check/reason in source: subject or message; doubt=…; registration=…`.
+- `template possibly unused` at the end of a finding line → the report also lists the template of this finding as unused.
 - `[possible]`, `[unresolved]`, `[candidate]` and `[di_supported]` mark an uncertain or preferred target.
 - `[other targets possible]` → the named target is resolved, and the same call can reach targets that the query leaves out. Run `symgraph dependencies` on the source to see them.
 - Declaration of the subject, when the answer knows it → read it in the first line.
@@ -123,6 +125,8 @@ description: >-
 - The certain error check covers four shapes in application PHP: a constant of a missing class, a missing argument, a literal `null` argument and a method call on null.
 - The certain error check reports only expressions that throw whenever they run. It does not check whether anything reaches them.
 - The certain error check uses the `autoload-dev` paths only to remove findings.
+- The template check covers project templates and follows their names from PHP, configuration and Console exports through the templates that these names reach.
+- The template check counts a template that only the `autoload-dev` paths name as used.
 - The other checks and all queries skip the `autoload-dev` paths.
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
 - Another target PHP version → add `--php-version X.Y`.
@@ -143,6 +147,11 @@ description: >-
 - `property_rejects_null` → the mapping of the named property allows null and its native type rejects it.
 - `getter_rejects_null` → the mapping and the named property allow null and the native return type of the getter after `in` rejects it.
 - `property_rejects_null` or `getter_rejects_null` → find out whether the column can hold null, then correct either the mapping or the PHP type.
+- `template_not_used` or `template_used_only_by_unused` → before acting on the finding, search for the file name of the template and for its path below the template root without the extension.
+- `template_used_only_by_unused` → `subject` is another unused template that names or can name this one. Follow it to the finding of that template until the reason is `template_not_used` or a template repeats.
+- Template repeats while you follow `subject` → the shown chain is a cycle, and other unused templates can name its members too.
+- `template possibly unused` → decide whether the template is used before fixing the finding.
+- `template_name_dynamic`, `vendor_template_overridden` or `component_template` in `undecided` → run `symgraph analyze --diagnostics` and read the code at the place of the entry before calling the template at the end of the entry used or unused.
 - `deprecated` → the code works now and must change in a later PHP migration.
 - `deprecated` in code that you wrote or changed → replace the deprecated use.
 - `deprecated` elsewhere → leave the code and mention the finding.
@@ -154,11 +163,13 @@ description: >-
 - Check line says `unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
 - Check line says `complete` → the configuration was read.
 - Check line says `complete` and lists `undecided` entries → the check did not cover those entries.
-- `undecided` → count of references, registrations, mapped properties, expressions or inputs that the check could not decide or read. They are not findings.
+- `undecided` → count of references, registrations, mapped properties, expressions, templates or inputs that the check could not decide or read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
 - `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
+- `template_name_unknown` in `undecided` → a call or tag loads a template with an unknown name. It leaves no template undecided.
 - Reason for `twig_export_unavailable` → read `twig unavailable` in the output of `symgraph analyze --diagnostics`.
 - No `deprecations` finding → do not claim that the code has no deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
+- No `templates` finding → do not claim that every template is used. A string that equals a template name counts as a use.
 - No `certain_errors` finding → do not claim that the code has no PHP error.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
 - Exit status zero → a report was produced, with or without findings.

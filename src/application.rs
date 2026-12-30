@@ -49,24 +49,43 @@ pub(crate) fn analyze(
     timings: &mut Timings,
 ) -> Result<QueryResult, String> {
     let console: Evidence = phase(timings, "console", || {
-        symgraph_console::extract(&selection.root, &selection.console)
+        symgraph_console::extract_for_analysis(&selection.root, &selection.console)
     })
     .map_err(source_failure)?;
     let routes = phase(timings, "routes", || {
         symgraph_console::loaded_routes(&selection.root, &selection.console)
     });
-    let mut twig_unavailable = None;
-    let twig = phase(timings, "twig", || {
-        match symgraph_console::template_roots(&selection.root, &selection.console, &console) {
-            Ok(roots) => symgraph_twig::extract(
-                &selection.root,
-                &roots,
-                &symgraph_php::vendor_paths(&selection.root),
-            ),
-            // Templates only add references, so PHP references still report.
-            Err(failure) => {
-                twig_unavailable = Some(failure);
-                Evidence {
+    let (routes, router) = match routes {
+        Ok(loaded) => (
+            Ok(loaded.names),
+            Evidence {
+                template_names: loaded.template_names,
+                ..Evidence::default()
+            },
+        ),
+        Err(failure) => (Err(failure), Evidence::default()),
+    };
+    let vendor = symgraph_php::vendor_paths(&selection.root);
+    let (twig, configuration) = phase(timings, "twig", || {
+        let paths = symgraph_php::configuration_paths(&selection.root);
+        let configuration = symgraph_twig::extract_configuration(&symgraph_twig::Configuration {
+            root: &selection.root,
+            directories: &paths.directories,
+            vendor: &vendor,
+            php_files: &paths.php_files,
+            php_roots: &paths.php_roots,
+        });
+        let twig =
+            match symgraph_console::template_roots(&selection.root, &selection.console, &console) {
+                Ok(roots) => symgraph_twig::extract(
+                    &selection.root,
+                    &roots,
+                    &vendor,
+                    console.component_templates.as_ref(),
+                ),
+                // Templates only add references, so PHP references still report.
+                Err(failure) => Evidence {
+                    twig_failure: Some(failure),
                     route_gaps: vec![Gap {
                         reason: "twig_export_unavailable",
                         locator: None,
@@ -77,18 +96,21 @@ pub(crate) fn analyze(
                         bus: None,
                     }],
                     ..Evidence::default()
-                }
-            }
-        }
+                },
+            };
+        (twig, configuration)
     });
     let php = phase(timings, "php", || {
         symgraph_php::extract_for_analysis(&selection.root, target)
     })
     .map_err(source_failure)?;
-    let mut report = phase(timings, "checks", || {
-        symgraph_graph::analyze(&[php, twig, console], routes, target.to_string())
+    let report = phase(timings, "checks", || {
+        symgraph_graph::analyze(
+            &[php, twig, configuration, router, console],
+            routes,
+            target.to_string(),
+        )
     });
-    report.diagnostics.twig_unavailable = twig_unavailable;
     let mut stdout = serde_json::to_string(&report).map_err(|_| "cannot serialize report")?;
     stdout.push('\n');
     let diagnostics =

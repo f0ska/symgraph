@@ -47,8 +47,17 @@ return static function (ContainerConfigurator $container): void {
             ],
         ],
     ]);
-    // This root lies inside the default one, so its templates are loaded through both.
-    $container->extension('twig', ['paths' => ['%kernel.project_dir%/templates/shared' => 'shared']]);
+    // The project roots lie inside the default one, so their templates are loaded through both.
+    // A name in two roots of a namespace opens the file in the first one.
+    $container->extension('twig', [
+        'form_themes' => ['form/theme.html.twig'],
+        'paths' => [
+            '%kernel.project_dir%/templates/shared' => 'shared',
+            '%kernel.project_dir%/templates/theme' => 'shared',
+            '%kernel.project_dir%/templates/email' => 'email',
+            '%kernel.project_dir%/vendor/symfony/twig-bridge/Resources/views/Email' => 'email',
+        ],
+    ]);
     $services = $container->services();
     // Symfony decorates every workflow in dev when this service exists. The fixture omits the Stopwatch component.
     $services->set('debug.stopwatch', \stdClass::class);

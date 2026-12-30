@@ -47,6 +47,7 @@ pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report
                 source: registration.callable.cloned(),
                 locator: registration.locator.clone(),
                 registration: Some(registration.console.clone()),
+                template_possibly_unused: false,
             });
         }
     }

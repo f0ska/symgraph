@@ -64,6 +64,26 @@ pub(super) fn exact_string(ty: &TUnion) -> Option<String> {
     str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
+/// The text of every value of `ty` when Mago knows them all.
+pub(super) fn known_strings(ty: &TUnion) -> Option<Vec<String>> {
+    if ty.possibly_undefined() || ty.types.is_empty() {
+        return None;
+    }
+    ty.types
+        .iter()
+        .map(|atomic| {
+            if let Some(integer) = atomic.get_literal_int_value() {
+                return Some(integer.to_string());
+            }
+            let class = atomic.get_class_string_value();
+            let text = atomic
+                .get_literal_string_value()
+                .or_else(|| class.as_ref().map(AsRef::as_ref))?;
+            str::from_utf8(text).ok().map(str::to_owned)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ArgumentTypes<'a, 'arena> {
     pub(super) artifacts: &'a AnalysisArtifacts,

@@ -5,7 +5,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use symgraph_graph::{Evidence, Locator, TemplateRoot};
+use symgraph_graph::{ComponentTemplates, Evidence, Locator, NamePart, TemplateName, TemplateRoot};
+use symgraph_twig::{Configuration, extract_configuration};
 
 struct Directory(PathBuf);
 
@@ -38,6 +39,7 @@ fn extract(project: &Path, roots: &[&str]) -> Evidence {
     let roots: Vec<_> = roots
         .iter()
         .map(|path| TemplateRoot {
+            namespace: None,
             path: (*path).to_owned(),
             locator: Locator::Console {
                 command: "debug:twig".into(),
@@ -45,7 +47,7 @@ fn extract(project: &Path, roots: &[&str]) -> Evidence {
             },
         })
         .collect();
-    symgraph_twig::extract(project, &roots, &[project.join("vendor")])
+    symgraph_twig::extract(project, &roots, &[project.join("vendor")], None)
 }
 
 type Reference = (u32, Result<String, &'static str>);
@@ -188,6 +190,8 @@ fn templates_are_read_once_inside_the_project_and_outside_vendor() {
             "vendor/../bundle/views",
             shared.to_str().unwrap(),
             "missing",
+            // A second namespace does not repeat the gap.
+            "missing",
         ],
     );
     let read: Vec<_> = evidence
@@ -216,6 +220,568 @@ fn templates_are_read_once_inside_the_project_and_outside_vendor() {
         [
             ("twig_root_outside_project", shared.to_str().unwrap()),
             ("twig_root_unavailable", "missing"),
+        ]
+    );
+}
+
+/// `?` stands for an unknown part.
+fn pattern(name: &TemplateName) -> String {
+    name.text
+        .parts()
+        .iter()
+        .map(|part| match part {
+            NamePart::Literal(text) => text.as_str(),
+            NamePart::Unknown => "?",
+        })
+        .collect()
+}
+
+/// The path and line of a Twig or configuration file.
+fn place(locator: &Locator) -> (&str, u32) {
+    match locator {
+        Locator::Twig { path, line } | Locator::Config { path, line } => (path, *line),
+        locator => panic!("unexpected locator {locator:?}"),
+    }
+}
+
+/// The sorted names. `!` marks a name at a stock loading site.
+fn names(evidence: &Evidence) -> Vec<String> {
+    let mut names: Vec<_> = evidence
+        .template_names
+        .iter()
+        .map(|name| {
+            let mark = if name.loading_site { "!" } else { "" };
+            format!("{mark}{}", pattern(name))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn every_string_in_template_code_can_name_a_template() {
+    for (source, expected, undecided) in [
+        // Stock tags and functions.
+        ("{% extends 'a.twig' %}", &["!a.twig"][..], false),
+        (
+            "{% include 'a.twig' ignore missing with {x: 'b.twig'} only %}{% embed 'c.twig' %}{% endembed %}",
+            &["!a.twig", "!c.twig", "b.twig"],
+            false,
+        ),
+        (
+            "{% use 'a.twig' with x as y %}{% import 'b.twig' as m %}{% from 'c.twig' import m %}",
+            &["!a.twig", "!b.twig", "!c.twig"],
+            false,
+        ),
+        (
+            "{% form_theme form.with 'a.twig' 'b.twig' %}{% form_theme form with ['c.twig', 'd.twig'] only %}",
+            &["!a.twig", "!b.twig", "!c.twig", "!d.twig"],
+            false,
+        ),
+        (
+            "{{ include('a.twig') }}{{ include_only(template: 'b.twig') }}{{ source('c.twig') }}{{ block('d.twig', 'e.twig') }}",
+            &["!a.twig", "!b.twig", "!c.twig", "!e.twig", "d.twig"],
+            false,
+        ),
+        ("{% include(['a.twig', b]) %}", &["!a.twig"], true),
+        // The loader opens a file with any name.
+        (
+            "{% include 'landing' %}{{ source('a/b') }}{{ call('text') }}",
+            &["!a/b", "!landing"],
+            false,
+        ),
+        // Everything else needs no list.
+        (
+            "{% custom 'a.twig' %}{% set x = {'b.twig': ['c.twig']} %}{{ value|filter('d.twig') }}{{ call(x == 'e.twig') }}",
+            &["a.twig", "b.twig", "c.twig", "d.twig", "e.twig"],
+            false,
+        ),
+        // Text, comments and `verbatim` load nothing.
+        (
+            "'a.twig' {# {% include 'b.twig' %} #}{% verbatim %}{% include 'c.twig' %}{% endverbatim %}{{ 1 # 'd.twig'\n }}",
+            &[],
+            false,
+        ),
+        // Composed names.
+        (
+            "{{ include('a/' ~ x.y|lower ~ '/' ~ 1 ~ '.twig') }}{% set z = \"b/#{x ~ 'c'}.twig\" %}",
+            &["!a/?/1.twig", "b/?c.twig"],
+            false,
+        ),
+        (
+            "{% set x = 'a/' ~ (y ? 'b' : 'c') ~ '.twig' %}{% set x = '%s/%2$s-%%%05d.twig'|format('d', y) %}",
+            &["a/b.twig", "a/c.twig", "d/?-%?.twig"],
+            false,
+        ),
+        (
+            "{% set x = 'a/' ~ index + 1 ~ '.twig' %}{% set x = 'b/' ~ y ?? 'z' ~ '.twig' %}",
+            &["a/?.twig", "b/?.twig", "b/z.twig"],
+            false,
+        ),
+        (
+            "{% set x = 'a/' ~ call('b.twig', y ? 'c.twig') ~ '.twig' %}{{ x ~ '.twig' }}",
+            &["?.twig", "a/?.twig", "b.twig", "c.twig"],
+            false,
+        ),
+        // Every branch at a loading site is a value.
+        (
+            "{% include x == 'a.twig' ? 'b.twig' : y ?: z|default('c.twig') %}",
+            &["!b.twig", "!c.twig", "a.twig"],
+            false,
+        ),
+        (
+            "{% include 'receipt-' ~ id %}{{ 'other-' ~ id }}",
+            &["!receipt-?"],
+            false,
+        ),
+        // A name without known text.
+        ("{% extends layout %}", &[], true),
+        ("{{ include(x ~ y) }}", &[], true),
+        ("{{ include(...x) }}", &[], true),
+        ("{{ include(find('a.twig')) }}", &["a.twig"], true),
+        (
+            "{% import _self as m %}{% include x ? _self : null %}",
+            &[],
+            false,
+        ),
+        (
+            "{{ block('title') }}{{ x.include(y) }}{% block include %}{% endblock %}",
+            &[],
+            false,
+        ),
+    ] {
+        let project = Directory::new();
+        project.write("templates/a.html.twig", source);
+        let evidence = extract(&project.0, &["templates"]);
+        assert!(evidence.route_gaps.is_empty(), "{source}");
+        assert_eq!(names(&evidence), expected, "{source}");
+        let entries: Vec<_> = evidence.undecided_template_names.iter().collect();
+        assert_eq!(!entries.is_empty(), undecided, "{source}");
+        for entry in entries {
+            assert_eq!(entry.reason, "template_name_unknown");
+            assert_eq!(entry.source.as_ref().unwrap().name, "templates/a.html.twig");
+        }
+    }
+}
+
+#[test]
+fn a_name_in_a_template_has_its_line_and_the_vendor_limit() {
+    let project = Directory::new();
+    let source = "{% extends layout %}\n{% include 'a.twig' %}{% include 'landing' %}{% set x = [\n'b/' ~ x ~ '.twig', x ~ '.twig', 'b/'] %}";
+    project.write("templates/page.html.twig", source);
+    project.write("vendor/acme/views/page.html.twig", source);
+    project.write("vendor/acme/views/broken.html.twig", "{{");
+    let evidence = extract(&project.0, &["templates", "vendor/acme/views"]);
+    assert!(evidence.route_gaps.is_empty());
+    let found: Vec<_> = evidence
+        .template_names
+        .iter()
+        .map(|name| {
+            let (path, line) = place(&name.locator);
+            (pattern(name), path, line, name.exact)
+        })
+        .collect();
+    let (own, vendor) = (
+        "templates/page.html.twig",
+        "vendor/acme/views/page.html.twig",
+    );
+    assert_eq!(
+        found,
+        [
+            ("a.twig".to_owned(), own, 2, false),
+            ("a.twig".to_owned(), vendor, 2, true),
+            ("b/".to_owned(), own, 3, false),
+            ("b/?.twig".to_owned(), own, 3, false),
+            ("b/?.twig".to_owned(), vendor, 3, true),
+            ("landing".to_owned(), own, 2, false),
+            ("landing".to_owned(), vendor, 2, true),
+            ("?.twig".to_owned(), own, 3, false),
+        ]
+    );
+    let undecided: Vec<_> = evidence
+        .undecided_template_names
+        .iter()
+        .map(|entry| place(entry.locator.as_ref().unwrap()))
+        .collect();
+    assert_eq!(undecided, [(own, 1)]);
+}
+
+#[test]
+fn the_first_root_of_a_namespace_gives_a_file_its_name() {
+    let project = Directory::new();
+    let outside = Directory::new();
+    for path in [
+        "templates/page.html.twig",
+        "templates/bundles/Acme/shared.html.twig",
+        "templates/bundles/Acme/own.html.twig",
+        "templates/@at.html.twig",
+        "late/page.html.twig",
+        "late/only.html.twig",
+        "late/components/Button/index.html.twig",
+        "late/other/components/Button.html.twig",
+        "vendor/acme/views/shared.html.twig",
+        "vendor/acme/views/vendor.html.twig",
+        "vendor/early/only.html.twig",
+    ] {
+        project.write(path, "");
+    }
+    outside.write(
+        "package/linked.html.twig",
+        "{% include 'from-link.html.twig' %}",
+    );
+    symlink(outside.0.join("package"), project.0.join("vendor/linked")).unwrap();
+    let root = |namespace: Option<&str>, path: &str| TemplateRoot {
+        namespace: namespace.map(str::to_owned),
+        path: path.to_owned(),
+        locator: Locator::Console {
+            command: "debug:twig".into(),
+            path: path.to_owned(),
+        },
+    };
+    let finder = Locator::Console {
+        command: "debug:container".into(),
+        path: "/finder".into(),
+    };
+    let evidence = symgraph_twig::extract(
+        &project.0,
+        &[
+            root(None, "templates"),
+            root(None, "vendor/early"),
+            root(None, "late"),
+            root(Some("Acme"), "templates/bundles/Acme"),
+            root(Some("Acme"), "vendor/acme/views"),
+            root(Some("!Acme"), "vendor/acme/views"),
+            root(Some("Late"), "late"),
+            root(Some("Linked"), "vendor/linked"),
+        ],
+        &[project.0.join("vendor")],
+        Some(&ComponentTemplates {
+            directory: "bundles/".into(),
+            locator: finder.clone(),
+        }),
+    );
+    let templates: Vec<_> = evidence
+        .templates
+        .iter()
+        .map(|template| {
+            let names: Vec<_> = template.names.iter().map(String::as_str).collect();
+            let replaces = template.replaces.as_ref().map(|locator| place(locator).0);
+            if let Some(locator) = &template.component_finder {
+                assert_eq!(locator, &finder);
+            }
+            (
+                template.path.as_str(),
+                names,
+                replaces,
+                template.component_finder.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        templates,
+        [
+            // An anonymous component of a namespace lies below `components` in it.
+            (
+                "late/components/Button/index.html.twig",
+                vec![
+                    "@Late/components/Button/index.html.twig",
+                    "components/Button/index.html.twig"
+                ],
+                None,
+                true
+            ),
+            // The vendor root comes first, and another namespace still names the file.
+            (
+                "late/only.html.twig",
+                vec!["@Late/only.html.twig"],
+                None,
+                false
+            ),
+            (
+                "late/other/components/Button.html.twig",
+                vec![
+                    "@Late/other/components/Button.html.twig",
+                    "other/components/Button.html.twig"
+                ],
+                None,
+                false
+            ),
+            (
+                "late/page.html.twig",
+                vec!["@Late/page.html.twig"],
+                None,
+                false
+            ),
+            (
+                "templates/@at.html.twig",
+                vec!["@__main__/@at.html.twig"],
+                None,
+                false
+            ),
+            (
+                "templates/bundles/Acme/own.html.twig",
+                vec!["@Acme/own.html.twig", "bundles/Acme/own.html.twig"],
+                None,
+                true,
+            ),
+            (
+                "templates/bundles/Acme/shared.html.twig",
+                vec!["@Acme/shared.html.twig", "bundles/Acme/shared.html.twig"],
+                Some("vendor/acme/views/shared.html.twig"),
+                true,
+            ),
+            (
+                "templates/page.html.twig",
+                vec!["page.html.twig"],
+                None,
+                false
+            ),
+        ]
+    );
+    let others: Vec<_> = evidence
+        .other_template_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        others,
+        [
+            "@!Acme/shared.html.twig",
+            "@!Acme/vendor.html.twig",
+            "@Acme/vendor.html.twig",
+            "@Linked/linked.html.twig",
+            "only.html.twig",
+        ]
+    );
+    let linked = evidence.template_names.first().unwrap();
+    assert_eq!(
+        place(&linked.locator),
+        ("vendor/linked/linked.html.twig", 1)
+    );
+}
+
+#[test]
+fn links_give_a_template_more_names() {
+    let project = Directory::new();
+    project.write("templates/page.html.twig", "");
+    project.write("templates/sub/list.html.twig", "");
+    project.write("shared/part.html.twig", "");
+    let link = |target: &str, path: &str| {
+        symlink(project.0.join(target), project.0.join(path)).unwrap();
+    };
+    link("templates/page.html.twig", "templates/alias.html.twig");
+    link("shared", "templates/linked");
+    link("shared", "templates/other");
+    link("templates", "templates/sub/up");
+    let evidence = extract(&project.0, &["templates"]);
+    let names: Vec<_> = evidence
+        .templates
+        .iter()
+        .map(|template| {
+            let names: Vec<_> = template.names.iter().map(String::as_str).collect();
+            (template.path.as_str(), names)
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (
+                "shared/part.html.twig",
+                vec![
+                    "linked/part.html.twig",
+                    "other/part.html.twig",
+                    "sub/up/linked/part.html.twig",
+                    "sub/up/other/part.html.twig",
+                ]
+            ),
+            (
+                "templates/page.html.twig",
+                vec![
+                    "alias.html.twig",
+                    "page.html.twig",
+                    "sub/up/alias.html.twig",
+                    "sub/up/page.html.twig",
+                ]
+            ),
+            (
+                "templates/sub/list.html.twig",
+                vec!["sub/list.html.twig", "sub/up/sub/list.html.twig"]
+            ),
+        ]
+    );
+}
+
+fn configured(project: &Directory) -> Evidence {
+    let path = |path: &str| project.0.join(path);
+    extract_configuration(&Configuration {
+        root: &project.0,
+        directories: &[path("config")],
+        vendor: &[path("vendor")],
+        php_files: &[path("src/Kernel.php")].into(),
+        php_roots: &[path("src")].into(),
+    })
+}
+
+#[test]
+fn configuration_strings_outside_comments_are_names() {
+    let project = Directory::new();
+    project.write(
+        "config/twig.yaml",
+        r#"# 'comment.twig'
+twig:
+    form_themes: ['a.twig', b.twig, "c\\d.twig"] # comment.twig
+    e.twig: &anchor f#g.twig
+    list:
+        - h.twig
+        - !tag "i.twig"
+        - text: |
+            # j.twig
+          next: >- # comment.twig
+            k.twig
+        - |
+          text l.twig
+          more.twig
+    quoted: 'it''s # m.twig'
+    empty: |
+    map: {template: n.twig, "o":p.twig}
+when@test:
+    q: '@Shop/%name%.twig'
+    r: templates/
+    s: "\x41.twig"
+    t: ['%app.theme%/base.twig', '100%%/50% of 60%.twig', '%%a%%.twig']
+"#,
+    );
+    project.write(
+        "config/services.xml",
+        r#"<?xml version="1.0"?>
+<!-- <a>comment.twig</a> -->
+<container name="a.twig" other='b"&amp;c.twig'>
+    <argument>
+        d.twig <!-- comment.twig --></argument>
+    <argument><![CDATA[e&amp;.twig]]></argument>
+    <argument>text f.html</argument>
+    <argument>theme/%env(THEME)%.twig</argument>
+</container>
+"#,
+    );
+    let evidence = configured(&project);
+    let found = |file: &str| {
+        evidence
+            .template_names
+            .iter()
+            .filter(|name| place(&name.locator).0 == file)
+            .map(|name| {
+                assert!(name.exact && !name.loading_site);
+                (pattern(name), place(&name.locator).1)
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = |(name, line): (&str, u32)| (name.to_owned(), line);
+    assert_eq!(
+        found("config/twig.yaml"),
+        [
+            ("# j.twig", 9),
+            ("%a%.twig", 22),
+            ("100%/50% of 60%.twig", 22),
+            ("@Shop/?.twig", 19),
+            ("a.twig", 3),
+            ("b.twig", 3),
+            ("c/d.twig", 3),
+            ("e.twig", 4),
+            ("f#g.twig", 4),
+            ("h.twig", 6),
+            ("i.twig", 7),
+            ("it's # m.twig", 15),
+            ("k.twig", 11),
+            ("n.twig", 17),
+            ("p.twig", 17),
+            ("?/base.twig", 22),
+        ]
+        .map(named)
+    );
+    assert_eq!(
+        found("config/services.xml"),
+        [
+            ("a.twig", 3),
+            ("b\"&c.twig", 3),
+            ("d.twig", 5),
+            ("e&amp;.twig", 6),
+            ("theme/?.twig", 8)
+        ]
+        .map(named)
+    );
+    assert!(evidence.undecided_template_names.is_empty());
+}
+
+#[test]
+fn configuration_is_read_with_the_files_that_it_names() {
+    let project = Directory::new();
+    project.write(
+        "config/services.yaml",
+        r#"imports:
+    - ../shared/first.yml
+    - '%kernel.project_dir%/shared/second.xml'
+    - ../shared/services.php
+    - { resource: '../shared/*.yaml' }
+    - '../src/*.{php,xml}'
+    - '../shared/*.php'
+    # Read already, or not present.
+    - ../src/Kernel.php
+    - '../src/{Entity,Kernel.php}'
+    - packages/twig.php
+    - '{packages}/*.yaml'
+    - '../missing/*.yaml'
+    - ../missing.php
+    - ../vendor/acme/services.yaml
+    - ../vendor/acme/services.php
+"#,
+    );
+    project.write("shared/first.yml", "[first.twig, nested.yaml]");
+    project.write("shared/nested.yaml", "nested.twig");
+    project.write("shared/second.xml", "<a>second.twig</a>");
+    project.write("shared/unnamed.yaml", "unnamed.twig");
+    for path in [
+        "shared/services.php",
+        "src/Kernel.php",
+        "config/packages/twig.php",
+        "vendor/acme/services.php",
+    ] {
+        project.write(path, "<?php");
+    }
+    project.write("vendor/acme/services.yaml", "vendor.twig");
+    project.write("config/broken.yaml", "a: b.twig\nc: 'd");
+    project.write("config/broken.xml", "<a>c.twig</a>\n<!-- ");
+    let evidence = configured(&project);
+    assert_eq!(
+        names(&evidence),
+        [
+            "b.twig",
+            "c.twig",
+            "first.twig",
+            "nested.twig",
+            "second.twig"
+        ]
+    );
+    let undecided: Vec<_> = evidence
+        .undecided_template_names
+        .iter()
+        .map(|entry| (entry.reason, place(entry.locator.as_ref().unwrap())))
+        .collect();
+    let unread = |line| {
+        (
+            "configuration_import_unread",
+            ("config/services.yaml", line),
+        )
+    };
+    assert_eq!(
+        undecided,
+        [
+            unread(4),
+            unread(5),
+            unread(6),
+            unread(7),
+            ("configuration_syntax_error", ("config/broken.xml", 2)),
+            ("configuration_syntax_error", ("config/broken.yaml", 2)),
         ]
     );
 }

@@ -1,6 +1,6 @@
 # SymGraph experiments
 
-The original measurements below describe cold standalone execution. Later checks cover [Console callable evidence](#console-callable-evidence), [`analyze` on real applications](#analyze-on-real-applications) and [agent behavior](#agent-trials). The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
+The original measurements below describe cold standalone execution. Later checks cover [Console callable evidence](#console-callable-evidence), [`analyze` on real applications](#analyze-on-real-applications), [template use](#template-use-on-real-applications) and [agent behavior](#agent-trials). The [daemon and CLI specification](daemon.md) defines the current default, which can reuse an in-memory graph. The fixture linked PHP calls, event dispatches, listener registrations and service wiring. In one development container, each fresh invocation took about 9–12 seconds, with up to about 1.31 GiB of sampled process-tree RSS. Graph lookup took at most 16 ms across both passes.
 
 ## Reproduce
 
@@ -112,6 +112,51 @@ A `confirmed` finding counted as true when the exact name was absent from the ex
 The seven undecided listeners declare no parameters. The run did not measure missed broken links.
 
 Seven runs on the largest application, each without another `analyze` run beside it, had two ranges. Five took 21.8–22.9 seconds, with about 12 seconds of PHP extraction and 9 seconds of Console phases. The other two took about 38 seconds, because Symfony rebuilt its dev container during the Console phase after source changes. The other applications ran three at a time in 15–25 seconds each.
+
+## Template use on real applications
+
+On 2026-12-30, the [template check](prototype.md#templates) ran against five private Symfony applications in their dev containers. `Used` counts the templates that a proven use reaches.
+
+| Application | Templates | Used | Findings | Undecided |
+| --- | ---: | ---: | ---: | ---: |
+| A | 1,138 | 992 | 79 | 67 |
+| B | 520 | 451 | 13 | 56 |
+| C | 66 | 56 | 8 | 2 |
+| D | 53 | 48 | 5 | 0 |
+| E | 163 | 102 | 4 | 57 |
+
+Of the 109 findings, 107 have the reason `template_not_used`. All 16 route findings of application A lie in reported templates and carry the mark.
+
+Two text searches that did not use the evidence of the check looked for a missed use, and neither found one.
+
+- The file name of each reported template and its path without the extension, in all project and vendor text except compiled caches. Every hit names another file, lies in another reported template, or is a comment or an unrelated word.
+- Every string of the project that ends in `twig` and is not the complete name of a template. The code was read from each string to the templates that it can name. None of them is a finding.
+
+A plain text search lists the templates whose path below `templates` ends no string in PHP, Twig or YAML. The check agrees with a third of that list.
+
+| Application | Listed by the search | Also reported | Used through a chain | Undecided | Reported, but not listed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 162 | 71 | 31 | 60 | 8 |
+| B | 68 | 13 | 1 | 54 | 0 |
+| C | 10 | 7 | 1 | 2 | 1 |
+| D | 5 | 5 | 0 | 0 | 0 |
+| E | 54 | 4 | 1 | 49 | 0 |
+
+No template is undecided only through a name with just a suffix as text. The search misses nine findings. Seven of these templates share their path with a template of another namespace, and only a reported template names the other two.
+
+A string counts as a use without proof that it is loaded. The next table shows how many used templates would lose their use if only the names at stock calls, tags and attributes counted. The last four columns count those that a string at another place names directly. A template with several such places counts in each.
+
+| Application | Lose their use | Application PHP | Tests | YAML and XML | Vendor PHP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 301 | 241 | 4 | 9 | 0 |
+| B | 117 | 107 | 0 | 0 | 1 |
+| C | 12 | 10 | 0 | 0 | 2 |
+| D | 8 | 8 | 0 | 0 | 0 |
+| E | 39 | 37 | 0 | 0 | 1 |
+
+The other 59 are named only in templates that lose their use.
+
+The whole feature added at most 0.4 seconds to a run. On application A, runs took 12.1 seconds before it and 12.4 seconds with it, with 1.49 and 1.50 GB of peak memory. The other applications took 4.4–7.8 seconds in both cases.
 
 ## Agent trials
 

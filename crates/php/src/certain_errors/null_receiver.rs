@@ -6,9 +6,9 @@ use mago_codex::{consts::POSSIBLY_FALSY_CLASS_NAMES, metadata::CodebaseMetadata}
 use mago_span::{HasSpan, Span};
 use mago_syntax::cst::*;
 
-use crate::{declaration_limits::DeclarationLimits, syntax};
+use crate::{declaration_limits::DeclarationLimits, local_changes::LocalChanges, syntax};
 
-use super::{Verdict, local_changes::LocalChanges};
+use super::Verdict;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Empty {
@@ -22,7 +22,7 @@ pub(super) fn proven_empty(
     statements: &[Statement<'_>],
     call: Span,
     variable: &[u8],
-    changes: &LocalChanges,
+    changes: &LocalChanges<'_>,
 ) -> Option<Empty> {
     let mut path = Path {
         call,

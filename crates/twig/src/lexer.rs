@@ -9,14 +9,26 @@ pub(crate) enum Token<'a> {
     /// `{{`
     Variable,
     Name(&'a [u8]),
-    /// A complete string literal. `None` when its value is not decoded.
+    /// The digits at the start of a number.
+    Number(&'a [u8]),
+    /// A complete string literal, or a text part of an interpolated string. `None` when its
+    /// value is not decoded.
     String(Option<String>),
     /// An opening bracket, or the `"` or `#` that starts an interpolated string or its expression.
     Open(u8),
     Close,
     Comma,
+    /// `.` or `?.`
     Dot,
     Pipe,
+    /// `~`
+    Concat,
+    /// `??`
+    Coalesce,
+    /// `?`, also as the start of `?:`.
+    Question,
+    /// `+`, `-`, `*`, `/` or `%`
+    Arithmetic,
     /// `=` or `:`, which separate an argument name from its value.
     Assign,
     Other,
@@ -155,18 +167,34 @@ impl<'a> Lexer<'a> {
                 }
                 b',' => (Token::Comma, 1),
                 b'|' => (Token::Pipe, 1),
+                b'~' => (Token::Concat, 1),
+                b'+' | b'-' | b'*' | b'/' | b'%' => (Token::Arithmetic, 1),
+                b'?' if rest.starts_with(b"??") => (Token::Coalesce, 2),
+                b'?' if rest.starts_with(b"?.") => (Token::Dot, 2),
+                b'?' => (Token::Question, 1),
                 b'.' if rest.starts_with(b"...") => (Token::Other, 3),
                 b'.' if rest.starts_with(b"..") => (Token::Other, 2),
                 b'.' => (Token::Dot, 1),
-                b'=' if matches!(rest.get(1), Some(b'=' | b'>')) => (Token::Other, 2),
-                b'=' | b':' => (Token::Assign, 1),
+                b':' => (Token::Assign, 1),
+                b'=' | b'!' | b'<' | b'>' => {
+                    let length = rest
+                        .iter()
+                        .position(|byte| !matches!(byte, b'=' | b'!' | b'<' | b'>'))
+                        .unwrap_or(rest.len());
+                    let token = if &rest[..length] == b"=" {
+                        Token::Assign
+                    } else {
+                        Token::Other
+                    };
+                    (token, length)
+                }
                 byte if name_byte(byte) => {
                     let length = rest
                         .iter()
                         .position(|&byte| !name_byte(byte))
                         .unwrap_or(rest.len());
                     let token = if byte.is_ascii_digit() {
-                        Token::Other
+                        Token::Number(&rest[..length])
                     } else {
                         Token::Name(&rest[..length])
                     };
@@ -182,6 +210,7 @@ impl<'a> Lexer<'a> {
     fn double_quoted(&mut self) -> Option<()> {
         let start = self.cursor;
         self.cursor += 1;
+        let mut text = self.cursor;
         let mut interpolated = false;
         loop {
             match *self.rest().first()? {
@@ -192,24 +221,37 @@ impl<'a> Lexer<'a> {
                         self.push(start, Token::Open(b'"'));
                         interpolated = true;
                     }
+                    self.text(text);
                     self.push(self.cursor, Token::Open(b'#'));
                     self.cursor += 2;
                     self.expression(b"}")?;
                     self.push(self.cursor, Token::Close);
+                    text = self.cursor;
                 }
                 _ => self.cursor += 1,
             }
         }
         if interpolated {
+            self.text(text);
             self.push(self.cursor, Token::Close);
         } else {
             self.push(
                 start,
-                Token::String(unescape(&self.code[start + 1..self.cursor])),
+                Token::String(unescape(&self.code[text..self.cursor])),
             );
         }
         self.cursor += 1;
         Some(())
+    }
+
+    /// Pushes the text part of an interpolated string from `start` to the cursor.
+    fn text(&mut self, start: usize) {
+        if start < self.cursor {
+            self.push(
+                start,
+                Token::String(unescape(&self.code[start..self.cursor])),
+            );
+        }
     }
 }
 
