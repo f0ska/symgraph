@@ -4,6 +4,23 @@ Checks that find broken links between PHP and Symfony configuration, mismatches 
 
 ## Next in priority order
 
+Incorrect behavior of existing features comes first. New features come after it, starting with Twig. The order follows a review of the agent sessions that used SymGraph on real applications from 2026-12-23 to 2026-12-30.
+
+### Fix existing features
+
+- [ ] **Command help** — Only `symgraph --help` and `symgraph -h` work. After a command, `--help` fails with an error such as `unknown option`, and a query takes `-h` as its subject. Agents tried to get the help of `analyze` about 20 times. Make both options work after every command, including `rebuild`, `daemon stop` and `update`. The help explains the arguments, options, defaults and exit status of the command, and says so when it takes no arguments. It works outside an application and exits with zero.
+- [ ] **Console failures** — A Console command that starts and then exits with an error is reported only as `debug:container: Console command failed`, also with `--diagnostics`. Agents met this in at least five runs, and the message does not tell whether the host, the path or the command is wrong. Name at least the exit status, and decide how much of the command's stderr can be shown without exposing secrets.
+
+### Add new features
+
+1. [ ] **Twig template use** — Connect templates to every place that can name them: PHP render calls, the `#[Template]` attribute, Twig tags and functions such as `include`, `extends`, `use` and `from`, and configuration such as form themes. Mark a finding in a template that nothing visible uses. In one application, a text search found no use of the templates behind 15 of 16 confirmed route findings. Keep dynamic template names undecided. This is the first part of the [Twig graph coverage](#graph-coverage).
+2. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
+3. [ ] **Short output** — Offer a compact text report. Agents write their own scripts to read the JSON or cut it off.
+4. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
+5. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
+
+### Maintain the checks
+
 Maintain the checks of the [`analyze` command](prototype.md#analyze). The [certain error check](prototype.md#certain-errors) reports a Mago issue only when native declarations and control flow prove that PHP throws. Every other PHP type error remains the responsibility of Mago. Each finding has one of three levels.
 
 - `confirmed` means that the code is wrong under the [documented assumptions](prototype.md#analyze-assumptions). The exact route, workflow, place or transition name is absent from the stock Symfony exports, or the PHP expression throws whenever it runs. It can be wrong in an atypical application.
@@ -25,6 +42,10 @@ Two proposals were rejected.
 The planned route, workflow, event class, deprecation, entity nullability and certain error checks are implemented. The [first run on real applications](experiment.md#analyze-on-real-applications) covered the first three. It found no false finding, so no exception was added. No further check has a priority yet.
 
 Later use on a Symfony bundle and its demo application found one false finding, for `simple_array` columns, and it became an exception of the entity nullability check.
+
+The certain error check stays. In the reviewed sessions its six findings on work applications were all correct. One of them stopped a call that the agent had just broken and that no test covered.
+
+Two defects in those sessions were found by other means. A return type named a concrete Symfony class that debug mode decorates, and a form passed null to a setter that rejects it. Each is a single case, so neither justifies a new check yet.
 
 ## Implemented
 
@@ -78,7 +99,7 @@ Keep these features working and fix defects. Extend them only for a real applica
 
 In trials on a representative application, agents without SymGraph answered 12 of 12 Workflow and 9 of 9 Twig navigation questions correctly. Reconsider these areas when a real task shows a gap.
 
-- [ ] **Twig** — Connect PHP render calls to templates, follow template dependencies and resolve references back to routes and PHP callables.
+- [ ] **Twig** — After [template use](#add-new-features), resolve template references back to routes and PHP callables.
 - [ ] **Routing** — Link loaded route names and defaults to controller callables.
 - [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
 - [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
@@ -92,7 +113,7 @@ In trials on a representative application, agents without SymGraph answered 12 o
 ### Agent evaluation
 
 - [ ] Extend the [fixture trials](experiment.md#agent-trials) to matched investigations with and without SymGraph on a representative application. Compare answer completeness, unsupported conclusions, tool calls, token use and elapsed time.
-- [ ] Find out why agents skip the graph queries. During the rewrite of a Symfony bundle, agents ran `analyze` about 70 times and `dependencies`, `references` and `origins` never. `analyze` reported nothing except the false `simple_array` finding, which is now fixed. The project has few routes and events and no workflows, so repeat the observation on a larger application before drawing conclusions.
+- [ ] Find out why agents skip the graph queries. In the reviewed sessions, 21 of 74 ran `analyze`, one ran `callers`, and none ran `references`, `dependencies` or `origins`. The applications included large ones with many routes, events and workflows. About 44 assignments to search agents concerned calls or listeners, and none mentioned SymGraph. Check first whether those agents know about the skill.
 
 ### Performance
 
