@@ -5,9 +5,12 @@ mod wiring;
 mod workflows;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    io,
+    os::unix::process::ExitStatusExt,
     path::Path,
-    process::Command,
+    process::{Command, ExitStatus},
 };
 
 use serde_json::Value;
@@ -57,28 +60,39 @@ impl Export<'_> {
         } else {
             program.into()
         };
+        let environment = format!("--env={ENVIRONMENT}");
+        let export = [self.command, &environment, "--format=json"]
+            .into_iter()
+            .chain(self.options.iter().copied())
+            .chain(["--no-interaction", "--no-ansi"])
+            .collect::<Vec<_>>();
         let captured = Command::new(executable)
             .current_dir(root)
             .args(arguments)
-            .args([
-                self.command,
-                &format!("--env={ENVIRONMENT}"),
-                "--format=json",
-            ])
-            .args(self.options)
-            .args(["--no-interaction", "--no-ansi"])
+            .args(&export)
             .output()
-            .map_err(|_| self.failure("could not start Console"))?;
+            .map_err(|error| self.failure(start_failure(&error)))?;
+        // The output can contain secrets, so a failure only tells how to see it.
+        let unusable = |problem: &str| {
+            self.failure(format!(
+                "{problem}. To see its output, which can contain secrets, run your Console command with these arguments: {}",
+                export.join(" ")
+            ))
+        };
         if !captured.status.success() {
-            return Err(self.failure("Console command failed"));
+            return Err(unusable(&exit_failure(captured.status)));
         }
-        serde_json::from_slice(&captured.stdout).map_err(|_| self.failure("invalid JSON"))
+        if captured.stdout.trim_ascii().is_empty() {
+            return Err(unusable("Console command wrote nothing to stdout"));
+        }
+        serde_json::from_slice(&captured.stdout)
+            .map_err(|_| unusable("Console command wrote invalid JSON to stdout"))
     }
 
-    fn failure(self, reason: &'static str) -> SourceFailure {
+    fn failure(self, reason: impl Into<Cow<'static, str>>) -> SourceFailure {
         SourceFailure {
             producer: self.producer,
-            reason,
+            reason: reason.into(),
         }
     }
 
@@ -88,6 +102,34 @@ impl Export<'_> {
             path: path.to_owned(),
         }
     }
+}
+
+fn start_failure(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => {
+            "could not start Console: the program or its interpreter was not found"
+        }
+        io::ErrorKind::PermissionDenied => {
+            "could not start Console: permission to run the program was denied"
+        }
+        _ => "could not start Console",
+    }
+}
+
+fn exit_failure(status: ExitStatus) -> String {
+    let Some(code) = status.code() else {
+        return match status.signal() {
+            Some(signal) => format!("Console command failed: signal {signal} stopped it"),
+            None => "Console command failed".to_owned(),
+        };
+    };
+    let meaning = match code {
+        126 => ", which usually means that a program cannot be executed",
+        127 => ", which usually means that a program was not found",
+        255 => ", which usually means a PHP fatal error or a failed ssh connection",
+        _ => "",
+    };
+    format!("Console command failed with exit status {code}{meaning}")
 }
 
 pub fn extract(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {

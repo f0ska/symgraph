@@ -143,6 +143,7 @@ description: >-
 - `undecided` → count of references, registrations, mapped properties, expressions or inputs that the check could not decide or read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
 - `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
+- Reason for `twig_export_unavailable` → read `twig_unavailable` in the output of `symgraph analyze --diagnostics`.
 - No `deprecations` finding → do not claim that the code has no deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
 - No `certain_errors` finding → do not claim that the code has no PHP error.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
@@ -150,6 +151,7 @@ description: >-
 - Number of findings → read `total`.
 - Nonzero exit status → no report was produced.
 - Reason for a nonzero exit status → read stderr.
+- Stderr says that a Console command failed or wrote no usable JSON → run the project's Console command with the arguments that stderr names, and print only its stderr and the first lines of its stdout, because the full export can contain secrets.
 
 ### What does analyze assume?
 

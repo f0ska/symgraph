@@ -144,6 +144,9 @@ pub struct CheckDiagnostics {
 #[derive(Debug, Serialize)]
 pub struct ReportDiagnostics {
     pub environment: &'static str,
+    /// Why no Twig template was read. The route check still reports PHP references.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twig_unavailable: Option<SourceFailure>,
     pub checks: Vec<CheckDiagnostics>,
 }
 
@@ -173,6 +176,7 @@ pub fn analyze(
         checks: Vec::new(),
         diagnostics: ReportDiagnostics {
             environment: ENVIRONMENT,
+            twig_unavailable: None,
             checks: Vec::new(),
         },
     };

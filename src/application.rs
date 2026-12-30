@@ -55,6 +55,7 @@ pub(crate) fn analyze(
     let routes = phase(timings, "routes", || {
         symgraph_console::loaded_routes(&selection.root, &selection.console)
     });
+    let mut twig_unavailable = None;
     let twig = phase(timings, "twig", || {
         match symgraph_console::template_roots(&selection.root, &selection.console, &console) {
             Ok(roots) => symgraph_twig::extract(
@@ -63,27 +64,31 @@ pub(crate) fn analyze(
                 &symgraph_php::vendor_paths(&selection.root),
             ),
             // Templates only add references, so PHP references still report.
-            Err(_) => Evidence {
-                route_gaps: vec![Gap {
-                    reason: "twig_export_unavailable",
-                    locator: None,
-                    owner: None,
-                    relation: None,
-                    target_kind: None,
-                    possible_targets: None,
-                    bus: None,
-                }],
-                ..Evidence::default()
-            },
+            Err(failure) => {
+                twig_unavailable = Some(failure);
+                Evidence {
+                    route_gaps: vec![Gap {
+                        reason: "twig_export_unavailable",
+                        locator: None,
+                        owner: None,
+                        relation: None,
+                        target_kind: None,
+                        possible_targets: None,
+                        bus: None,
+                    }],
+                    ..Evidence::default()
+                }
+            }
         }
     });
     let php = phase(timings, "php", || {
         symgraph_php::extract_for_analysis(&selection.root, target)
     })
     .map_err(source_failure)?;
-    let report = phase(timings, "checks", || {
+    let mut report = phase(timings, "checks", || {
         symgraph_graph::analyze(&[php, twig, console], routes, target.to_string())
     });
+    report.diagnostics.twig_unavailable = twig_unavailable;
     let mut stdout = serde_json::to_string(&report).map_err(|_| "cannot serialize report")?;
     stdout.push('\n');
     let diagnostics =

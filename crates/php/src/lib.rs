@@ -305,7 +305,7 @@ fn extract_at(
 fn failure(reason: &'static str) -> SourceFailure {
     SourceFailure {
         producer: Producer::Php,
-        reason,
+        reason: reason.into(),
     }
 }
 

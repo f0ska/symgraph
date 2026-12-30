@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::Serialize;
 
 mod analysis;
@@ -399,8 +401,8 @@ pub struct TemplateRoot {
     pub locator: Locator,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SourceFailure {
     pub producer: Producer,
-    pub reason: &'static str,
+    pub reason: Cow<'static, str>,
 }

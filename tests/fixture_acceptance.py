@@ -498,6 +498,8 @@ class Acceptance(unittest.TestCase):
                     for mode in ((), ("--diagnostics",)):
                         run = self.run_cli(*mode, "dependencies", PROCESS, cwd=root)
                         self.expect_failure(run, command)
+                        if status:
+                            self.assertIn(f"exit status {status}".encode(), run.stderr)
                     self.expect_failure(self.analyze("--diagnostics", cwd=root), command)
 
     def test_analyze_routes(self):
@@ -651,6 +653,13 @@ class Acceptance(unittest.TestCase):
                 check = report["checks"][0]
                 self.assertEqual(check["status"], "complete")
                 self.assertIn({"reason": "twig_export_unavailable", "count": 1}, check["undecided"])
+                diagnostics = json.loads(next(line.removeprefix("diagnostics ")
+                                              for line in run.stderr.decode().splitlines()
+                                              if line.startswith("diagnostics ")))
+                failure = diagnostics["twig_unavailable"]
+                self.assertEqual(failure["producer"], "twig")
+                if status:
+                    self.assertIn(f"exit status {status}", failure["reason"])
 
     def test_analyze_rejects_query_options(self):
         for arguments, diagnostic in (

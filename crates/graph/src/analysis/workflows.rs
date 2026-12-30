@@ -37,7 +37,9 @@ impl Item {
 
 pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report: &mut Report) {
     const CHECK: &str = "workflows";
-    let unavailable = evidence.iter().find_map(|source| source.workflow_failure);
+    let unavailable = evidence
+        .iter()
+        .find_map(|source| source.workflow_failure.clone());
     let workflows: Vec<_> = evidence
         .iter()
         .flat_map(|source| &source.workflows)

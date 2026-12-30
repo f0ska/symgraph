@@ -1297,8 +1297,56 @@ fn workflows_are_read_by_class_and_arguments_across_container_views() {
         let failure = evidence.workflow_failure.unwrap();
         assert_eq!(
             (failure.producer, failure.reason),
-            (Producer::Container, "unsupported workflow definition")
+            (
+                Producer::Container,
+                "unsupported workflow definition".into()
+            )
         );
         *ordinary.pointer_mut(path).unwrap() = original;
+    }
+}
+
+#[test]
+fn failed_export_names_its_cause_and_how_to_see_the_output() {
+    let hint = ". To see its output, which can contain secrets, \
+                run your Console command with these arguments: \
+                debug:container --env=dev --format=json --show-hidden --no-interaction --no-ansi";
+    for (command, problem, hint) in [
+        (
+            &["/nonexistent/console"][..],
+            "could not start Console: the program or its interpreter was not found",
+            "",
+        ),
+        (
+            &["/"],
+            "could not start Console: permission to run the program was denied",
+            "",
+        ),
+        (
+            &["sh", "-c", "echo private; echo private >&2; exit 3"],
+            "Console command failed with exit status 3",
+            hint,
+        ),
+        (
+            &["sh", "-c", "exit 255"],
+            "Console command failed with exit status 255, \
+             which usually means a PHP fatal error or a failed ssh connection",
+            hint,
+        ),
+        (
+            &["sh", "-c", "kill -9 $$"],
+            "Console command failed: signal 9 stopped it",
+            hint,
+        ),
+        (&["true"], "Console command wrote nothing to stdout", hint),
+        (
+            &["sh", "-c", "echo private"],
+            "Console command wrote invalid JSON to stdout",
+            hint,
+        ),
+    ] {
+        let command: Vec<_> = command.iter().map(|&word| word.to_owned()).collect();
+        let failure = HIDDEN_CONTAINER.read(Path::new("/"), &command).unwrap_err();
+        assert_eq!(failure.reason, format!("{problem}{hint}"));
     }
 }

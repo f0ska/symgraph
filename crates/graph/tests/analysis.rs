@@ -250,7 +250,7 @@ fn failed_route_export_leaves_only_undecided_evidence() {
         &evidence,
         Err(SourceFailure {
             producer: Producer::Router,
-            reason: "Console command failed",
+            reason: "Console command failed".into(),
         }),
         "8.6.0".into(),
     );
@@ -482,7 +482,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
     evidence[1].workflows.clear();
     evidence[1].workflow_failure = Some(SourceFailure {
         producer: Producer::Container,
-        reason: "unsupported workflow definition",
+        reason: "unsupported workflow definition".into(),
     });
     let report = analyze(&evidence, Ok(Default::default()), "8.6.0".into());
     assert!(report.findings.is_empty());
@@ -491,7 +491,11 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
     assert_eq!((check.status, check.examined), (Status::Unavailable, 0));
     assert_eq!(check.undecided[0].count, 1);
     assert_eq!(
-        report.diagnostics.checks[1].unavailable.unwrap().reason,
+        report.diagnostics.checks[1]
+            .unavailable
+            .as_ref()
+            .unwrap()
+            .reason,
         "unsupported workflow definition"
     );
 }

@@ -8,7 +8,7 @@ Incorrect behavior of existing features comes first. New features come after it,
 
 ### Fix existing features
 
-- [ ] **Console failures** — A Console command that starts and then exits with an error is reported only as `debug:container: Console command failed`, also with `--diagnostics`. Agents met this in at least five runs, and the message does not tell whether the host, the path or the command is wrong. Name at least the exit status, and decide how much of the command's stderr can be shown without exposing secrets.
+No known defect is open.
 
 ### Add new features
 
@@ -75,6 +75,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys, and resolve a method that a class inherits from a parent or a trait.
 - [x] **Console wrapper scripts** — Execute a script passed to `--console` directly when its shebang names an interpreter other than PHP.
 - [x] **Command help** — Explain the arguments, options and exit status of every command through `-h` or `--help`, without an application.
+- [x] **Console failures** — Name the exit status or signal of a failed Console command and the arguments that reproduce it, without showing its output.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.

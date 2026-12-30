@@ -61,7 +61,7 @@ php bin/console debug:event-dispatcher --env=dev --format=json --no-interaction 
 
 Read stock Messenger handler registrations, sender maps, attribute fallback declarations and receiver locator keys from the merged container views. Bus eligibility comes from ordinary shared, undecorated stock `MessageBus` definitions tagged `messenger.bus`. Resolve sender names through the typed sender locator and retain typed receiver injections independently of sender routes. Messenger uses the existing container exports.
 
-Validate the actual exported shape before interpreting fields. A failed command, invalid JSON or unsupported top-level schema fails the query with a nonzero status and a sanitized diagnostic identifying the source. A recognized record with missing target information contributes to partial coverage. Keep raw Console payloads, scalar argument values and environment values out of results, logs and saved fixtures.
+Validate the actual exported shape before interpreting fields. A failed command, invalid JSON or unsupported top-level schema fails the query with a nonzero status and a sanitized diagnostic identifying the source. For a Console command that fails or writes no valid JSON to stdout, the diagnostic names the exit status or signal and the arguments of the export, so that the user can run it and see its output. The diagnostic never contains that output or the `--console` command, because both can hold secrets. A recognized record with missing target information contributes to partial coverage. Keep raw Console payloads, scalar argument values and environment values out of results, logs and saved fixtures.
 
 ## Joining facts
 
@@ -169,7 +169,7 @@ A `confirmed` finding means that the code is wrong under the [assumptions](#anal
 
 Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the route check.
 
-`--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check and lists at most 50 undecided locators per check. Separate lines report phase timings.
+`--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check or Twig export and lists at most 50 undecided locators per check. Separate lines report phase timings.
 
 The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
 
@@ -216,7 +216,7 @@ The name is the `name` argument, positional or named. It is decided only when it
 | Reason | Case |
 |---|---|
 | `route_name_unknown` | The name is not one complete string literal, or the literal has a control or numeric escape. |
-| `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. |
+| `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. With `--diagnostics`, `twig_unavailable` holds the reason. |
 | `twig_root_unavailable` | A root, or a template link under it, is missing or unreadable in the local project. |
 | `twig_root_outside_project` | A root, or a link under it, leads outside the project and the vendor tree. |
 | `twig_file_unreadable` | A template cannot be read. |
