@@ -256,7 +256,13 @@ esac
     fn only_a_launched_command_without_the_opt_out_checks() {
         let sandbox = Sandbox::new("silent");
         sandbox.write_record(0);
-        for arguments in [&["--help"][..], &["--skill"], &["--version"]] {
+        for arguments in [
+            &["--help"][..],
+            &["analyze", "--help"],
+            &["update", "--help"],
+            &["--skill"],
+            &["--version"],
+        ] {
             let output = sandbox.run(arguments);
             assert!(output.status.success(), "{arguments:?}");
             assert!(output.stderr.is_empty(), "{arguments:?}");

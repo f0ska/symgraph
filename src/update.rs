@@ -18,15 +18,6 @@ use release::{Releases, Version};
 
 pub(crate) use check::{INVOCATION as CHECK_INVOCATION, on_launch, run as run_check};
 
-pub(crate) const HELP: &str = r#"
-Updates
-  symgraph update        Install the latest release over this executable
-
-At most once a day, a command starts a background check for a newer release on GitHub.
-While one is known, each command names it in one line on stderr.
-Set SYMGRAPH_NO_UPDATE_CHECK=1 to disable the check and this line.
-"#;
-
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Installs the latest release over the running executable if it is newer.

@@ -13,71 +13,13 @@ use symgraph_php::TargetVersion;
 mod application;
 mod client;
 mod daemon;
+mod help;
 mod project;
 mod protocol;
 mod runtime;
 #[cfg(feature = "self-update")]
 mod update;
 
-const HELP: &str = r#"SymGraph — explore PHP and Symfony dependencies
-
-Select the local Symfony application directory and its trusted Console command.
-  --project DIR   Symfony application directory (default current directory)
-  --console CMD   Quoted script path or command prefix (default "php bin/console")
-
-Use the same selection for every command.
-
-  symgraph references <subject>     Find uses, registrations and possible dispatch origins
-  symgraph dependencies <subject>   Find outgoing dependencies
-  symgraph callers <callable>       Find direct PHP calls
-  symgraph origins <callable>       Find dispatches for registered listeners and message handlers
-
-  symgraph analyze                  Check current files for broken links, entity null mismatches,
-                                    certain PHP errors and deprecated PHP
-
-Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
-The 'event:<key>' subject selects the default dispatcher.
-Each indexed additional dispatcher costs one extra Console export per build.
-Message references show direct dispatches and possible origins through one PHP wrapper across buses.
-Message dependencies show configured handlers and sender routes.
-Messenger origins match registered type and wildcard keys on a confirmed bus.
-Messenger facts describe dispatch sites and configuration. Runtime delivery requires separate evidence.
-Use the PHP callable name to find dispatch sites for a listener or message handler.
-  symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
-  symgraph callers 'App\Repository\OrderRepository::save' --limit 10
-
-Query options
-  --arg INDEX=VALUE  Require an exact known string at a zero-based position (callers only, repeatable)
-  --limit N       Return at most N occurrences (default 50)
-  --offset N      Skip the first N occurrences (default 0)
-  --standalone    Read current files once without using the daemon
-  --diagnostics   Show coverage and timings on stderr
-
-A filtered result excludes sites where a required positional string is unknown.
-
-Checks
-  analyze reads current files in its own process and takes no subject or query options.
-  --php-version X.Y[.Z]  Analyze PHP for this version (default the newest that Mago knows)
-  The route check covers PHP calls and the path and url functions in Twig templates.
-  The workflow check covers application listeners of workflow.* events.
-  The event class check covers application listeners of event classes that are never constructed.
-  The deprecation check covers deprecated PHP in application files.
-  The entity nullability check covers Doctrine attribute mappings that allow null where PHP rejects it.
-  The certain error check covers a few PHP errors that occur whenever the code runs.
-  A confirmed finding names something absent from the dev exports or throws whenever it runs.
-  A possible finding needs a search before you act on it.
-  A deprecated finding works now and must change in a later PHP migration.
-  The exit status is zero whenever a report is produced, with or without findings.
-
-The daemon starts on demand. Local edits do not refresh the graph.
-  symgraph rebuild       Refresh the graph from current files
-  symgraph daemon stop   Finish pending work and stop the daemon
-
-  -h, --help      Show this help
-  --version       Show version information
-
-For coding agents, run symgraph --skill to print the embedded SKILL.md.
-"#;
 const SKILL: &str = include_str!("../skills/symgraph/SKILL.md");
 
 enum Command {
@@ -292,6 +234,13 @@ fn timing(phase: &str, elapsed: Duration) {
     eprintln!("timing {phase} {:.6}s", elapsed.as_secs_f64());
 }
 
+fn print_information(text: &str) -> Result<(), String> {
+    io::stdout()
+        .lock()
+        .write_all(text.as_bytes())
+        .map_err(|_| "cannot write CLI information".into())
+}
+
 fn run(start: Instant) -> Result<(), String> {
     let args = env::args_os()
         .skip(1)
@@ -299,7 +248,6 @@ fn run(start: Instant) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     if let [option] = args.as_slice() {
         let text = match option.as_str() {
-            "-h" | "--help" => Some(HELP),
             "--skill" => Some(SKILL),
             "--version" => Some(concat!(
                 "symgraph ",
@@ -309,14 +257,7 @@ fn run(start: Instant) -> Result<(), String> {
             _ => None,
         };
         if let Some(text) = text {
-            let mut stdout = io::stdout().lock();
-            let written = stdout.write_all(text.as_bytes());
-            #[cfg(feature = "self-update")]
-            let written = written.and_then(|()| match option.as_str() {
-                "-h" | "--help" => stdout.write_all(update::HELP.as_bytes()),
-                _ => Ok(()),
-            });
-            return written.map_err(|_| "cannot write CLI information".into());
+            return print_information(text);
         }
     }
     if let [command, ticket, program, rest @ ..] = args.as_slice()
@@ -328,6 +269,9 @@ fn run(start: Instant) -> Result<(), String> {
             console: std::iter::once(program).chain(rest).cloned().collect(),
         };
         return daemon::run(&selection, ticket).map_err(|_| "daemon runtime failed".into());
+    }
+    if let Some(text) = help::requested(&args)? {
+        return print_information(&text);
     }
     #[cfg(feature = "self-update")]
     match args.as_slice() {

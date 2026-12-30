@@ -102,7 +102,7 @@ At most once a day, a command starts a separate background process that asks Git
 
 ## Agent integration
 
-Run `symgraph --help` or `symgraph -h` for a command summary. For coding agents, `symgraph --skill` prints the full [SKILL.md](skills/symgraph/SKILL.md) embedded in this build. These commands work offline outside an application.
+Run `symgraph --help` or `symgraph -h` for a command summary, and add either option to a command, as in `symgraph analyze --help`, for its arguments, options and exit status. For coding agents, `symgraph --skill` prints the full [SKILL.md](skills/symgraph/SKILL.md) embedded in this build. These commands work offline outside an application.
 
 For automatic discovery, copy the [symgraph skill directory](skills/symgraph/) to your agent's skills directory. Refresh that copy when updating the binary. You can compare the installed skill with `symgraph --skill`.
 
