@@ -36,6 +36,10 @@ fn workspace_dependencies_point_inward() {
         };
         assert_eq!(local, allowed.iter().copied().collect(), "{name}");
         if name == "symgraph" {
+            assert!(
+                package["features"]["default"].is_null(),
+                "a source build has no update functions"
+            );
             let external: BTreeSet<_> = dependencies
                 .iter()
                 .filter(|dependency| !dependency["source"].is_null())
@@ -43,17 +47,20 @@ fn workspace_dependencies_point_inward() {
                     (
                         dependency["name"].as_str().unwrap(),
                         dependency["kind"].as_str(),
+                        dependency["optional"].as_bool().unwrap(),
                     )
                 })
                 .collect();
             assert_eq!(
                 external,
                 BTreeSet::from([
-                    ("blake3", None),
-                    ("blake3", Some("build")),
-                    ("serde", None),
-                    ("serde_json", None),
-                    ("shlex", None)
+                    ("blake3", None, false),
+                    ("blake3", Some("build"), false),
+                    ("serde", None, false),
+                    ("serde_json", None, false),
+                    ("sha2", None, true),
+                    ("shlex", None, false),
+                    ("ureq", None, true),
                 ]),
             );
         }

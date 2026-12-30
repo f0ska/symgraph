@@ -28,7 +28,13 @@ fn main() {
         fingerprint(Path::new(path), &mut hash);
     }
     fingerprint(Path::new("skills/symgraph/SKILL.md"), &mut hash);
-    for variable in ["TARGET", "PROFILE", "RUSTC", "CARGO_ENCODED_RUSTFLAGS"] {
+    for variable in [
+        "TARGET",
+        "PROFILE",
+        "RUSTC",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_FEATURE_SELF_UPDATE",
+    ] {
         println!("cargo:rerun-if-env-changed={variable}");
         if let Ok(value) = std::env::var(variable) {
             hash.update(value.as_bytes());
@@ -36,4 +42,8 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=SYMGRAPH_BUILD_ID={}", hash.finalize());
+    println!(
+        "cargo:rustc-env=SYMGRAPH_TARGET={}",
+        std::env::var("TARGET").unwrap()
+    );
 }

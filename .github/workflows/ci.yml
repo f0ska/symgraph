@@ -1,0 +1,122 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  # Not in a container: tests of unreadable files fail as root.
+  rust:
+    name: clippy and Rust tests (${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: source
+          - build: self-update
+            features: --features self-update
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
+      - run: cargo test --workspace --locked ${{ matrix.features }}
+
+  # Debian 12 sets the oldest glibc that the executables support, 2.36.
+  executable:
+    name: executable (${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    container: rust:bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: source
+          - build: self-update
+            features: --features self-update
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo build --release --locked ${{ matrix.features }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: symgraph-${{ matrix.build }}
+          path: target/release/symgraph
+          if-no-files-found: error
+
+  fixture:
+    name: fixture dependencies
+    runs-on: ubuntu-24.04
+    container: composer:2
+    steps:
+      - uses: actions/checkout@v7
+      - run: composer --working-dir=tests/fixtures/symfony install --no-interaction --no-progress
+      - run: tar -cf fixture-vendor.tar -C tests/fixtures/symfony vendor
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fixture-vendor
+          path: fixture-vendor.tar
+          if-no-files-found: error
+
+  acceptance:
+    name: acceptance (${{ matrix.build }}, ${{ matrix.shard }})
+    needs: [executable, fixture]
+    runs-on: ubuntu-24.04
+    container: php:8.5-cli-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [source, self-update]
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y --no-install-recommends python3
+      - uses: actions/download-artifact@v8
+        with:
+          name: symgraph-${{ matrix.build }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: fixture-vendor
+      # Artifacts do not keep the executable bit.
+      - run: chmod +x symgraph
+      - run: tar -xf fixture-vendor.tar -C tests/fixtures/symfony
+      - run: python3 tests/fixture_acceptance.py symgraph --shard ${{ matrix.shard }}
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [fmt, rust, acceptance]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      ASSET: symgraph-x86_64-unknown-linux-gnu
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: symgraph-self-update
+      - name: Check that the tag is v and the package version X.Y.Z
+        run: |
+          chmod +x symgraph
+          version=$(./symgraph --version)
+          number='(0|[1-9][0-9]*)'
+          [[ $TAG =~ ^v$number\.$number\.$number$ && $version == "symgraph ${TAG#v} "* ]] || {
+            echo "::error::tag $TAG does not match $version"
+            exit 1
+          }
+      - run: |
+          mv symgraph "$ASSET"
+          sha256sum "$ASSET" > "$ASSET.sha256"
+      # With assets, gh keeps the release a draft until every upload succeeds.
+      - run: gh release create "$TAG" "$ASSET" "$ASSET.sha256" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

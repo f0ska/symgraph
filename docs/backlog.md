@@ -58,6 +58,8 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
+- [x] **Self-update** — Check daily for a newer GitHub release in the background, name it on stderr and install it with `symgraph update`, only in builds with the [`self-update` feature](daemon.md#update-check-and-self-update).
+- [x] **CI and releases** — Run the lint, Rust and acceptance checks of both builds on every push and pull request, and publish the tested `self-update` executable for x86-64 Linux with its checksum for each version tag.
 
 ## Maintained without further development
 
@@ -65,6 +67,10 @@ Keep these features working and fix defects. Extend them only for a real applica
 
 - **Messenger** — None of the 17 applications checked uses it. Middleware effects such as trusted redispatch and outbox forwarding stay untraced.
 - **DI type refinement** — It marked a supported candidate at 38 of about 132,000 call sites across seven applications. Messenger and EventDispatcher rely on it to confirm buses and dispatchers.
+
+## Releases
+
+- [ ] Publish the first release by [pushing a version tag](../README.md#development). Until it exists, `symgraph update` reports that the program is up to date.
 
 ## Deferred investigations
 

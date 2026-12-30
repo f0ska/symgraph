@@ -10,6 +10,7 @@ import socket
 import struct
 from pathlib import Path
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 import unittest
@@ -20,6 +21,9 @@ HANDLER = r"Fixture\Listener::onEvent"
 EVENT = "event:fixture.named"
 SAVE = r"Fixture\Store::save"
 MARKER = "SYNTHETIC_PRIVATE_CONSOLE_VALUE"
+
+# Every started process inherits this: a `self-update` build then sends no request and adds no notice.
+os.environ["SYMGRAPH_NO_UPDATE_CHECK"] = "1"
 
 
 def names(occurrence):
@@ -1335,11 +1339,33 @@ require 'bin/console';
         self.assertEqual(service(r"Fixture\Other"), {r"Fixture\Other"})
 
 
+def shard(text):
+    """Parse I/N, the I-th of N shards."""
+    index, count = (int(part) for part in text.split("/"))
+    if not 1 <= index <= count:
+        raise ValueError(text)
+    return index, count
+
+
+def shard_tests(index, count):
+    """Name every COUNT-th discovered test, so that each test is in exactly one shard."""
+    suites = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    tests = [test.id().removeprefix(f"{__name__}.") for suite in suites for test in suite]
+    return tests[index - 1::count]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda value: Path(value).resolve())
+    parser.add_argument("--shard", type=shard, metavar="I/N", help="run only the I-th of N shards")
     parser.add_argument('tests', nargs='*', help='optional unittest test names')
     arguments = parser.parse_args()
+    if arguments.shard:
+        if arguments.tests:
+            parser.error("--shard does not accept test names")
+        arguments.tests = shard_tests(*arguments.shard)
+        if not arguments.tests:
+            parser.error("the shard has no tests")
     Acceptance.binary = arguments.binary
     DaemonAcceptance.binary = Acceptance.binary
     unittest.main(argv=[__file__, *arguments.tests])

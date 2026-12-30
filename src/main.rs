@@ -16,6 +16,8 @@ mod daemon;
 mod project;
 mod protocol;
 mod runtime;
+#[cfg(feature = "self-update")]
+mod update;
 
 const HELP: &str = r#"SymGraph — explore PHP and Symfony dependencies
 
@@ -307,10 +309,14 @@ fn run(start: Instant) -> Result<(), String> {
             _ => None,
         };
         if let Some(text) = text {
-            return io::stdout()
-                .lock()
-                .write_all(text.as_bytes())
-                .map_err(|_| "cannot write CLI information".into());
+            let mut stdout = io::stdout().lock();
+            let written = stdout.write_all(text.as_bytes());
+            #[cfg(feature = "self-update")]
+            let written = written.and_then(|()| match option.as_str() {
+                "-h" | "--help" => stdout.write_all(update::HELP.as_bytes()),
+                _ => Ok(()),
+            });
+            return written.map_err(|_| "cannot write CLI information".into());
         }
     }
     if let [command, ticket, program, rest @ ..] = args.as_slice()
@@ -323,12 +329,26 @@ fn run(start: Instant) -> Result<(), String> {
         };
         return daemon::run(&selection, ticket).map_err(|_| "daemon runtime failed".into());
     }
+    #[cfg(feature = "self-update")]
+    match args.as_slice() {
+        [option] if option == update::CHECK_INVOCATION => {
+            update::run_check();
+            return Ok(());
+        }
+        [command] if command == "update" => return update::run(),
+        [command, ..] if command == "update" => {
+            return Err("update does not accept options or operands".into());
+        }
+        _ => {}
+    }
     let Invocation {
         command,
         project,
         console,
         diagnostics,
     } = arguments(args)?;
+    #[cfg(feature = "self-update")]
+    update::on_launch();
     let result = (|| {
         let root = project
             .canonicalize()

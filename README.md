@@ -2,15 +2,24 @@
 
 SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, and deprecated PHP.
 
-## Build and run
+## Install and run
 
-Build in this checkout with the [pinned Rust toolchain](rust-toolchain.toml).
+[GitHub Releases](https://github.com/f0ska/symgraph/releases) provide an executable for x86-64 Linux with glibc 2.36 or newer, such as Debian 12 or Ubuntu 24.04. Download it together with its checksum, verify it and make it executable.
+
+~~~sh
+curl -fLO https://github.com/f0ska/symgraph/releases/latest/download/symgraph-x86_64-unknown-linux-gnu
+curl -fLO https://github.com/f0ska/symgraph/releases/latest/download/symgraph-x86_64-unknown-linux-gnu.sha256
+sha256sum -c symgraph-x86_64-unknown-linux-gnu.sha256 &&
+  install -D -m 755 symgraph-x86_64-unknown-linux-gnu ~/.local/bin/symgraph
+~~~
+
+For another architecture, an older glibc or a musl system, build in a checkout with the [pinned Rust toolchain](rust-toolchain.toml).
 
 ~~~sh
 cargo build --release --locked
 ~~~
 
-Put `target/release/symgraph` on the development container's PATH. Run it from the root of a trusted Symfony application with Composer dependencies installed, PHP CLI available and a writable dev cache. Indexing runs the application's Console commands.
+Put `symgraph` from the release or from `target/release` on the development container's PATH. Run it from the root of a trusted Symfony application with Composer dependencies installed, PHP CLI available and a writable dev cache. Indexing runs the application's Console commands.
 
 ## Choose a query
 
@@ -83,6 +92,14 @@ The first query starts a local daemon over a Unix socket. It keeps one graph per
 | Inspect coverage and timings on stderr | `symgraph --diagnostics dependencies 'event:kernel.request'` |
 | Release the graph before changing the environment | `symgraph daemon stop` |
 
+## Updates
+
+Release executables can update themselves. Executables built from source have no `update` command, no update check and no notice, unless they are built with `--features self-update`.
+
+Run `symgraph update` to install the latest release. It verifies the checksum and replaces the executable in place, so it needs write access to its directory. It needs no Symfony application and changes nothing when the program is up to date or the update fails.
+
+At most once a day, a command starts a separate background process that asks GitHub for the latest release. The command does not wait for it, and a failed check is silent. While a newer release is known, each command names it in one line on stderr. The check keeps its state in `$XDG_STATE_HOME/symgraph`, by default `~/.local/state/symgraph`. Set `SYMGRAPH_NO_UPDATE_CHECK=1` to disable the check and the notice. `symgraph update` still works.
+
 ## Agent integration
 
 Run `symgraph --help` or `symgraph -h` for a command summary. For coding agents, `symgraph --skill` prints the full [SKILL.md](skills/symgraph/SKILL.md) embedded in this build. These commands work offline outside an application.
@@ -90,6 +107,28 @@ Run `symgraph --help` or `symgraph -h` for a command summary. For coding agents,
 For automatic discovery, copy the [symgraph skill directory](skills/symgraph/) to your agent's skills directory. Refresh that copy when updating the binary. You can compare the installed skill with `symgraph --skill`.
 
 See the [query contract](docs/prototype.md#output), [daemon lifecycle](docs/daemon.md), [fixture answer key](tests/fixtures/symfony/README.md) and [agent trials](docs/experiment.md#agent-trials).
+
+## Development
+
+[CI](.github/workflows/ci.yml) runs these checks on every push and pull request, with and without `--features self-update`. Prepare the [acceptance fixture](tests/fixtures/symfony/README.md) first.
+
+~~~sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+python3 tests/fixture_acceptance.py target/release/symgraph
+~~~
+
+With `--shard 1/4`, the acceptance script runs only the first of four parts. CI runs the parts in parallel.
+
+To publish a release, follow these steps.
+
+1. Set `version` in [Cargo.toml](Cargo.toml) to the new `X.Y.Z` and run `cargo update --workspace` to record it in `Cargo.lock`.
+2. Commit both files and push the commit.
+3. Tag that commit `vX.Y.Z` and push the tag.
+
+When all checks of the tag pass, CI publishes the tested `self-update` executable and its checksum as a GitHub release. It publishes nothing when a check fails or the tag differs from the package version. Installed release executables then offer the new version.
 
 ## License
 

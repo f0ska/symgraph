@@ -8,7 +8,7 @@ cargo build
 python3 tests/fixture_acceptance.py target/debug/symgraph
 ```
 
-The fixture pins Symfony FrameworkBundle, Console, Messenger and Workflow to 8.2.2, and TwigBundle to 8.2.1, its latest 8.2 release. Composer resolves transitive dependencies locally. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
+The fixture pins Symfony FrameworkBundle, Console, Messenger and Workflow to 8.2.2, and TwigBundle to 8.2.1, its latest 8.2 release. `composer.lock` pins the transitive dependencies, so that every run uses the same packages. Run `composer update` in the fixture to change them. The fixture was booted with PHP 8.5.4. It has its own Composer dependencies and Symfony cache.
 
 ## PHP answer key
 
