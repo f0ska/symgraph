@@ -403,7 +403,7 @@ A name is compared after the normalization of the Twig filesystem loader. When s
 
 A composed name is a sequence of known and unknown text. The check reads concatenation, interpolation, `sprintf`, `.=` and the Twig operators `~` and `format`. When Mago or the calls of the enclosing method show every value of a part, each value gives a complete name. A parameter that occurs twice in a name has the same value in both places. The calls decide only for a method that is not public, overrides no vendor method and cannot be called in a way that the check does not see. Otherwise the sequence leaves the templates that match it undecided. After an unknown part followed by `..`, no directory before it is known.
 
-In a string of a YAML or XML file, a Console export or PHP configuration outside application code, `%name%` is an unknown part and `%%` is a percent sign. The value of the parameter is not looked up. In application PHP a percent sign is plain text.
+In a string of a YAML or XML file, a Console export or PHP in a `config` directory, `%name%` is an unknown part and `%%` is a percent sign. The value of the parameter is not looked up. Other application PHP can be loaded as configuration too, so `%name%` is also an unknown part there when the text ends in `.twig`. `sprintf` conversions such as `%s-%s` are no parameter. In vendor PHP a percent sign is plain text.
 
 A stock site is the template argument of a stock Symfony or Twig call, tag or attribute. A complete name there is a use of the template with exactly this name, whatever its ending.
 
@@ -446,6 +446,7 @@ A used template can be reported when its name comes from one of these places.
 - Text without the `.twig` extension that a convention completes, such as an empty `@Template` annotation or `Bundle:Dir:file`
 - A directory in YAML, XML or a Console export that other code completes to a name
 - A name in a PHPDoc annotation, such as `@Template("admin/list.html.twig")`
+- A directory with a parameter, such as `themes/%app.theme%`, in application PHP outside the `config` directories
 - Configuration that an undecided entry `configuration_import_unread` names
 - The argument of a configured method call that no configuration file read here contains, because the container export omits it
 - A path through more than one link that leads back to a directory on the path

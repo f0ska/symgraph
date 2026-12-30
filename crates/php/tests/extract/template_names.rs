@@ -176,7 +176,7 @@ class Page {
         "config/packages/twig.php ?field.html.twig",
         "config/packages/twig.php forms/",
         "config/packages/twig.php theme.html.twig",
-        "src/app.php %literal%.html.twig",
+        "src/app.php ?.html.twig",
         "src/app.php attribute.html.twig loads",
         "src/app.php constant.html.twig",
         "src/app.php default.html.twig",
@@ -565,7 +565,11 @@ fn configuration_is_read_with_the_php_files_that_it_names() {
     write("config/broken.php", "<?php return [");
     write(
         "src/Shop/Resources/config/services.php",
-        "<?php return 'bundle.html.twig';",
+        "<?php return ['bundle.html.twig', '%app.theme%/theme.html.twig', 'themes/%app.theme%'];",
+    );
+    write(
+        "src/Shop/Page.php",
+        "<?php function f($a) { return ['%app.theme%/page.html.twig', '%' . $a . '.x%/alias.html.twig', '%s-%s.html.twig', 'users/%user.id%/edit']; }",
     );
     let evidence = analyze(&project);
     let names: BTreeSet<_> = evidence
@@ -574,11 +578,25 @@ fn configuration_is_read_with_the_php_files_that_it_names() {
         .filter(|name| name.text.ends_in_twig())
         .map(pattern)
         .collect();
+    let starts: BTreeSet<_> = evidence
+        .template_names
+        .iter()
+        .map(pattern)
+        .filter(|name| name.contains("themes/") || name.contains("users/"))
+        .collect();
+    assert_eq!(
+        starts,
+        ["themes/?", "users/%user.id%/edit"]
+            .map(String::from)
+            .into()
+    );
     assert_eq!(
         names,
-        ["bundle", "first", "nested", "second", "third"]
-            .map(|name| format!("{name}.html.twig"))
-            .into()
+        [
+            "%s-%s", "?/alias", "?/page", "?/theme", "bundle", "first", "nested", "second", "third"
+        ]
+        .map(|name| format!("{name}.html.twig"))
+        .into()
     );
     let undecided: Vec<_> = evidence
         .undecided_template_names

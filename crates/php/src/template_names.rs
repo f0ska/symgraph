@@ -45,6 +45,8 @@ pub(crate) struct TemplateNames {
     /// Names that need the calls of the enclosing method.
     wrapped: Vec<Wrapped>,
     accesses: Accesses,
+    /// The project-relative directories whose files Symfony reads as configuration.
+    configuration: Vec<PathBuf>,
 }
 
 struct Wrapped {
@@ -114,13 +116,17 @@ impl TemplateNames {
         location: &SourceLocation,
         analysis: Analysis<'_>,
     ) {
-        self.read(
-            program,
-            names,
-            location,
-            Some(analysis),
-            Origin::Application,
-        );
+        // The configuration of a bundle can lie in an application root.
+        let is_configuration = self
+            .configuration
+            .iter()
+            .any(|directory| Path::new(&location.path).starts_with(directory));
+        let origin = if is_configuration {
+            Origin::Configuration
+        } else {
+            Origin::Application
+        };
+        self.read(program, names, location, Some(analysis), origin);
     }
 
     /// Reads the syntax of a vendor file, which contributes only names that start with text.
@@ -183,10 +189,10 @@ impl TemplateNames {
                 Part::Literal(text) => NamePart::Literal(text),
                 Part::Unknown | Part::Parameter(_) => NamePart::Unknown,
             });
-            let text = if site.origin == Origin::Configuration {
-                NameText::of_configuration(parts)
-            } else {
-                NameText::new(parts)
+            let text = match site.origin {
+                Origin::Application => NameText::of_application(parts),
+                Origin::Configuration => NameText::of_configuration(parts),
+                Origin::Vendor => NameText::new(parts),
             };
             let usable = if is_vendor {
                 text.can_name_template_in_vendor(site.loading)

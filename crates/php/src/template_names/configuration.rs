@@ -29,6 +29,12 @@ pub(crate) struct Configuration<'a> {
 
 impl Configuration<'_> {
     pub(crate) fn read(&self, names: &mut TemplateNames) {
+        names.configuration = self
+            .directories
+            .iter()
+            .filter_map(|directory| directory.strip_prefix(self.root).ok())
+            .map(Path::to_path_buf)
+            .collect();
         let mut pending = Vec::new();
         for directory in self.directories {
             self.list(directory, &mut pending, &mut BTreeSet::new(), names);

@@ -24,7 +24,29 @@ impl NameText {
     /// Reads a string of the Symfony configuration, where `%name%` is a parameter and `%%` is a
     /// percent sign.
     pub fn of_configuration(parts: impl IntoIterator<Item = NamePart>) -> Self {
-        Self::new(without_parameters(parts))
+        Self::new(without_parameters(parts, |_| true))
+    }
+
+    /// Reads a string of PHP that Symfony can load as configuration from any place. In a name
+    /// that ends in `.twig`, `%name%` is a parameter unless it looks like `sprintf` conversions.
+    pub fn of_application(parts: impl IntoIterator<Item = NamePart>) -> Self {
+        let parts: Vec<_> = parts.into_iter().collect();
+        let text = Self::new(parts.iter().cloned());
+        if !text.ends_in_twig() {
+            return text;
+        }
+        Self::new(without_parameters(parts, |name| {
+            let is_edge = |character: Option<&Option<char>>| {
+                character
+                    .copied()
+                    .flatten()
+                    .is_none_or(|character| character.is_alphanumeric() || character == ')')
+            };
+            name.len() > 1
+                && is_edge(name.first())
+                && is_edge(name.last())
+                && !name.contains(&Some('/'))
+        }))
     }
 
     pub fn parts(&self) -> &[NamePart] {
@@ -246,8 +268,12 @@ fn normalize(parts: impl IntoIterator<Item = NamePart>) -> Vec<NamePart> {
 }
 
 /// Replaces each `%name%` with an unknown part and each `%%` with a percent sign, as
-/// `Symfony\Component\DependencyInjection\ParameterBag\ParameterBag` does.
-fn without_parameters(parts: impl IntoIterator<Item = NamePart>) -> Vec<NamePart> {
+/// `Symfony\Component\DependencyInjection\ParameterBag\ParameterBag` does. A name that
+/// `is_parameter` refuses stays plain text.
+fn without_parameters(
+    parts: impl IntoIterator<Item = NamePart>,
+    is_parameter: impl Fn(&[Option<char>]) -> bool,
+) -> Vec<NamePart> {
     // None is an unknown part. It can be in the name of a parameter too.
     let characters: Vec<Option<char>> = parts
         .into_iter()
@@ -266,7 +292,8 @@ fn without_parameters(parts: impl IntoIterator<Item = NamePart>) -> Vec<NamePart
                 let end = following
                     .iter()
                     .position(|&character| character == Some('%'))
-                    .filter(|&end| !following[..end].iter().flatten().any(|c| c.is_whitespace()));
+                    .filter(|&end| !following[..end].iter().flatten().any(|c| c.is_whitespace()))
+                    .filter(|&end| end == 0 || is_parameter(&following[..end]));
                 if let Some(end) = end {
                     rest = &following[end + 1..];
                 }

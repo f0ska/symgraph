@@ -14,14 +14,15 @@ No known defect is open.
 
 1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
 2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
-3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
+3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). Let `analyze` suggest the query that continues the investigation of a finding, such as `callers` for a method that throws or `references` for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
 4. [ ] **Undecided templates** — The [template check](prototype.md#templates) left 182 of 1,940 templates in [five applications](experiment.md#template-use-on-real-applications) undecided. These parts of their names are unknown.
    - Parameters and getters in PHP methods that compose the name of a mail template, 90 templates
    - A property or a getter that supplies the start of a name in PHP, 44 templates
    - A Twig variable or an attribute of one, 36 templates
    - Other values in PHP, 6 templates
    - The status code in the name of an error page that a project overrides, 6 templates
-5. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
+5. [ ] **Uses of one template** — Show what renders a given template file, through the templates that include it to the PHP code and its routes. The template check already collects these places. Keep three groups apart: the name stands at a stock load, the name is written here without a visible load, and the name has an unknown part. Suggest the query at template findings.
+6. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
 ### Maintain the checks
 
