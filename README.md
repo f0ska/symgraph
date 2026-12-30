@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns the relationships and their source locations as text, one per line, or as JSON. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, deprecated PHP, and Twig templates that nothing visible uses.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines the PHP analysis of [Mago](https://github.com/carthage-software/mago) with Symfony Console exports from the **dev** environment. Each query returns the relationships and their source locations as text, one per line, or as JSON. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, deprecated PHP, and Twig templates that nothing visible uses.
 
 ## Install and run
 

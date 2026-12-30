@@ -2,6 +2,13 @@
 
 - When completing a functional block, update [the backlog](docs/backlog.md) in the same change to record the delivered scope and remaining priorities.
 
+## Purpose of a check or query
+
+- Answer what a text search cannot: follow the chain from running code to the result, across PHP, Twig and Symfony configuration.
+- Ruling out a false candidate of a text search is as valuable as finding a real one.
+- Report as fact only what the chain proves. Otherwise say that the case is undecided, and name the place that prevents the decision.
+- Compare a new check with a text search on real applications before calling it done.
+
 ## Code organization
 
 ### Finding related code
