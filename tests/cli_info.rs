@@ -75,6 +75,7 @@ fn every_command_explains_its_arguments_and_options() {
         expected.extend([
             ("--project", "(default current directory)"),
             ("--console", "(default \"php bin/console\")"),
+            ("--json", ""),
             ("--diagnostics", ""),
         ]);
         assert_eq!(listed, expected, "{command:?}");

@@ -124,10 +124,16 @@ pub(crate) fn query(
             "origins requires a PHP method or function".to_owned()
         }
         LookupError::NotCallable => "callers requires a PHP method or function".to_owned(),
-        LookupError::Ambiguous(candidates) => format!(
-            "ambiguous subject: {}",
-            serde_json::to_string(&candidates).expect("identity serializes"),
-        ),
+        LookupError::Ambiguous(candidates) => {
+            let candidates: Vec<_> = candidates
+                .iter()
+                .map(|candidate| {
+                    let kind = format!("{:?}", candidate.kind).to_lowercase();
+                    format!("{kind} {}", candidate.name)
+                })
+                .collect();
+            format!("ambiguous subject: {}", candidates.join(", "))
+        }
     })?;
     let diagnostics = diagnostics
         .then(|| serde_json::to_string(&graph.diagnostics()))

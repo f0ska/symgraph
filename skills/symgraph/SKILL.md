@@ -45,12 +45,26 @@ description: >-
 | Which messages is this Messenger handler registered for? | `symgraph references '<handler-callable>'` | Message identities in the sources of `handled_by` registrations |
 | Where are messages for this handler dispatched on its registered buses? | `symgraph origins '<handler-callable>'` | Indexed dispatch sites joined to matching registrations |
 
+### How do I read the output?
+
+- Every command prints text by default, with the totals in the first line.
+- Each occurrence, finding, registration and diagnostic entry with a place is one line that starts with that place → filter the lines with `grep` by path, name or level.
+- A place is `path:line`, or a Console command with a JSON pointer into its output.
+- Occurrence line → `place: source relation target (declaration) [marks]; details; via wrapper at place`.
+- Finding line → `place: level check/reason in source: subject or message; doubt=…; registration=…`.
+- `[possible]`, `[unresolved]`, `[candidate]` and `[di_supported]` mark an uncertain or preferred target.
+- `[other targets possible]` → the named target is resolved, and the same call can reach targets that the query leaves out. Run `symgraph dependencies` on the source to see them.
+- Declaration of the subject, when the answer knows it → read it in the first line.
+- `service:`, `event:` and `message:` names in the output → valid subjects for the next query, except an event with `on dispatcher`.
+- Script needs a field such as a byte range → add `--json`, which prints one JSON object with every field.
+- Output cut with `head` → keep at least the lines before the first empty line.
+
 ### How do I trace an event from a listener?
 
 1. Run `symgraph origins '<listener-callable>'`.
 2. Match each dispatch target to a `registrations` entry by the exact event identity in its source.
-3. Read the outer call site's `locator` for each possible wrapper origin.
-4. Read `details.dispatch_path` for the wrapper method and inner Symfony dispatch.
+3. Read the place of the line as the outer call site for each possible wrapper origin.
+4. Read `via` for the wrapper method and inner Symfony dispatch.
 
 - SymGraph can recover a key formed with built-in `implode` from positional strings passed through one wrapper, a local event object's constructor assignments and its simple getters.
 - Possible origins do not establish runtime delivery.
@@ -58,14 +72,14 @@ description: >-
 ### How do I trace a Messenger handler?
 
 1. Run `symgraph references '<handler-callable>'` to find its `handled_by` registrations.
-2. Run `symgraph origins '<handler-callable>'` to find direct and one-wrapper `dispatches_message` sites with a message type that matches the registration key and confirmed `details.bus`.
+2. Run `symgraph origins '<handler-callable>'` to find direct and one-wrapper `dispatches_message` sites with a message type that matches the registration key and confirmed `bus`.
 3. Run `symgraph dependencies 'message:<key>'` to find `routed_to` evidence for the sender service.
 
-- Read `details.dispatch_path` for the wrapper method and inner dispatch locator.
-- Read `details.handler_service`, `details.priority`, `details.position` and optional `details.from_transport` as registration evidence.
-- Read `details.transport` as the configured sender name on `routed_to`.
+- Read `via` for the wrapper method and the place of the inner dispatch.
+- Read `handler_service`, `priority`, `position` and optional `from_transport` as registration evidence.
+- Read `transport` as the configured sender name on `routed_to`.
 - A `routed_to` row sourced from a matching interface key supplies configured routing evidence for the queried message.
-- Read `details.attribute_fallback` as a declaration subject to override by an explicit sender map.
+- Read `attribute_fallback` as a declaration subject to override by an explicit sender map.
 - Read `stamps` and `sending` on the dispatch details or the individual wrapper path for visible stock stamp evidence.
 - Treat a sender candidate's `configured_service` as conditional on the use of `messenger.senders_locator`.
 - Match a known received transport to a registration's `from_transport` when that option is present.
@@ -76,8 +90,8 @@ description: >-
 
 - A class name works for a non-private method that the class inherits from a parent class or a trait in project or vendor PHP.
 - Method that an interface inherits, or that PHP itself declares → query the declaring interface or class, or search the text.
-- `subject` in the answer names another class → the method is declared there, and the answer covers every class that shares the declaration.
-- Only calls on the class you asked about matter → check the receiver at each `locator`.
+- The first line of the answer names another class → the method is declared there, and the answer covers every class that shares the declaration.
+- Only calls on the class you asked about matter → check the receiver at each place.
 
 ### How do I find every use of a class?
 
@@ -90,7 +104,7 @@ description: >-
 - Add `--arg INDEX=VALUE` to `callers` for each required positional string, counting from zero.
 - Every filter must match the same call site exactly, including case.
 - Only explicit positional arguments before the first named argument or unpack are indexed.
-- Filtered `total: 0` → no indexed site has all the required known strings.
+- Filtered `0 total` → no indexed site has all the required known strings.
 - Dynamic values could affect the conclusion → inspect the relevant unfiltered callers.
 
 ### When do I run the checks?
@@ -116,39 +130,39 @@ description: >-
 
 ### How do I act on an analyze report?
 
-- `level: confirmed` → treat the finding as an error.
-- `level: confirmed` with a `subject` → fix the name at `locator` or the configuration.
-- `check: certain_errors` → read `message` and fix the code at `locator`. The finding has no `subject`.
-- `workflow_not_configured`, `workflow_place_not_configured` or `workflow_transition_not_configured` → compare the event key in `subject` with the workflow configuration.
-- `registration` → the Console record of the listener.
-- `locator` with kind `console` → the listener has no usable PHP name.
+- `confirmed` → treat the finding as an error.
+- `confirmed` in the `routes` or `workflows` check → fix the name at the place of the finding or the configuration.
+- `certain_errors/…` → read the message and fix the code at the place of the finding.
+- `workflow_not_configured`, `workflow_place_not_configured` or `workflow_transition_not_configured` → compare the event key with the workflow configuration.
+- `registration=` → the Console record of the listener.
+- Finding whose place is a Console command → the listener has no usable PHP name.
 - A `confirmed` finding contradicts other evidence → check it against the assumptions below.
-- `level: possible` → read `doubt` and search the code before acting on the finding.
-- `event_class_not_constructed` → search for the class in `subject`, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
+- `possible` → read `doubt=` and search the code before acting on the finding.
+- `event_class_not_constructed` → search for the named class, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
 - `event_class_not_constructed` and the search finds no construction → report the listener as probably unused.
-- `property_rejects_null` → the mapping of the property in `subject` allows null and its native type rejects it.
-- `getter_rejects_null` → the mapping and the property in `subject` allow null and the native return type of the getter in `source` rejects it.
+- `property_rejects_null` → the mapping of the named property allows null and its native type rejects it.
+- `getter_rejects_null` → the mapping and the named property allow null and the native return type of the getter after `in` rejects it.
 - `property_rejects_null` or `getter_rejects_null` → find out whether the column can hold null, then correct either the mapping or the PHP type.
-- `level: deprecated` → the code works now and must change in a later PHP migration.
-- `level: deprecated` in code that you wrote or changed → replace the deprecated use.
-- `level: deprecated` elsewhere → leave the code and mention the finding.
-- `level: deprecated` → read `message` for the deprecated symbol. The finding has no `subject`.
+- `deprecated` → the code works now and must change in a later PHP migration.
+- `deprecated` in code that you wrote or changed → replace the deprecated use.
+- `deprecated` elsewhere → leave the code and mention the finding.
+- `deprecated` → read the message for the deprecated symbol.
 - `event_class_unknown` in `undecided` → the first listener parameter has no single class type. This includes listeners without parameters.
 - `mapping_nullable_unknown` in `undecided` → the mapping has an argument that Mago cannot read. Read the attribute at the listed site.
 - `class_declaration_unread` in `undecided` → unread PHP can declare a class that decides. Read the listed site and search for the class and its descendants.
 - `property_hook` in `undecided` → a property hook can replace null. Read the hook.
-- `status: unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
-- `status: complete` → the configuration was read.
-- `status: complete` with entries in `undecided` → the check did not cover those entries.
+- Check line says `unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
+- Check line says `complete` → the configuration was read.
+- Check line says `complete` and lists `undecided` entries → the check did not cover those entries.
 - `undecided` → count of references, registrations, mapped properties, expressions or inputs that the check could not decide or read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
 - `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
-- Reason for `twig_export_unavailable` → read `twig_unavailable` in the output of `symgraph analyze --diagnostics`.
+- Reason for `twig_export_unavailable` → read `twig unavailable` in the output of `symgraph analyze --diagnostics`.
 - No `deprecations` finding → do not claim that the code has no deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
 - No `certain_errors` finding → do not claim that the code has no PHP error.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
 - Exit status zero → a report was produced, with or without findings.
-- Number of findings → read `total`.
+- Number of findings → read the first line.
 - Nonzero exit status → no report was produced.
 - Reason for a nonzero exit status → read stderr.
 - Stderr says that a Console command failed or wrote no usable JSON → run the project's Console command with the arguments that stderr names, and print only its stderr and the first lines of its stdout, because the full export can contain secrets.
@@ -175,25 +189,25 @@ description: >-
 ### What does the result establish?
 
 - Follow relevant direct edges by querying the next subject.
-- Occurrence with a PHP `locator` → report its `path:line` for the indexed call, reference or dispatch site.
-- Target with a PHP `declaration` → report its `path:line` for the symbol declaration.
-- Wrapper path in `details.dispatch_path` → report the PHP `dispatch.path:dispatch.line` for the inner Symfony dispatch.
-- PHP locator `start` and `end` → use as zero-based byte offsets for the half-open source range.
-- Console locator → use the command and JSON pointer as evidence of dev configuration.
-- `created_by` → read the factory service or PHP callable target and the exported names in `details.factory_class`, `details.factory_method` and `details.factory_function`.
-- `configured_call` → read `details.position` and any `details.method` as evidence of a configured method call.
-- `listened_by` with `details.callable_type: closure` → report a closure registration even when its callable identity is unavailable.
+- Occurrence with a PHP place → report its `path:line` for the indexed call, reference or dispatch site.
+- Target followed by a `path:line` in parentheses → report it for the symbol declaration.
+- Wrapper path after `via` → report its `path:line` for the inner Symfony dispatch.
+- PHP locator `start` and `end` in `--json` → use as zero-based byte offsets for the half-open source range.
+- Console place → use the command and JSON pointer as evidence of dev configuration.
+- `created_by` → read the factory service or PHP callable target and the exported names in `factory_class`, `factory_method` and `factory_function`.
+- `configured_call` → read `position` and any `method` as evidence of a configured method call.
+- `listened_by` with `callable_type=closure` → report a closure registration even when its callable identity is unavailable.
 - Listener registration → verify dispatch and delivery separately before claiming the listener runs.
 - Listener registration for an inherited method → use the registered callable identity and its declaration location when available.
-- `resolved` → treat the relationship as established within its source.
-- `possible` → check the candidate against the call site before claiming runtime use.
-- `di_supported: true` → prioritize this candidate when tracing the implementation supported by dev constructor wiring.
+- Target without a mark → treat the relationship as established within its source.
+- `[possible]` → check the candidate against the call site before claiming runtime use.
+- `[di_supported]` → prioritize this candidate when tracing the implementation supported by dev constructor wiring.
 - Keep other possible implementations in consideration even in the dev container.
-- `unresolved` → inspect the site for a target the graph could not identify.
-- Matches with `incomplete_sources` → report the indexed matches with their resolution and scope.
-- A claim of absence or exhaustive coverage depends on a source in `incomplete_sources` → verify that source before making the claim.
-- `total: 0` → report no indexed matches within the query scope.
-- Empty page with `total > 0` → the requested offset is at or beyond the end of the matches.
+- `[unresolved]` → inspect the site for a target the graph could not identify.
+- Matches with `incomplete sources` → report the indexed matches with their resolution and scope.
+- A claim of absence or exhaustive coverage depends on a source in `incomplete sources` → verify that source before making the claim.
+- `0 total` → report no indexed matches within the query scope.
+- `--offset N is past the last occurrence` → the requested offset is at or beyond the end of the matches.
 - Unknown subject error → check the namespace, subject prefix and spelling.
 - Need coverage details → repeat the query with `--diagnostics` and inspect stderr.
 
@@ -211,9 +225,9 @@ description: >-
 
 ### How do I read the next page?
 
-- `total` counts matching occurrences across all pages.
+- The total in the first line counts matching occurrences across all pages.
 - `--offset` defaults to 0.
 - `--limit` defaults to 50 occurrences.
 - Keep the graph stable across pages.
-- `truncated: true` and more matches needed → repeat the query with `--offset` set to the current offset plus the length of `occurrences`.
+- `next page: --offset N` and more matches needed → repeat the query with that option.
 - Graph changed → restart pagination at offset zero.

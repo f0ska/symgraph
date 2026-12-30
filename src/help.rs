@@ -47,7 +47,8 @@ const PAGE: &str = r#"  --limit N       Return at most N occurrences (default 50
   --standalone    Read current files once without using the daemon
 "#;
 
-const DIAGNOSTICS: &str = r#"  --diagnostics   Show coverage and timings on stderr
+const OUTPUT: &str = r#"  --json          Print JSON with every field instead of text
+  --diagnostics   Show coverage and timings on stderr
 "#;
 
 const FILTERED: &str = r#"
@@ -141,7 +142,7 @@ Arguments
 const ANALYZE: &str = r#"Usage: symgraph analyze [options]
 
 Check current files for broken links, entity null mismatches, certain PHP errors
-and deprecated PHP, and print a JSON report. Reads the files without the daemon.
+and deprecated PHP, and print a report. Reads the files without the daemon.
 
 Arguments: none
 "#;
@@ -197,7 +198,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             COMMANDS,
             ARGUMENT_FILTER,
             PAGE,
-            DIAGNOSTICS,
+            OUTPUT,
             FILTERED,
             CHECKS,
             PHP_VERSION,
@@ -215,7 +216,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             ARGUMENT_FILTER,
             PAGE,
             SELECTION,
-            DIAGNOSTICS,
+            OUTPUT,
             FILTERED,
             EXIT_STATUS,
         ],
@@ -224,7 +225,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             OPTIONS,
             PHP_VERSION,
             SELECTION,
-            DIAGNOSTICS,
+            OUTPUT,
             REPORT,
             CHECK_DETAILS,
         ],
@@ -238,11 +239,11 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
 }
 
 fn query(usage: &'static str) -> [&'static str; 6] {
-    [usage, OPTIONS, PAGE, SELECTION, DIAGNOSTICS, EXIT_STATUS]
+    [usage, OPTIONS, PAGE, SELECTION, OUTPUT, EXIT_STATUS]
 }
 
 fn control(usage: &'static str) -> [&'static str; 5] {
-    [usage, OPTIONS, SELECTION, DIAGNOSTICS, CONTROL_EXIT_STATUS]
+    [usage, OPTIONS, SELECTION, OUTPUT, CONTROL_EXIT_STATUS]
 }
 
 fn is_help(arg: &str) -> bool {

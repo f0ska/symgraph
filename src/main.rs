@@ -17,6 +17,7 @@ mod help;
 mod project;
 mod protocol;
 mod runtime;
+mod text;
 #[cfg(feature = "self-update")]
 mod update;
 
@@ -36,7 +37,16 @@ struct Invocation {
     command: Command,
     project: PathBuf,
     console: Vec<String>,
+    presentation: Presentation,
+}
+
+/// How a command prints its result.
+#[derive(Clone, Copy)]
+struct Presentation {
     diagnostics: bool,
+    json: bool,
+    /// The offset of the page in a query answer.
+    offset: usize,
 }
 
 fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'static str> {
@@ -45,6 +55,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     let mut offset = None;
     let mut argument_filters = Vec::new();
     let mut diagnostics = false;
+    let mut json = false;
     let mut standalone = false;
     let mut project = None;
     let mut console = None;
@@ -131,6 +142,11 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
                 return Err("duplicate --diagnostics");
             }
             diagnostics = true;
+        } else if arg == "--json" {
+            if json {
+                return Err("duplicate --json");
+            }
+            json = true;
         } else if arg == "--standalone" {
             if standalone {
                 return Err("duplicate --standalone");
@@ -142,6 +158,11 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             operands.push(arg);
         }
     }
+    let presentation = Presentation {
+        diagnostics,
+        json,
+        offset: offset.unwrap_or_default(),
+    };
     let project = PathBuf::from(project.as_deref().unwrap_or("."));
     let console = match console {
         Some(value) => shlex::split(&value)
@@ -181,12 +202,12 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             command,
             project,
             console,
-            diagnostics,
+            presentation,
         });
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--standalone]",
+            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -226,7 +247,7 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         },
         project,
         console,
-        diagnostics,
+        presentation,
     })
 }
 
@@ -235,10 +256,19 @@ fn timing(phase: &str, elapsed: Duration) {
 }
 
 fn print_information(text: &str) -> Result<(), String> {
-    io::stdout()
-        .lock()
+    print(text).map_err(|_| "cannot write CLI information".into())
+}
+
+/// Writes to stdout. A reader that needs no more output, such as `head`, is not a failure.
+fn print(text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
         .write_all(text.as_bytes())
-        .map_err(|_| "cannot write CLI information".into())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
 }
 
 fn run(start: Instant) -> Result<(), String> {
@@ -289,8 +319,9 @@ fn run(start: Instant) -> Result<(), String> {
         command,
         project,
         console,
-        diagnostics,
+        presentation,
     } = arguments(args)?;
+    let diagnostics = presentation.diagnostics;
     #[cfg(feature = "self-update")]
     update::on_launch();
     let result = (|| {
@@ -306,35 +337,41 @@ fn run(start: Instant) -> Result<(), String> {
             Command::Query {
                 operation,
                 standalone: true,
-            } => run_standalone(&selection, operation, None),
+            } => run_standalone(&selection, operation, presentation, None),
             Command::Query {
                 operation,
                 standalone: false,
             } => match client::execute(&selection, operation.clone())? {
-                client::Execution::TreeUnavailable => {
-                    run_standalone(&selection, operation, Some("git_tree_unavailable"))
-                }
+                client::Execution::TreeUnavailable => run_standalone(
+                    &selection,
+                    operation,
+                    presentation,
+                    Some("git_tree_unavailable"),
+                ),
                 client::Execution::Daemon(response, reason) => match response.output {
-                    Output::TreeUnavailable => {
-                        run_standalone(&selection, operation, Some("git_tree_unavailable"))
-                    }
+                    Output::TreeUnavailable => run_standalone(
+                        &selection,
+                        operation,
+                        presentation,
+                        Some("git_tree_unavailable"),
+                    ),
                     output => present(
                         output,
                         response.timings,
-                        diagnostics,
+                        presentation,
                         "daemon",
                         response.cache.as_deref(),
                         reason,
                     ),
                 },
             },
-            Command::Analyze(target) => run_analysis(&selection, target, diagnostics),
+            Command::Analyze(target) => run_analysis(&selection, target, presentation),
             Command::Rebuild => match client::execute(&selection, Operation::Rebuild)? {
                 client::Execution::TreeUnavailable => Err("committed Git tree unavailable".into()),
                 client::Execution::Daemon(response, reason) => present(
                     response.output,
                     response.timings,
-                    diagnostics,
+                    presentation,
                     "daemon",
                     response.cache.as_deref(),
                     reason,
@@ -345,6 +382,7 @@ fn run(start: Instant) -> Result<(), String> {
                 if diagnostics {
                     print_diagnostics(
                         json!({ "execution_mode": "daemon", "daemon_status": status }),
+                        presentation,
                         None,
                         None,
                     );
@@ -362,11 +400,9 @@ fn run(start: Instant) -> Result<(), String> {
 fn run_standalone(
     selection: &Selection,
     operation: Operation,
+    presentation: Presentation,
     fallback: Option<&str>,
 ) -> Result<(), String> {
-    let Operation::Query { diagnostics, .. } = operation else {
-        unreachable!("standalone is query-only");
-    };
     let mut timings = Vec::new();
     let output = match application::build(selection, &mut timings)
         .and_then(|graph| application::query(&graph, &operation, &mut timings))
@@ -380,7 +416,7 @@ fn run_standalone(
     present(
         output,
         timings,
-        diagnostics,
+        presentation,
         "standalone",
         Some("bypassed"),
         fallback,
@@ -390,28 +426,28 @@ fn run_standalone(
 fn run_analysis(
     selection: &Selection,
     target: TargetVersion,
-    diagnostics: bool,
+    presentation: Presentation,
 ) -> Result<(), String> {
     let mut timings = Vec::new();
     let output = match application::analyze(selection, target, &mut timings) {
         Ok(result) => Output::Query {
             stdout: result.stdout,
-            diagnostics: result.diagnostics.filter(|_| diagnostics),
+            diagnostics: result.diagnostics.filter(|_| presentation.diagnostics),
         },
         Err(error) => Output::Failed(error),
     };
-    present(output, timings, diagnostics, "standalone", None, None)
+    present(output, timings, presentation, "standalone", None, None)
 }
 
 fn present(
     output: Output,
     timings: impl IntoIterator<Item = (impl AsRef<str>, Duration)>,
-    diagnostics: bool,
+    presentation: Presentation,
     mode: &str,
     cache: Option<&str>,
     reason: Option<&str>,
 ) -> Result<(), String> {
-    if diagnostics {
+    if presentation.diagnostics {
         for (phase, elapsed) in timings {
             timing(phase.as_ref(), elapsed);
         }
@@ -425,16 +461,24 @@ fn present(
                 let mut data: serde_json::Value =
                     serde_json::from_str(&data).map_err(|_| "invalid query diagnostics")?;
                 data["execution_mode"] = json!(mode);
-                print_diagnostics(data, cache, reason);
+                print_diagnostics(data, presentation, cache, reason);
             }
-            io::stdout()
-                .lock()
-                .write_all(stdout.as_bytes())
-                .map_err(|_| "cannot write query result".into())
+            let stdout = if presentation.json {
+                stdout
+            } else {
+                let result = serde_json::from_str(&stdout).map_err(|_| "invalid query result")?;
+                text::result(&result, presentation.offset)
+            };
+            print(&stdout).map_err(|_| "cannot write query result".into())
         }
         Output::Rebuilt => {
-            if diagnostics {
-                print_diagnostics(json!({ "execution_mode": mode }), cache, reason);
+            if presentation.diagnostics {
+                print_diagnostics(
+                    json!({ "execution_mode": mode }),
+                    presentation,
+                    cache,
+                    reason,
+                );
             }
             Ok(())
         }
@@ -443,14 +487,23 @@ fn present(
     }
 }
 
-fn print_diagnostics(mut data: serde_json::Value, cache: Option<&str>, reason: Option<&str>) {
+fn print_diagnostics(
+    mut data: serde_json::Value,
+    presentation: Presentation,
+    cache: Option<&str>,
+    reason: Option<&str>,
+) {
     if let Some(cache) = cache {
         data["cache_outcome"] = json!(cache);
     }
     if let Some(reason) = reason {
         data["reason"] = json!(reason);
     }
-    eprintln!("diagnostics {data}");
+    if presentation.json {
+        eprintln!("diagnostics {data}");
+    } else {
+        eprint!("{}", text::diagnostics(&data));
+    }
 }
 
 fn main() -> ExitCode {

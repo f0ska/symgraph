@@ -32,10 +32,10 @@ def names(occurrence):
 
 class Acceptance(unittest.TestCase):
     def run_cli(self, *args, cwd=FIXTURE):
-        return subprocess.run([self.binary, "--standalone", *args], cwd=cwd, capture_output=True)
+        return subprocess.run([self.binary, "--standalone", "--json", *args], cwd=cwd, capture_output=True)
 
     def analyze(self, *args, cwd=FIXTURE):
-        return subprocess.run([self.binary, "analyze", *args], cwd=cwd, capture_output=True)
+        return subprocess.run([self.binary, "analyze", "--json", *args], cwd=cwd, capture_output=True)
 
     def query(self, operation, subject, *args):
         runs = [self.run_cli(operation, subject, *args) for _ in range(3)]
@@ -58,6 +58,52 @@ class Acceptance(unittest.TestCase):
         locator = occurrence["locator"]
         path = FIXTURE / locator["path"]
         return path.read_bytes()[locator["start"]:locator["end"]].decode()
+
+    def text(self, *args):
+        run = subprocess.run([self.binary, *args], cwd=FIXTURE, capture_output=True)
+        self.assertEqual((run.returncode, run.stderr), (0, b""))
+        return run.stdout.decode()
+
+    def test_text_is_the_default_output(self):
+        self.assertEqual(self.text("--standalone", "origins", HANDLER, "--limit", "2"), r"""
+origins Fixture\Listener::onEvent (src/Listener.php:9): 6 total
+showing 1-2, next page: --offset 2
+incomplete sources, matches can be missing: php
+
+src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named [possible]
+src/Processor.php:27: Fixture\Processor::processThroughWrapper dispatches event:fixture.named [possible]; via Fixture\Processor::dispatchNamed at src/Processor.php:35
+
+registrations:
+debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture\Listener::onEvent; priority=11, position=0
+"""[1:])
+        listeners = self.text("--standalone", "dependencies", EVENT).splitlines()
+        self.assertEqual(listeners[0], "dependencies event:fixture.named: 2 total, 1 unresolved")
+        self.assertIn(
+            "debug:event-dispatcher /fixture.named/1: event:fixture.named listened_by [unresolved]; "
+            "priority=-3, position=1, callable_type=closure", listeners)
+        report = self.text("analyze").splitlines()
+        self.assertEqual(report[:2], [
+            "9 confirmed, 2 possible, 0 deprecated (dev environment, PHP 8.6.0)",
+            "routes: complete, 12 examined, undecided: 2 route_name_unknown",
+        ])
+        self.assertEqual(report[7:9], [
+            "", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing",
+        ])
+        self.assertEqual(len(report), 19)
+        # The query leaves out the possible implementations, and the call to the interface is certain.
+        interface = self.text("--standalone", "callers", r"Fixture\Operation::run")
+        self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
+        self.assertNotIn("[possible]", interface)
+
+    def test_closed_output_is_not_a_failure(self):
+        for arguments in (("analyze",), ("--help",)):
+            with self.subTest(arguments=arguments):
+                reader, writer = os.pipe()
+                os.close(reader)
+                run = subprocess.run([self.binary, *arguments], cwd=FIXTURE, stdout=writer,
+                                     stderr=subprocess.PIPE)
+                os.close(writer)
+                self.assertEqual((run.returncode, run.stderr), (0, b""))
 
     def test_linked_messenger_queries(self):
         message = r"message:Fixture\Job"
@@ -230,7 +276,7 @@ class Acceptance(unittest.TestCase):
         )
         self.assertEqual([row["priority"] for row in json.loads(implicit.stdout)["fixture.named"]], [37])
         result = subprocess.run(
-            [self.binary, "--standalone", "dependencies", EVENT],
+            [self.binary, "--standalone", "--json", "dependencies", EVENT],
             cwd=FIXTURE, env=environment, check=True, capture_output=True,
         )
         listeners = [fact for fact in json.loads(result.stdout)["occurrences"]
@@ -762,7 +808,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
 
     def cli(self, *args, root=None, binary=None, env=None):
         return subprocess.run(
-            [binary or self.binary, *args], cwd=root or self.root,
+            [binary or self.binary, "--json", *args], cwd=root or self.root,
             env=self.environment if env is None else env,
             capture_output=True, timeout=25,
         )

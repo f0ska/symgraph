@@ -14,9 +14,8 @@ No known defect is open.
 
 1. [ ] **Twig template use** — Connect templates to every place that can name them: PHP render calls, the `#[Template]` attribute, Twig tags and functions such as `include`, `extends`, `use` and `from`, and configuration such as form themes. Mark a finding in a template that nothing visible uses. In one application, a text search found no use of the templates behind 15 of 16 confirmed route findings. Keep dynamic template names undecided. This is the first part of the [Twig graph coverage](#graph-coverage).
 2. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
-3. [ ] **Short output** — Offer a compact text report. Agents write their own scripts to read the JSON or cut it off.
-4. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
-5. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
+3. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
+4. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation).
 
 ### Maintain the checks
 
@@ -50,7 +49,7 @@ Two defects in those sessions were found by other means. A return type named a c
 
 The [CLI specification](prototype.md) describes the supported queries, checks and coverage limits.
 
-- [x] **Analyze command** — Check current files in one process and report findings, undecided references and unavailable checks as JSON.
+- [x] **Analyze command** — Check current files in one process and report findings, undecided references and unavailable checks.
 - [x] **PHP route references** — Report route names passed to the Symfony URL generator and controller helpers that are missing from the loaded routes.
 - [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
@@ -76,6 +75,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Console wrapper scripts** — Execute a script passed to `--console` directly when its shebang names an interpreter other than PHP.
 - [x] **Command help** — Explain the arguments, options and exit status of every command through `-h` or `--help`, without an application.
 - [x] **Console failures** — Name the exit status or signal of a failed Console command and the arguments that reproduce it, without showing its output.
+- [x] **Text output** — Print answers, reports and diagnostics as text with one record per line and the totals first, and as JSON with `--json`.
 - [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.

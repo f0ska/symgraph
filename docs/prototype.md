@@ -102,6 +102,24 @@ Messenger message identities use exact, case-sensitive keys across buses. Use `m
 
 ## Output
 
+Every command prints text by default. `--json` prints one JSON object instead. This specification names the JSON fields, and the text is derived from them.
+
+### Text
+
+The text leaves out byte offsets, `producer`, the `resolved` resolution, the `declared` role and the kind of PHP symbols and files. It is for people and coding agents, and its format can change between versions.
+
+- The first line has the totals. In an answer it also names the subject, and its declaration when a listed target has it. The page, the incomplete sources and the state of each check follow, so that a cut output keeps them.
+- Each occurrence, finding, registration and diagnostic entry is one line. Control characters in names and messages are escaped.
+- An occurrence is `place: source relation target (declaration) [marks]; details; via wrapper at place`. The marks are `possible`, `unresolved`, `candidate` and `di_supported`. `other targets possible` marks an occurrence whose uncertain targets the query leaves out, so the listed target is resolved. Details have the form `name=value`, with nested values as JSON. `via` is an entry of `details.dispatch_path`.
+- A finding is `place: level check/reason in source: subject or message; doubt=code; registration=place`. Confirmed findings come first, then possible and deprecated ones. The `source` is absent when it is the file of the place or the class of the named property.
+- A diagnostic entry is `place: undecided check: reason in source` or `place: gap producer: reason`. An entry without a place starts with the next word.
+- A place is `path:line`, or the Console command and JSON Pointer of a Console locator.
+- Services, events and messages have the prefix that a query subject needs.
+
+`--diagnostics` writes text to stderr in the same form, or with `--json` one `diagnostics ` line with JSON. Phase timings and errors are always text. A reader that closes stdout early, such as `head`, does not cause a failure.
+
+### JSON
+
 Write one JSON result to stdout with the query, canonical subject, matching occurrences, unresolved count, total and truncation. References and callers show matching targets and retain each site's uncertainty and the matching roles. Dependencies keep candidate groups and unresolved sites. Omit absent optional details. PHP coordinates for occurrences, target declarations, inner dispatches and diagnostic gaps describe the indexed snapshot.
 
 Run `dependencies service:<id>` to find configured factories and method calls. Run `references service:<factory-id>` for uses of a factory service or `references <callable>` for uses of a PHP factory or configured method. A `created_by` occurrence can carry `details.factory_class`, `details.factory_method` or `details.factory_function`, preserving usable exported names even when a target is missing. A `configured_call` occurrence carries `details.position` and any usable `details.method`. Complete callable names resolve within Console evidence. An inherited method keeps the configured receiver as its target. When Mago maps that receiver to a declaration, the target links to the declaration and either name finds the same configuration through `references`. A missing callable component affects the owning service’s dependencies. For incoming method references, the known class or method restricts the gap to compatible names, including mapped receivers. These configuration occurrences appear in service dependencies and callable references. PHP callers and origin joins use their own evidence.
@@ -132,13 +150,13 @@ Use `symgraph callers 'Fixture\Store::save' --arg 0=record --arg=1=flag=ready` t
 
 When source limits affect a query, include the relevant producers in `incomplete_sources`, even when the result is empty. An incoming match requires a known target. Source limits do not add to the incoming match or unresolved counts. A gap with a known owner contributes to that owner's outgoing dependencies. Messenger message dependencies also include gaps from matching registration keys and the sender keys considered by the lookup. Missing PHP hierarchy evidence contributes to incomplete coverage where it can hide a match. Unavailable locator or service evidence for an exact sender override contributes Container coverage gaps across the matching selection, independently of the unresolved message count.
 
-Successful default invocations leave stderr empty, except for the [update notice](daemon.md#update-check-and-self-update) of a `self-update` build. The `--diagnostics` flag keeps query stdout identical and adds one `diagnostics ` line with JSON on stderr. The JSON contains the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
+Successful default invocations leave stderr empty, except for the [update notice](daemon.md#update-check-and-self-update) of a `self-update` build. The `--diagnostics` flag keeps query stdout identical and adds diagnostics on stderr. They contain the environment label, covered roots, source counts and gap totals with at most 50 samples per source export. Separate `timing PHASE SECONDSs` lines report phase timings. Errors in either mode use sanitized messages on stderr and a nonzero status.
 
 Order results by relation, target, source and locator, with deterministic tie breaking for distinct records. After sorting, skip `--offset` occurrences (default 0) and return up to the positive `--limit` (default 50). Report `total` and `unresolved_count` for the full selection. Set `truncated` when occurrences remain after the page. An offset at or beyond `total` yields an empty page with `truncated: false`. Never return the whole graph to answer one query.
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP and PHP that throws an error whenever it runs. It accepts `--project`, `--console`, `--diagnostics` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP and PHP that throws an error whenever it runs. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
 
 ### PHP version
 
@@ -148,7 +166,7 @@ The target also decides how the other checks bind arguments. A route name that b
 
 ### Report
 
-Stdout is one JSON object with `environment`, `php_version`, `findings`, `total` and `checks`. `php_version` is the target version in the form `8.6.0`.
+With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total` and `checks`. `php_version` is the target version in the form `8.6.0`.
 
 | Field | Meaning |
 |---|---|
@@ -169,7 +187,7 @@ A `confirmed` finding means that the code is wrong under the [assumptions](#anal
 
 Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the deprecation check. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the route check.
 
-`--diagnostics` keeps stdout identical. It adds one `diagnostics ` line with JSON on stderr that names the reason for an unavailable check or Twig export and lists at most 50 undecided locators per check. Separate lines report phase timings.
+`--diagnostics` keeps stdout identical. It adds diagnostics on stderr that name the reason for an unavailable check or Twig export and list at most 50 undecided locators per check. Separate lines report phase timings.
 
 The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
 

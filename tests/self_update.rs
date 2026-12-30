@@ -221,7 +221,7 @@ esac
         fs::set_permissions(&console, fs::Permissions::from_mode(0o700)).unwrap();
         let analyze = |disabled: &str| {
             let output = sandbox
-                .command(&["analyze", "--console", "./console", "--project"])
+                .command(&["analyze", "--json", "--console", "./console", "--project"])
                 .arg(&project)
                 .env("SYMGRAPH_NO_UPDATE_CHECK", disabled)
                 .output()

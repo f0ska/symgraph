@@ -1,6 +1,6 @@
 # SymGraph
 
-SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns JSON with the relationships and their source locations. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, and deprecated PHP.
+SymGraph is a Linux CLI for tracing PHP calls, service wiring, events and Messenger dispatches in a Symfony application. It combines Mago’s PHP analysis with Symfony Console exports from the **dev** environment. Each query returns the relationships and their source locations as text, one per line, or as JSON. The `analyze` command checks route names in PHP and Twig, and workflow event names of listeners, against the loaded configuration. It also reports listeners of event classes that the application never constructs, entity properties and getters that reject a null their Doctrine mapping allows, application PHP that throws an error whenever it runs, and deprecated PHP.
 
 ## Install and run
 
@@ -46,17 +46,28 @@ If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`
 
 ## Read the result
 
-Use a PHP occurrence’s `locator.path` and one-based `locator.line` to open the indexed site. The `start` and `end` fields are byte offsets. A target’s optional `declaration` points to its definition. A Console locator identifies the export command and a JSON Pointer into its output.
+The output is text for people and coding agents. The first line has the totals, and each occurrence is one line that starts with its place, so `grep` works on paths and names.
+
+~~~text
+callers App\Repository\OrderRepository::save (src/Repository/OrderRepository.php:24): 2 total
+
+src/Service/Checkout.php:41: App\Service\Checkout::confirm calls App\Repository\OrderRepository::save
+src/Service/Refund.php:18: App\Service\Refund::run calls App\Repository\OrderRepository::save [possible]
+~~~
+
+A place is a PHP `path:line`, or a Console export command and a JSON Pointer into its output. The `path:line` in parentheses is a declaration.
+
+Add `--json` to any command to get one JSON object with every field, such as byte offsets. Scripts should use it, because the text can change between versions.
 
 For service dependencies, `created_by` identifies a factory service, static method or function. Each `configured_call` records a position in the service’s method list. Use `references` on the factory service ID or PHP callable to find its consumers. Only direct PHP invocations appear in `callers`.
 
-Read `resolved` within the scope of its source. A `possible` target is a candidate. An `unresolved` occurrence can still carry useful details. For example, an anonymous event listener can have `details.callable_type` set to `closure` and a known priority even when it has no named PHP target.
+Read a target without a mark as resolved within the scope of its source. A `[possible]` target is a candidate. An `[unresolved]` occurrence can still carry useful details. For example, an anonymous event listener can have `callable_type=closure` and a known priority even when it has no named PHP target.
 
-Queries default to `--offset 0` and `--limit 50`. The JSON field `total` counts all matching occurrences, and `truncated` indicates whether another page remains. When `incomplete_sources` lists a source, use the reported matches and check that source before claiming an exhaustive list or absence of uses.
+Queries default to `--offset 0` and `--limit 50`. The total counts all matching occurrences, and the second line names the offset of the next page when one remains. When `incomplete sources` lists a source, use the reported matches and check that source before claiming an exhaustive list or absence of uses.
 
 ### Events and Messenger
 
-Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration in `registrations` by exact dispatcher scope and event key. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible origin describes a static call path. Runtime delivery requires separate evidence.
+Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration under `registrations:` by exact dispatcher scope and event key. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible origin describes a static call path. Runtime delivery requires separate evidence.
 
 Use `message:<key>` with the exact, case-sensitive Messenger key. `references` finds direct PHP dispatches and possible paths through one PHP method wrapper across buses, including dispatches of types that match a configured parent, interface or wildcard key. `dependencies` shows configured handlers and sender routes. Use `origins` on a handler to find dispatches that match the registered message key on the confirmed bus. `callers` still shows only direct PHP calls. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
 
@@ -71,7 +82,7 @@ Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuratio
 - PHP symbols, functions and syntax that Mago reports as deprecated, also in tests under the Composer `autoload-dev` paths
 - Constants of missing classes, missing or null arguments of application methods and method calls on null, only where PHP certainly throws
 
-The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The report states it in `php_version`.
+The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The first line of the report states it.
 
 | Level | Action |
 | --- | --- |
@@ -79,7 +90,7 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 | `possible` | Search the code before acting on it. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that `status` is `complete` and read the `undecided` counts. Add `--diagnostics` to list undecided entries on stderr. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 
