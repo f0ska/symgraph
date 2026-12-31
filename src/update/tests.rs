@@ -69,21 +69,25 @@ fn entries(directory: &Path) -> usize {
 }
 
 #[test]
-fn a_verified_newer_release_replaces_only_the_running_executable() {
+fn a_working_newer_release_replaces_only_the_running_executable() {
     let running: Version = "1.9.0".parse().unwrap();
-    // Larger than the 10 MiB that `ureq` reads by default. The digest comes from `sha256sum`.
-    let build = "x".repeat(11 << 20);
+    // Larger than the 10 MiB that `ureq` reads by default. The digests come from `sha256sum`.
+    let script = |status: u8| format!("#!/bin/sh\nexit {status}\n{}", "x".repeat(11 << 20));
+    let build = script(0);
     let checksum =
-        format!("d3cc623cd0df8c815806104a74383e616f7fc26c4c8710ae8d787809de886bea  {ASSET}\n");
-    let published = |version: &str, checksum: &str| {
+        format!("978c6a900fff70b0f8a808eb8386acf4bca5754959fc903a4f24b98fdfdbf4de  {ASSET}\n");
+    let broken = script(1);
+    let broken_checksum = "5325c802bf70f75fd45e62f9a3d828bb175a892a122c45507813904dd6032d7c";
+    let publish = |version: &str, build: &str, checksum: &str| {
         releases(
             &format!("/tag/v{version}"),
             &[
-                (format!("v{version}/{ASSET}"), build.as_str()),
+                (format!("v{version}/{ASSET}"), build),
                 (format!("v{version}/{ASSET}.sha256"), checksum),
             ],
         )
     };
+    let published = |version: &str, checksum: &str| publish(version, &build, checksum);
     let directory = directory("install");
     let installed = directory.join("symgraph");
     let original = env::current_exe().unwrap();
@@ -109,9 +113,18 @@ fn a_verified_newer_release_replaces_only_the_running_executable() {
         let result = install_newer(&releases, &installed, running);
         assert!(result.is_err(), "{case}: {result:?}");
     }
+    assert_eq!(
+        install_newer(
+            &publish("1.10.0", &broken, broken_checksum),
+            &installed,
+            running
+        ),
+        Err("symgraph 1.10.0 does not run on this system".into())
+    );
     let newer = published("1.10.0", &checksum);
     let other = directory.join("other");
     fs::write(&other, "installed meanwhile").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
     assert_eq!(
         install_newer(&newer, &other, running),
         Err("installed executable changed".into())

@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process;
+use std::process::{self, Command, Stdio};
 use std::time::Duration;
 
 use crate::runtime::verify_executable;
@@ -44,11 +44,11 @@ fn install_newer(
     // The executable stays in memory until it is verified, so an interrupted
     // download leaves no file behind.
     let executable = releases.executable(version)?;
-    replace(installed, &executable)?;
+    replace(installed, &executable, version)?;
     Ok(Some(version))
 }
 
-fn replace(installed: &Path, executable: &[u8]) -> Result<(), String> {
+fn replace(installed: &Path, executable: &[u8], version: Version) -> Result<(), String> {
     let failed = |error: io::Error| format!("cannot replace {}: {error}", installed.display());
     let temporary = installed.with_file_name(format!(".symgraph-update-{}", process::id()));
     let mut file = OpenOptions::new()
@@ -62,6 +62,11 @@ fn replace(installed: &Path, executable: &[u8]) -> Result<(), String> {
         let permissions = fs::metadata(installed).map_err(failed)?.permissions();
         file.set_permissions(permissions).map_err(failed)?;
         file.sync_all().map_err(failed)?;
+        // Linux refuses to run a file that is open for writing.
+        drop(file);
+        if !runs(&temporary) {
+            return Err(format!("symgraph {version} does not run on this system"));
+        }
         verify_executable(Some(installed)).map_err(|_| "installed executable changed")?;
         fs::rename(&temporary, installed).map_err(failed)
     })();
@@ -69,4 +74,15 @@ fn replace(installed: &Path, executable: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// A release needs a newer glibc than some systems have on which a build from source works.
+fn runs(executable: &Path) -> bool {
+    Command::new(executable)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }

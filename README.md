@@ -112,7 +112,7 @@ The first query starts a local daemon over a Unix socket. It keeps one graph per
 
 Release executables can update themselves. Executables built from source have no `update` command, no update check and no notice, unless they are built with `--features self-update`.
 
-Run `symgraph update` to install the latest release. It verifies the checksum and replaces the executable in place, so it needs write access to its directory. It needs no Symfony application and changes nothing when the program is up to date or the update fails.
+Run `symgraph update` to install the latest release. It verifies the checksum, tries whether the new executable runs on your system and replaces the old one in place, so it needs write access to its directory. It needs no Symfony application and changes nothing when the program is up to date or the update fails.
 
 At most once a day, a command starts a separate background process that asks GitHub for the latest release. The command does not wait for it, and a failed check is silent. While a newer release is known, each command names it in one line on stderr. The check keeps its state in `$XDG_STATE_HOME/symgraph`, by default `~/.local/state/symgraph`. Set `SYMGRAPH_NO_UPDATE_CHECK=1` to disable the check and the notice. `symgraph update` still works.
 
