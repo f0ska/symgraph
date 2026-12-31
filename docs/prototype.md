@@ -401,7 +401,25 @@ A name in a comment, a `verbatim` block or the text of a template is no use.
 
 A name is compared after the normalization of the Twig filesystem loader. When several roots of a namespace contain the same path, only the file in the first root has the name. A file can have several names, also through links.
 
-A composed name is a sequence of known and unknown text. The check reads concatenation, interpolation, `sprintf`, `.=` and the Twig operators `~` and `format`. When Mago or the calls of the enclosing method show every value of a part, each value gives a complete name. A parameter that occurs twice in a name has the same value in both places. The calls decide only for a method that is not public, overrides no vendor method and cannot be called in a way that the check does not see. Otherwise the sequence leaves the templates that match it undecided. After an unknown part followed by `..`, no directory before it is known.
+A composed name is a sequence of known and unknown text. The check reads concatenation, interpolation, `sprintf`, `.=` and the Twig operators `~` and `format`. When Mago shows every value of a part, each value gives a complete name. Otherwise the sequence leaves the templates that match it undecided. After an unknown part followed by `..`, no directory before it is known.
+
+Parameters, getters and properties in PHP are followed to the code that gives them a value.
+
+| Part | Known values |
+|---|---|
+| Parameter of a method or constructor | The arguments of the calls that Mago resolves to the method or to one that it overrides, and of `new` with a written class name, `self`, `static` or `parent`. A call that omits the argument gives the default value. A call that runs `__call` or `__callStatic` instead gives no value. |
+| `$object->getter()` without parameters | The `return` values of the method that the class of the object runs |
+| `$object->property` | The default value, the promoted constructor parameter and every value that a plain `=` writes. A static property and a property with a hook have none. |
+
+Each known value gives a name. No code proves that they are all values, because PHP can call, write or construct in ways that the check does not see. Every followed part therefore also stays unknown, and an unused template that such a sequence can name is undecided. For example, when the only call passes `home`, `'pages/' . $page . '.html.twig'` makes `pages/home.html.twig` used and leaves `pages/other.html.twig` undecided.
+
+Known values combine only when the code can give them together.
+
+- All parameters in one name take their values from the same call, or all of them are unknown. The arguments are followed further into the method around the call.
+- All getters and properties of one object take their values for the same class of the object. `$this` of a called method is `$this` of the caller when the call uses `$this`, `self`, `static` or `parent`.
+- A recursive call and a size limit leave an unknown part.
+
+The Twig error renderer of Symfony names `@Twig/Exception/error%s.html.twig` with an HTTP status code. Each code from 100 to 599 gives a complete name, so a project template that overrides the page of such a code is used. An exception can have another code, so a template such as `error999.html.twig` stays undecided.
 
 In a string of a YAML or XML file, a Console export or PHP in a `config` directory, `%name%` is an unknown part and `%%` is a percent sign. The value of the parameter is not looked up. Other application PHP can be loaded as configuration too, so `%name%` is also an unknown part there when the text ends in `.twig`. `sprintf` conversions such as `%s-%s` are no parameter. In vendor PHP a percent sign is plain text.
 
@@ -430,7 +448,7 @@ An undecided template has a `subject` in `--diagnostics`, which lists all of the
 
 | Reason | Case |
 |---|---|
-| `template_name_unknown` | A stock call, tag or attribute loads a template, and nothing of its name is known. It changes the result of no template, because a string counts where it is written. |
+| `template_name_unknown` | A stock call, tag or attribute loads a template, and at least one of its possible names has no text that can name a template. Such a name is incomplete, does not end in `.twig` and has no letter or digit in its known text. Other possible names of the same place can be known. It changes the result of no template, because a string counts where it is written. |
 | `configuration_import_unread` | A configuration file names a file or pattern that is not read. |
 | `configuration_directory_unreadable`, `configuration_file_unreadable`, `configuration_syntax_error` | A configuration input cannot be read. |
 | `router_export_unavailable` | The router export failed, so the names in route defaults are missing. |
@@ -455,6 +473,12 @@ A used template can be reported when its name comes from one of these places.
 An unused template can be missing from the findings for these reasons.
 
 - A string that equals a template name counts as a use without proof that it is loaded.
+- A name composed with a parameter, a getter or a property leaves every template that it can match undecided, also when all visible calls and writes give other values.
+- A known value can be one that running code never gives. Such a value only leaves an unused template as used. For example, a getter that returns another value at each call has one value in a name, and a getter or property that the code around it cannot reach gives its value, although PHP runs `__call` or `__get` instead.
+- The known values of two properties that copy each other can be incomplete. This leaves a template that a missing value names undecided.
+- The values of different objects in one name combine freely, also in combinations that never occur together.
+- The known values of a getter or property belong to the class and not to one object. A value that the code writes to another object of the same class counts too.
+- The values of different getters and properties of one object combine freely, also when they come from different constructor calls.
 - Every existing name in a list of candidates counts, although Twig loads only the first one.
 - Vendor templates count as used, and so do the templates that they name.
 - A custom Twig loader that takes precedence over the filesystem loader is not seen.

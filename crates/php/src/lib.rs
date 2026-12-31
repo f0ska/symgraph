@@ -300,7 +300,7 @@ fn extract_at(
             &mut evidence,
         );
         template_names.vendor_files(&root, &sources.dependency_helpers);
-        template_names.finish(&root, &loaded.0, &locations, version, &mut evidence);
+        template_names.finish(&loaded.0, version, &mut evidence);
         errors.decide(
             &root,
             sources.dependency_helpers,

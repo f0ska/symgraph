@@ -1,10 +1,12 @@
 //! Strings and composed strings in PHP that can name a Twig template.
 
 mod configuration;
+mod members;
+mod objects;
 mod sequences;
 mod wrappers;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use mago_allocator::LocalArena;
@@ -14,7 +16,7 @@ use mago_codex::{
     metadata::CodebaseMetadata,
     ttype::{atomic::TAtomic, union::TUnion},
 };
-use mago_database::file::{File, FileId, FileType};
+use mago_database::file::{File, FileType};
 use mago_names::{ResolvedNames, resolver::NameResolver};
 use mago_php_version::PHPVersion;
 use mago_span::{HasSpan, Span};
@@ -32,6 +34,7 @@ use crate::{
     local_changes::{Body, LocalChanges},
     method_references::MethodReferences,
 };
+use objects::Classes;
 use sequences::{Part, Reader, Scope, Sequence};
 use wrappers::Accesses;
 
@@ -42,7 +45,7 @@ pub(crate) use configuration::Configuration;
 pub(crate) struct TemplateNames {
     names: BTreeSet<TemplateName>,
     undecided: BTreeSet<Undecided>,
-    /// Names that need the calls of the enclosing method.
+    /// Names that need the calls of the enclosing method or the values of an object.
     wrapped: Vec<Wrapped>,
     accesses: Accesses,
     /// The project-relative directories whose files Symfony reads as configuration.
@@ -50,7 +53,7 @@ pub(crate) struct TemplateNames {
 }
 
 struct Wrapped {
-    method: MethodIdentifier,
+    method: Option<MethodIdentifier>,
     sequences: Vec<Sequence>,
     site: Site,
 }
@@ -183,11 +186,11 @@ impl TemplateNames {
 
     fn add(&mut self, sequences: Vec<Sequence>, site: &Site) {
         let is_vendor = site.origin == Origin::Vendor;
-        let mut named = false;
+        let mut is_undecided = false;
         for sequence in sequences {
             let parts = sequence.into_iter().map(|part| match part {
                 Part::Literal(text) => NamePart::Literal(text),
-                Part::Unknown | Part::Parameter(_) => NamePart::Unknown,
+                Part::Unknown | Part::Parameter(_) | Part::Member(_) => NamePart::Unknown,
             });
             let text = match site.origin {
                 Origin::Application => NameText::of_application(parts),
@@ -199,7 +202,7 @@ impl TemplateNames {
             } else {
                 text.can_name_template(site.loading)
             };
-            named |= usable;
+            is_undecided |= !usable;
             if usable {
                 self.names.insert(TemplateName {
                     text,
@@ -209,7 +212,7 @@ impl TemplateNames {
                 });
             }
         }
-        if site.loading && !named && !is_vendor {
+        if site.loading && is_undecided && !is_vendor {
             self.undecided.insert(Undecided {
                 reason: "template_name_unknown",
                 locator: Some(site.locator.clone()),
@@ -218,20 +221,18 @@ impl TemplateNames {
         }
     }
 
-    /// Follows the parameters of wrapper methods to their calls and hands over the evidence.
-    /// `metadata` holds every class whose code was read here.
+    /// Follows the parameters, getters and properties in names to their values and hands over the
+    /// evidence. `metadata` holds every class whose code was read here.
     pub(crate) fn finish(
         mut self,
-        root: &Path,
         metadata: &CodebaseMetadata,
-        locations: &BTreeMap<FileId, SourceLocation>,
         version: PHPVersion,
         evidence: &mut Evidence,
     ) {
-        let mut wrappers =
-            std::mem::take(&mut self.accesses).wrappers(root, metadata, locations, version);
+        let mut wrappers = std::mem::take(&mut self.accesses).wrappers(metadata, version);
         for wrapped in std::mem::take(&mut self.wrapped) {
-            let sequences = wrappers.resolve(wrapped.method, wrapped.sequences);
+            let this = Classes::of_this(wrapped.method);
+            let sequences = wrappers.resolve(wrapped.method, &this, &wrapped.sequences);
             self.add(sequences, &wrapped.site);
         }
         evidence.template_names = self.names;
@@ -273,23 +274,38 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
         Reader {
             source: self.source,
             scope: self.scopes.last(),
+            // The arguments of an anonymous class belong to the class of the method.
+            class: self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.class.as_deref()),
         }
     }
 
     fn emit(&mut self, expression: &Expression<'arena>, loading: bool) {
-        let sequences = self.reader().sequences(expression);
+        let mut sequences = self.reader().sequences(expression);
+        if self.origin == Origin::Vendor
+            && self
+                .classes
+                .last()
+                .is_some_and(|class| class == ERROR_RENDERER)
+        {
+            sequences.extend(error_pages(&sequences));
+        }
         let site = self.site(expression.span(), loading);
         let is_wrapped = sequences
             .iter()
             .flatten()
-            .any(|part| matches!(part, Part::Parameter(_)));
-        match self.scopes.last().and_then(|scope| scope.method) {
-            Some(method) if is_wrapped => self.out.wrapped.push(Wrapped {
-                method,
+            .any(|part| matches!(part, Part::Parameter(_) | Part::Member(_)));
+        if is_wrapped {
+            self.out.wrapped.push(Wrapped {
+                method: self.scopes.last().and_then(|scope| scope.method),
                 sequences,
                 site,
-            }),
-            _ => self.out.add(sequences, &site),
+            });
+        } else {
+            self.out.add(sequences, &site);
         }
     }
 
@@ -323,6 +339,7 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
             Expression::Call(Call::Function(call)) => Reader {
                 source: self.source,
                 scope: None,
+                class: None,
             }
             .format(call)
             .is_some(),
@@ -472,6 +489,7 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
 
     fn function(
         &mut self,
+        span: Span,
         parameters: Option<&'ast FunctionLikeParameterList<'arena>>,
         body: Body<'ast, 'arena>,
         returns_reference: bool,
@@ -479,12 +497,34 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
     ) {
         self.scopes.push(Scope {
             method: None,
+            class: None,
+            start: span.start.offset,
             parameters,
             body,
             returns_reference,
             captured,
             changes: None,
         });
+    }
+}
+
+const ERROR_RENDERER: &[u8] = b"symfony\\bridge\\twig\\errorrenderer\\twigerrorrenderer";
+
+/// The names that the stock error renderer composes from an HTTP status code. An exception can
+/// have a code outside this range, so the unknown part has to stay beside them.
+fn error_pages(sequences: &[Sequence]) -> Vec<Sequence> {
+    let [sequence] = sequences else {
+        return Vec::new();
+    };
+    match sequence.as_slice() {
+        [Part::Literal(start), Part::Unknown, Part::Literal(end)]
+            if start == "@Twig/Exception/error" && end == ".html.twig" =>
+        {
+            (100..600)
+                .map(|code| vec![Part::Literal(format!("{start}{code}{end}"))])
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -552,7 +592,6 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
         if sites.is_text(expression) {
             let loading = sites.loading.contains(&expression.span().to_offset_tuple());
             sites.emit(expression, loading);
-            sites.string_callable(expression);
             sites.walk_operand(expression);
         } else {
             walk_expression_mut(self, expression, sites);
@@ -596,24 +635,30 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
         }
     }
 
-    fn walk_in_partial_application(
+    fn walk_in_instantiation(
         &mut self,
-        application: &'ast PartialApplication<'arena>,
+        new: &'ast Instantiation<'arena>,
         sites: &mut Sites<'_, 'ast, 'arena>,
     ) {
-        sites.callable_reference(application);
+        sites.construction(new);
     }
 
-    fn walk_in_array(&mut self, array: &'ast Array<'arena>, sites: &mut Sites<'_, 'ast, 'arena>) {
-        sites.array_callable(&array.elements);
-    }
-
-    fn walk_in_legacy_array(
+    fn walk_in_assignment(
         &mut self,
-        array: &'ast LegacyArray<'arena>,
+        assignment: &'ast Assignment<'arena>,
         sites: &mut Sites<'_, 'ast, 'arena>,
     ) {
-        sites.array_callable(&array.elements);
+        sites.property_write(assignment);
+    }
+
+    fn walk_in_return(
+        &mut self,
+        r#return: &'ast Return<'arena>,
+        sites: &mut Sites<'_, 'ast, 'arena>,
+    ) {
+        if let Some(value) = r#return.value {
+            sites.returned(value);
+        }
     }
 
     fn walk_in_class(&mut self, class: &'ast Class<'arena>, sites: &mut Sites<'_, 'ast, 'arena>) {
@@ -675,6 +720,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
             })
             .map(|class| class.name);
         sites.class(name.as_ref().map(AsRef::as_ref));
+        sites.anonymous_construction(class);
     }
 
     fn walk_out_anonymous_class(
@@ -691,6 +737,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
         sites: &mut Sites<'_, 'ast, 'arena>,
     ) {
         sites.function(
+            function.span(),
             Some(&function.parameter_list),
             Body::Statements(function.body.statements.as_slice()),
             function.ampersand.is_some(),
@@ -716,6 +763,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
             MethodBody::Abstract(_) => &[],
         };
         sites.function(
+            method.span(),
             Some(&method.parameter_list),
             Body::Statements(statements),
             method.ampersand.is_some(),
@@ -730,6 +778,10 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
             sites.scopes.last_mut().unwrap().method =
                 Some(MethodIdentifier::new(class.name, declared.name));
         }
+        sites.scopes.last_mut().unwrap().class = sites.classes.last().cloned();
+        if method.name.value.eq_ignore_ascii_case(b"__construct") {
+            sites.promoted_properties(&method.parameter_list);
+        }
     }
 
     fn walk_out_method(&mut self, _: &'ast Method<'arena>, sites: &mut Sites<'_, 'ast, 'arena>) {
@@ -742,6 +794,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
         sites: &mut Sites<'_, 'ast, 'arena>,
     ) {
         sites.function(
+            closure.span(),
             Some(&closure.parameter_list),
             Body::Statements(closure.body.statements.as_slice()),
             closure.ampersand.is_some(),
@@ -759,6 +812,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
         sites: &mut Sites<'_, 'ast, 'arena>,
     ) {
         sites.function(
+            function.span(),
             Some(&function.parameter_list),
             Body::Expression(function.expression),
             function.ampersand.is_some(),
@@ -789,11 +843,13 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, Sites<'_, 'ast, 'arena>> for Walker {
             PropertyHookBody::Abstract(_) => Body::Statements(&[]),
         };
         sites.function(
+            hook.span(),
             hook.parameter_list.as_ref(),
             body,
             hook.ampersand.is_some(),
             None,
         );
+        sites.scopes.last_mut().unwrap().class = sites.classes.last().cloned();
     }
 
     fn walk_out_property_hook(

@@ -3,11 +3,16 @@
 //! Mago knows the whole value when it knows every operand. Otherwise its type loses the known
 //! text, and the parts come from the operands here.
 
-use mago_codex::identifier::method::MethodIdentifier;
+use mago_codex::{identifier::method::MethodIdentifier, ttype::union::TUnion};
+use mago_span::HasSpan;
 use mago_syntax::cst::*;
 
-use super::Source;
+use super::{
+    Source,
+    objects::{Classes, Object, ObjectId},
+};
 use crate::{
+    arguments::known_strings,
     local_changes::{Body, LocalChanges},
     resolution::function_candidates,
     syntax::variable,
@@ -16,12 +21,30 @@ use crate::{
 /// More combinations than this make the operand with several values an unknown part.
 pub(super) const MAX_SEQUENCES: usize = 128;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Part {
     Literal(String),
     Unknown,
     /// The unchanged parameter of the enclosing method at this position.
     Parameter(usize),
+    Member(Member),
+}
+
+/// A getter call or a property read.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Member {
+    pub(super) object: Object,
+    pub(super) kind: MemberKind,
+    /// In lower case for a getter, and with `$` for a property.
+    pub(super) name: Vec<u8>,
+    /// The class around the access, which can use its private members.
+    pub(super) class: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum MemberKind {
+    Getter,
+    Property,
 }
 
 pub(super) type Sequence = Vec<Part>;
@@ -30,6 +53,10 @@ pub(super) type Sequence = Vec<Part>;
 pub(super) struct Scope<'ast, 'arena> {
     /// Set when calls of the function can be found.
     pub(super) method: Option<MethodIdentifier>,
+    /// The class that declares the method or property hook, in lower case.
+    pub(super) class: Option<Vec<u8>>,
+    /// The offset that tells this function from the others of its file.
+    pub(super) start: u32,
     pub(super) parameters: Option<&'ast FunctionLikeParameterList<'arena>>,
     pub(super) body: Body<'ast, 'arena>,
     pub(super) returns_reference: bool,
@@ -60,6 +87,8 @@ pub(super) struct Reader<'x, 'ast, 'arena> {
     pub(super) source: Source<'x, 'arena>,
     /// The enclosing function with its changes, when Mago analyzed it.
     pub(super) scope: Option<&'x Scope<'ast, 'arena>>,
+    /// The class around the expression.
+    pub(super) class: Option<&'x [u8]>,
 }
 
 impl<'arena> Reader<'_, '_, 'arena> {
@@ -69,7 +98,7 @@ impl<'arena> Reader<'_, '_, 'arena> {
     }
 
     /// Every value of `expression` when all are known.
-    pub(super) fn known(&self, expression: &Expression<'arena>) -> Option<Vec<String>> {
+    fn known(&self, expression: &Expression<'arena>) -> Option<Vec<String>> {
         (!self.reads_hidden(expression))
             .then(|| self.source.known(expression))
             .flatten()
@@ -85,10 +114,7 @@ impl<'arena> Reader<'_, '_, 'arena> {
     ) -> Vec<Sequence> {
         let expression = expression.unparenthesized();
         if let Some(values) = self.known(expression) {
-            return values
-                .into_iter()
-                .map(|value| vec![Part::Literal(value)])
-                .collect();
+            return literals(values);
         }
         match expression {
             Expression::Binary(binary) if binary.operator.is_concatenation() => join([
@@ -160,10 +186,82 @@ impl<'arena> Reader<'_, '_, 'arena> {
             Expression::Call(Call::Function(call)) => self
                 .format(call)
                 .map_or_else(unknown, |formats| self.formatted(call, formats, visited)),
+            Expression::Call(Call::Method(MethodCall {
+                object,
+                method: ClassLikeMemberSelector::Identifier(name),
+                argument_list,
+                ..
+            })) if argument_list.arguments.is_empty() => {
+                let name = name.value.to_ascii_lowercase();
+                member(self.member(object, MemberKind::Getter, name))
+            }
+            Expression::Access(Access::Property(access)) => member(self.property(access)),
             Expression::Variable(_) if first => self.start(expression, visited),
             Expression::Variable(_) => self.parameter(expression).unwrap_or_else(unknown),
             _ => unknown(),
         }
+    }
+
+    fn member(
+        &self,
+        object: &Expression<'arena>,
+        kind: MemberKind,
+        name: Vec<u8>,
+    ) -> Option<Member> {
+        Some(Member {
+            object: self.object(object)?,
+            kind,
+            name,
+            class: self.class.map(<[u8]>::to_vec),
+        })
+    }
+
+    /// The property with a written name, or None when Mago does not know all classes of its
+    /// object.
+    pub(super) fn property(&self, access: &PropertyAccess<'arena>) -> Option<Member> {
+        let ClassLikeMemberSelector::Identifier(name) = &access.property else {
+            return None;
+        };
+        let name = [b"$", name.value].concat();
+        self.member(access.object, MemberKind::Property, name)
+    }
+
+    /// The object that `expression` gives, or None when Mago does not know all its classes.
+    pub(super) fn object(&self, expression: &Expression<'arena>) -> Option<Object> {
+        let analysis = self.source.analysis?;
+        let name = variable(expression);
+        if name == Some(b"$this") && self.scope.is_some_and(|scope| scope.method.is_some()) {
+            return Some(Object::This);
+        }
+        let span = expression.span().to_offset_tuple();
+        let constructed = match expression.unparenthesized() {
+            Expression::Instantiation(new) => self.constructed(new.class),
+            _ => None,
+        };
+        let classes = match constructed {
+            Some((_, classes)) => classes,
+            None => Classes::of_type(self.source.types()?.get(expression)?)?,
+        };
+        // One call or name reads a variable without a change in between.
+        let stable = name.zip(self.scope).filter(|(name, scope)| {
+            scope
+                .changes
+                .as_ref()
+                .is_some_and(|changes| !changes.is_hidden(name))
+        });
+        let (span, variable) = match stable {
+            Some((name, scope)) => ((scope.start, scope.start), name.to_vec()),
+            None => (span, Vec::new()),
+        };
+        Some(Object::other(
+            ObjectId {
+                depth: 0,
+                file: analysis.file.id,
+                span,
+                variable,
+            },
+            classes,
+        ))
     }
 
     /// Whether the text comes from a variable that can change through a reference. Mago keeps
@@ -325,7 +423,26 @@ impl<'arena> Reader<'_, '_, 'arena> {
     }
 }
 
-fn unknown() -> Vec<Sequence> {
+fn member(member: Option<Member>) -> Vec<Sequence> {
+    member.map_or_else(unknown, |member| vec![vec![Part::Member(member)]])
+}
+
+/// The values of a declared default when Mago knows them all. Null becomes an empty text.
+pub(super) fn default_values(ty: &TUnion) -> Vec<Sequence> {
+    if ty.is_null() {
+        return vec![vec![Part::Literal(String::new())]];
+    }
+    known_strings(ty).map_or_else(unknown, literals)
+}
+
+pub(super) fn literals(values: Vec<String>) -> Vec<Sequence> {
+    values
+        .into_iter()
+        .map(|value| vec![Part::Literal(value)])
+        .collect()
+}
+
+pub(super) fn unknown() -> Vec<Sequence> {
     vec![vec![Part::Unknown]]
 }
 
@@ -335,26 +452,38 @@ fn text(value: Option<&[u8]>) -> Part {
         .map_or(Part::Unknown, |value| Part::Literal(value.to_owned()))
 }
 
-/// Every combination of the operands in their order.
+/// The texts that the operands give together in their order.
 fn join(operands: impl IntoIterator<Item = Vec<Sequence>>) -> Vec<Sequence> {
-    let mut joined = vec![Vec::new()];
-    for mut operand in operands {
-        if joined.len() * operand.len() > MAX_SEQUENCES {
-            operand = unknown();
+    combinations(operands, |_| vec![Part::Unknown])
+        .into_iter()
+        .map(|parts| parts.concat())
+        .collect()
+}
+
+/// Every combination of one value from each operand. `open` gives the only value of an operand
+/// that would exceed [`MAX_SEQUENCES`].
+pub(super) fn combinations<T: std::clone::Clone>(
+    operands: impl IntoIterator<Item = Vec<T>>,
+    open: impl Fn(usize) -> T,
+) -> Vec<Vec<T>> {
+    let mut combined = vec![Vec::new()];
+    for (index, mut values) in operands.into_iter().enumerate() {
+        if combined.len() * values.len() > MAX_SEQUENCES {
+            values = vec![open(index)];
         }
-        joined = joined
+        combined = combined
             .iter()
-            .flat_map(|start: &Sequence| {
-                operand
+            .flat_map(|start: &Vec<T>| {
+                values
                     .iter()
-                    .map(move |end| start.iter().chain(end).cloned().collect())
+                    .map(move |value| start.iter().chain([value]).cloned().collect())
             })
             .collect();
     }
-    joined
+    combined
 }
 
-fn either(branches: impl IntoIterator<Item = Vec<Sequence>>) -> Vec<Sequence> {
+pub(super) fn either(branches: impl IntoIterator<Item = Vec<Sequence>>) -> Vec<Sequence> {
     let mut values: Vec<_> = Vec::new();
     for value in branches.into_iter().flatten() {
         if !values.contains(&value) {

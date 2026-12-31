@@ -15,12 +15,11 @@ No known defect is open.
 1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
 2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
 3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). Let `analyze` suggest the query that continues the investigation of a finding, such as `callers` for a method that throws or `references` for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
-4. [ ] **Undecided templates** — The [template check](prototype.md#templates) left 182 of 1,940 templates in [five applications](experiment.md#template-use-on-real-applications) undecided. These parts of their names are unknown.
-   - Parameters and getters in PHP methods that compose the name of a mail template, 90 templates
-   - A property or a getter that supplies the start of a name in PHP, 44 templates
-   - A Twig variable or an attribute of one, 36 templates
-   - Other values in PHP, 6 templates
-   - The status code in the name of an error page that a project overrides, 6 templates
+4. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
+   - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
+   - A property of an entity that a PHP method passes to a mail template name, 20 templates
+   - A route parameter in PHP, 4 templates
+   - A parameter of a public PHP method, 3 templates. The calls of a method are never taken as complete. No call that names one of the three templates was found, so they are probably unused.
 5. [ ] **Uses of one template** — Show what renders a given template file, through the templates that include it to the PHP code and its routes. The template check already collects these places. Keep three groups apart: the name stands at a stock load, the name is written here without a visible load, and the name has an unknown part. Suggest the query at template findings.
 6. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
@@ -65,6 +64,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Entity nullability** — Report native property and getter types in application PHP that reject a null their Doctrine attribute mapping allows, as `possible` findings. A `simple_array` column is excluded, because Doctrine converts its null to an empty array.
 - [x] **Certain errors** — Report constants of missing classes, rejected arguments of application methods and method calls on null that throw whenever they run, as `confirmed` findings decided from Mago’s issues.
 - [x] **Twig template use** — Report templates that nothing visible uses, as `possible` findings, by following template names from PHP, configuration and Console exports through the templates that they reach. Mark the findings of other checks in these templates, and keep templates with a dynamic name undecided.
+- [x] **Template names from getters, properties and calls** — Compute known values for the unknown part of a template name from getters, properties, constructors and the calls of methods, and from the status codes of error pages. The part also stays unknown, because no code proves that these are all values. This decided 119 of 182 undecided templates in five applications.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.

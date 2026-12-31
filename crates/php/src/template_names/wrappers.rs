@@ -1,232 +1,259 @@
 //! Calls of the method that composes a name from its parameters.
 //!
-//! Mago resolves each call. It has no index of the calls of a method and does not tell whether
-//! the calls that it found are all of them, so both are decided here.
+//! Mago resolves each call but has no index of the calls of a method, so it is built here. No code
+//! tells whether these are all calls, so a name with unknown parameters stays beside them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::rc::Rc;
 
-use mago_allocator::LocalArena;
-use mago_analyzer::artifacts::editor::{ExpressionClasses, MethodReference};
+use mago_analyzer::artifacts::editor::MethodReference;
 use mago_codex::{
     identifier::method::MethodIdentifier,
     metadata::{CodebaseMetadata, class_like::ClassLikeMetadata},
-    ttype::{atomic::TAtomic, union::TUnion},
+    ttype::union::TUnion,
 };
-use mago_database::file::{File, FileId, FileType};
-use mago_names::resolver::NameResolver;
 use mago_php_version::PHPVersion;
 use mago_span::HasSpan;
-use mago_syntax::{cst::*, parser::parse_file};
+use mago_syntax::cst::*;
 
 use super::{
-    Origin, Sites, TemplateNames,
-    sequences::{MAX_SEQUENCES, Part, Sequence},
+    Sites,
+    members::{MemberKey, Members},
+    objects::{
+        Classes, Object, ObjectId, RuntimeClasses, contains_code, instances, is_concrete, lower,
+        trait_users,
+    },
+    sequences::{Member, Part, Reader, Sequence, combinations, default_values, literals, unknown},
 };
 use crate::{
-    SourceLocation,
-    arguments::{ArgumentTypes, CallShape, known_strings, metadata_signature},
+    arguments::{CallShape, known_strings, metadata_signature},
     resolution::{is_private_method, method_overrides},
 };
 
-/// The calls of application methods, and the code that can reach a method in another way.
+/// More calls than this on the way to the values of one name are not followed.
+const MAX_CALLS: usize = 4096;
+
+/// The calls of application methods, and their getters and property writes.
 #[derive(Default)]
 pub(super) struct Accesses {
-    calls: BTreeMap<MethodIdentifier, Vec<usize>>,
-    arguments: Vec<Arguments>,
-    /// By each class around the code.
-    indirect: BTreeMap<Vec<u8>, Vec<Indirect>>,
+    calls: BTreeMap<MethodIdentifier, Vec<Rc<CallSite>>>,
+    pub(super) members: Members,
 }
 
-struct Arguments {
-    positional: Vec<Option<Vec<String>>>,
-    shape: CallShape<Vec<String>>,
+struct CallSite {
+    /// The method around the call, whose parameters and `$this` the values can use.
+    caller: Option<MethodIdentifier>,
+    /// None when Mago does not know all classes of the object.
+    receiver: Option<Object>,
+    /// None is an unknown value.
+    positional: Vec<Option<Vec<Sequence>>>,
+    shape: CallShape<Vec<Sequence>>,
 }
 
-/// A callable, or a call whose method Mago does not resolve.
-#[derive(Clone)]
-struct Indirect {
-    /// None is an unknown name.
-    method: Option<Vec<u8>>,
-    receiver: Receiver,
-}
-
-#[derive(Clone)]
-enum Receiver {
-    Unknown,
-    /// A string, which can name a class but holds no object.
-    ClassName,
-    Classes(Vec<Vec<u8>>),
-}
-
-impl<'arena> Sites<'_, '_, 'arena> {
-    fn indirect(&mut self, method: Option<&[u8]>, receiver: Receiver) {
-        let access = Indirect {
-            method: method.map(<[u8]>::to_ascii_lowercase),
+impl<'x, 'arena> Sites<'x, '_, 'arena> {
+    /// Records a call of `targets` that Mago resolves.
+    fn call(
+        &mut self,
+        targets: BTreeSet<MethodIdentifier>,
+        receiver: Option<Object>,
+        (positional, shape): (Vec<Option<Vec<Sequence>>>, CallShape<Vec<Sequence>>),
+    ) {
+        let site = Rc::new(CallSite {
+            caller: self.scopes.last().and_then(|scope| scope.method),
             receiver,
-        };
-        // A closure in the arguments of an anonymous class belongs to the class outside.
-        for class in &self.classes {
-            self.out
-                .accesses
-                .indirect
-                .entry(class.clone())
-                .or_default()
-                .push(access.clone());
+            positional,
+            shape,
+        });
+        for target in targets {
+            let calls = &mut self.out.accesses.calls;
+            calls.entry(target).or_default().push(Rc::clone(&site));
         }
+    }
+
+    /// The values that a call passes, when Mago analyzed it.
+    fn passed(
+        &mut self,
+        arguments: &ArgumentList<'arena>,
+    ) -> (Vec<Option<Vec<Sequence>>>, CallShape<Vec<Sequence>>) {
+        let tail = self
+            .source
+            .analysis
+            .zip(self.source.types())
+            .map(|(analysis, types)| {
+                let spread = |_: &Expression<'_>, ty: &TUnion| known_strings(ty).map(literals);
+                (analysis.version, types, spread)
+            });
+        let reader = self.reader();
+        CallShape::decompose(arguments, |argument| known_values(&reader, argument), tail)
     }
 
     pub(super) fn method_call(&mut self, call: &Call<'arena>) {
-        let (object, selector) = match call {
+        let object = match call {
             Call::Function(_) => return,
-            Call::Method(call) => (call.object, &call.method),
-            Call::NullSafeMethod(call) => (call.object, &call.method),
-            Call::StaticMethod(call) => (call.class, &call.method),
+            Call::Method(call) => call.object,
+            Call::NullSafeMethod(call) => call.object,
+            Call::StaticMethod(call) => call.class,
         };
-        let mut resolved = false;
-        if let (Some(analysis), Some(types)) = (self.source.analysis, self.source.types()) {
-            let references = analysis.methods.at(call.span().to_offset_tuple());
-            resolved =
-                !references.is_empty() && !references.iter().any(|reference| reference.uncertain);
-            let targets: BTreeSet<_> = references
-                .iter()
-                .flat_map(|reference| targets(analysis.metadata, reference, object))
-                .filter(|method| {
-                    analysis
-                        .metadata
-                        .get_method_by_id(method)
-                        .is_some_and(|method| method.flags.is_user_defined())
-                })
-                .collect();
-            if !targets.is_empty() {
-                let reader = self.reader();
-                let (positional, shape) = CallShape::decompose(
-                    call.get_argument_list(),
-                    |argument| reader.known(argument),
-                    Some((
-                        analysis.version,
-                        types,
-                        |_: &Expression<'_>, ty: &TUnion| known_strings(ty),
-                    )),
-                );
-                let accesses = &mut self.out.accesses;
-                for target in targets {
-                    accesses
-                        .calls
-                        .entry(target)
-                        .or_default()
-                        .push(accesses.arguments.len());
-                }
-                accesses.arguments.push(Arguments { positional, shape });
-            }
-        }
-        if !resolved {
-            self.selected(selector, object);
-        }
-    }
-
-    pub(super) fn callable_reference(&mut self, application: &PartialApplication<'arena>) {
-        match application {
-            PartialApplication::Function(_) => {}
-            PartialApplication::Method(method) => self.selected(&method.method, method.object),
-            PartialApplication::StaticMethod(method) => self.selected(&method.method, method.class),
-        }
-    }
-
-    fn selected(
-        &mut self,
-        selector: &ClassLikeMemberSelector<'arena>,
-        object: &Expression<'arena>,
-    ) {
-        let method = match selector {
-            ClassLikeMemberSelector::Identifier(name) => Some(name.value),
-            _ => None,
-        };
-        self.indirect(method, self.receiver(object));
-    }
-
-    /// `[$object, 'method']`.
-    pub(super) fn array_callable(
-        &mut self,
-        elements: &TokenSeparatedSequence<'arena, ArrayElement<'arena>>,
-    ) {
-        let mut elements = elements.iter();
-        let (Some(ArrayElement::Value(object)), Some(ArrayElement::Value(method)), None) =
-            (elements.next(), elements.next(), elements.next())
-        else {
+        let Some(analysis) = self.source.analysis else {
             return;
         };
-        let receiver = self.receiver(object.value);
-        if let Some(methods) = self.source.known(method.value) {
-            for method in methods {
-                self.indirect(Some(method.as_bytes()), receiver.clone());
-            }
-        } else if self
-            .source
-            .types()
-            .and_then(|types| types.get(method.value))
-            .is_none_or(|ty| !ty.types.iter().all(holds_no_string))
-        {
-            self.indirect(None, receiver);
-        }
-    }
-
-    /// `'Class::method'`.
-    pub(super) fn string_callable(&mut self, expression: &Expression<'arena>) {
-        if let Expression::Literal(Literal::String(string)) = expression
-            && let Some(value) = string.value
-            && let Some(separator) = value.windows(2).position(|bytes| bytes == b"::")
-        {
-            self.indirect(Some(&value[separator + 2..]), Receiver::ClassName);
-        }
-    }
-
-    fn receiver(&self, object: &Expression<'arena>) -> Receiver {
-        if let Expression::Identifier(name) = object.unparenthesized() {
-            return Receiver::Classes(vec![self.source.names.get(name).to_vec()]);
-        }
-        let Some(ty) = self
-            .source
-            .types()
-            .and_then(|types: ArgumentTypes<'_, 'arena>| types.get(object))
-            .filter(|ty| !ty.possibly_undefined())
-        else {
-            return Receiver::Unknown;
-        };
-        if let Some(classes) = ExpressionClasses::from_union(object.span().to_offset_tuple(), ty) {
-            return if classes.uncertain {
-                Receiver::Unknown
-            } else {
-                Receiver::Classes(
-                    classes
-                        .classes
-                        .iter()
-                        .map(|class| class.as_ref().to_vec())
-                        .collect(),
-                )
-            };
-        }
-        if ty.types.iter().all(holds_no_string) {
-            Receiver::Classes(Vec::new())
-        } else if ty
-            .types
+        let targets: BTreeSet<_> = analysis
+            .methods
+            .at(call.span().to_offset_tuple())
             .iter()
-            .all(|atomic| atomic.is_any_string() || holds_no_string(atomic))
-        {
-            Receiver::ClassName
-        } else {
-            Receiver::Unknown
+            // `__call` gets other arguments than those written here.
+            .filter(|reference| !reference.magic)
+            .flat_map(|reference| targets(analysis.metadata, reference, object))
+            .filter(|method| is_application(analysis.metadata, method))
+            .collect();
+        if !targets.is_empty() {
+            let passed = self.passed(call.get_argument_list());
+            let receiver = called_object(&self.reader(), object);
+            self.call(targets, receiver, passed);
         }
+    }
+
+    /// `new`, which calls a constructor.
+    pub(super) fn construction(&mut self, new: &Instantiation<'arena>) {
+        let reader = self.reader();
+        let Some((constructed, classes)) = reader.constructed(new.class) else {
+            return;
+        };
+        let targets = reader.constructors(&constructed);
+        if !targets.is_empty() {
+            let passed = new
+                .argument_list
+                .as_ref()
+                .map(|arguments| self.passed(arguments))
+                .unwrap_or_default();
+            let receiver = Object::other(ObjectId::unnamed(), classes);
+            self.call(targets, Some(receiver), passed);
+        }
+    }
+
+    /// `new class(...)`, whose class was just entered.
+    pub(super) fn anonymous_construction(&mut self, class: &AnonymousClass<'arena>) {
+        let Some(constructed) = self.source.analysis.and_then(|analysis| {
+            let metadata = analysis.metadata;
+            metadata.get_anonymous_class(analysis.file, class.span())
+        }) else {
+            return;
+        };
+        let targets = self.reader().constructors(&[constructed]);
+        if targets.is_empty() {
+            return;
+        }
+        let arguments = class
+            .argument_list
+            .iter()
+            .flat_map(|list| list.arguments.iter());
+        let is_positional = |argument: &PartialArgument<'_>| matches!(argument, PartialArgument::Positional(argument) if argument.ellipsis.is_none());
+        let shape = CallShape {
+            invalid: !arguments.clone().all(is_positional),
+            ..CallShape::default()
+        };
+        let reader = self.reader();
+        let positional = arguments
+            .map(|argument| known_values(&reader, argument.value()?))
+            .collect();
+        let receiver = Object::other(ObjectId::unnamed(), Classes::exactly(&[constructed]));
+        self.call(targets, Some(receiver), (positional, shape));
     }
 }
 
-/// Whether the value is neither a string nor an object.
-fn holds_no_string(atomic: &TAtomic) -> bool {
-    atomic.is_int()
-        || atomic.is_float()
-        || atomic.is_bool()
-        || atomic.is_null()
-        || matches!(atomic, TAtomic::Array(_))
+impl<'x, 'arena> Reader<'x, '_, 'arena> {
+    /// The application constructors that objects of `classes` run.
+    fn constructors(&self, classes: &[&ClassLikeMetadata]) -> BTreeSet<MethodIdentifier> {
+        let metadata = self.source.analysis.map(|analysis| analysis.metadata);
+        classes
+            .iter()
+            .filter_map(|class| constructor(class))
+            .filter(|method| metadata.is_some_and(|metadata| is_application(metadata, method)))
+            .collect()
+    }
+
+    /// The classes that `new` with a name or a keyword constructs, also as those of its object.
+    /// None for another expression and without Mago.
+    pub(super) fn constructed(
+        &self,
+        class: &Expression<'arena>,
+    ) -> Option<(Vec<&'x ClassLikeMetadata>, Classes)> {
+        let metadata = self.source.analysis?.metadata;
+        let around = || metadata.get_class_like(self.class?);
+        let classes = match class.unparenthesized() {
+            Expression::Identifier(name) => {
+                vec![metadata.get_class_like(self.source.names.get(name))?]
+            }
+            Expression::Self_(_) => users(metadata, around()?),
+            Expression::Parent(_) => users(metadata, around()?)
+                .iter()
+                .filter_map(|class| metadata.get_class_like(class.direct_parent_class?.as_ref()))
+                .collect(),
+            Expression::Static(_) => {
+                let name = around()?.name;
+                let classes = Classes::one_of(vec![lower(name.as_ref())]);
+                let mut constructed = instances(metadata, name.as_ref());
+                constructed.retain(|class| is_concrete(class));
+                return Some((constructed, classes));
+            }
+            _ => return None,
+        };
+        let exact = Classes::exactly(&classes);
+        Some((classes, exact))
+    }
+}
+
+fn known_values<'arena>(
+    reader: &Reader<'_, '_, 'arena>,
+    argument: &Expression<'arena>,
+) -> Option<Vec<Sequence>> {
+    let values = reader.sequences(argument);
+    (values != unknown()).then_some(values)
+}
+
+/// The class that `self` is in the code of `class`, or every one for a trait.
+fn users<'a>(
+    metadata: &'a CodebaseMetadata,
+    class: &'a ClassLikeMetadata,
+) -> Vec<&'a ClassLikeMetadata> {
+    if class.kind.is_trait() {
+        trait_users(metadata, class)
+            .filter(|user| contains_code(metadata, user, class))
+            .collect()
+    } else {
+        vec![class]
+    }
+}
+
+/// The constructor that objects of `class` run.
+fn constructor(class: &ClassLikeMetadata) -> Option<MethodIdentifier> {
+    class
+        .declaring_method_ids
+        .iter()
+        .find(|(name, _)| (name.as_ref() as &[u8]) == b"__construct")
+        .map(|(_, method)| *method)
+}
+
+fn is_application(metadata: &CodebaseMetadata, method: &MethodIdentifier) -> bool {
+    metadata
+        .get_method_by_id(method)
+        .is_some_and(|method| method.flags.is_user_defined())
+}
+
+/// The object that is `$this` in the called method.
+fn called_object<'arena>(
+    reader: &Reader<'_, '_, 'arena>,
+    object: &Expression<'arena>,
+) -> Option<Object> {
+    let is_same = matches!(
+        object.unparenthesized(),
+        Expression::Parent(_) | Expression::Self_(_) | Expression::Static(_)
+    ) && reader.scope.is_some_and(|scope| scope.method.is_some());
+    if is_same {
+        Some(Object::This)
+    } else {
+        reader.object(object)
+    }
 }
 
 /// The declared method and the overrides that the receiver can have.
@@ -249,313 +276,213 @@ fn targets(
                 .filter(|method| !is_private_method(metadata, method)),
         );
     }
+    // Mago resolves a call in a trait to the method of the trait. A class that uses it can
+    // declare another one.
+    let selector = reference.method.get_method_name();
+    if let Some(receiver) = metadata.get_class_like(reference.receiver_class.as_ref())
+        && receiver.kind.is_trait()
+    {
+        let classes = if matches!(object.unparenthesized(), Expression::Self_(_)) {
+            users(metadata, receiver)
+        } else {
+            trait_users(metadata, receiver).collect()
+        };
+        targets.extend(classes.into_iter().filter_map(|class| {
+            let method = *class.declaring_method_ids.get(&selector)?;
+            // The code of the trait has no access to a private method elsewhere.
+            let is_reached = !is_private_method(metadata, &method)
+                || contains_code(metadata, class, receiver)
+                    && metadata
+                        .get_class_like(method.get_class_name().as_ref())
+                        .is_some_and(|declaring| contains_code(metadata, class, declaring));
+            is_reached.then_some(method)
+        }));
+    }
     targets
 }
 
 impl Accesses {
-    pub(super) fn wrappers<'a>(
-        self,
-        root: &'a Path,
-        metadata: &'a CodebaseMetadata,
-        locations: &'a BTreeMap<FileId, SourceLocation>,
-        version: PHPVersion,
-    ) -> Wrappers<'a> {
+    /// `metadata` holds every class whose code was read here.
+    pub(super) fn wrappers(self, metadata: &CodebaseMetadata, version: PHPVersion) -> Wrappers<'_> {
         Wrappers {
             accesses: self,
-            root,
             metadata,
-            locations,
             version,
-            read: BTreeSet::new(),
-            reachable: BTreeMap::new(),
+            objects: RuntimeClasses::new(metadata),
+            values: BTreeMap::new(),
         }
     }
 }
 
 pub(super) struct Wrappers<'a> {
-    accesses: Accesses,
-    root: &'a Path,
-    metadata: &'a CodebaseMetadata,
-    locations: &'a BTreeMap<FileId, SourceLocation>,
+    pub(super) accesses: Accesses,
+    pub(super) metadata: &'a CodebaseMetadata,
     version: PHPVersion,
-    /// The vendor files whose accesses were added.
-    read: BTreeSet<FileId>,
-    /// Whether a method can have calls that were not found.
-    reachable: BTreeMap<MethodIdentifier, bool>,
+    pub(super) objects: RuntimeClasses<'a>,
+    /// The values of a member for the runtime class of its object. None while they are read.
+    pub(super) values: BTreeMap<MemberKey, Option<Rc<Vec<Sequence>>>>,
+}
+
+/// The way from a name through the calls of its methods.
+struct Way {
+    methods: Vec<MethodIdentifier>,
+    /// How many more calls can be followed.
+    calls: usize,
+    /// The values found so far, without parameters and members.
+    found: BTreeSet<Sequence>,
 }
 
 impl Wrappers<'_> {
-    /// Replaces the parameters with the values of each call. A sequence with an unknown part
-    /// stays beside them unless the known calls are all calls.
+    /// The values that `sequences` can have in `method`, where `this` is `$this`. The values
+    /// contain only text and unknown parts. Beside its known values, every parameter and member
+    /// also stays an unknown part.
     pub(super) fn resolve(
         &mut self,
-        method: MethodIdentifier,
-        sequences: Vec<Sequence>,
+        method: Option<MethodIdentifier>,
+        this: &Classes,
+        sequences: &[Sequence],
     ) -> Vec<Sequence> {
-        let mut resolved = Vec::new();
-        let used: BTreeSet<_> = sequences
+        let mut way = Way {
+            methods: Vec::new(),
+            calls: MAX_CALLS,
+            found: BTreeSet::new(),
+        };
+        for sequence in sequences {
+            self.follow(method, this, sequence, &mut way);
+        }
+        way.found.into_iter().collect()
+    }
+
+    fn follow(
+        &mut self,
+        method: Option<MethodIdentifier>,
+        this: &Classes,
+        sequence: &Sequence,
+        way: &mut Way,
+    ) {
+        let is_parameter = |part: &Part| matches!(part, Part::Parameter(_));
+        if let Some(method) = method
+            && sequence.iter().any(is_parameter)
+            && !way.methods.contains(&method)
+            && let Some(calls) = self.accesses.calls.get(&method).cloned()
+            && calls.len() <= way.calls
+        {
+            way.calls -= calls.len();
+            way.methods.push(method);
+            for call in calls {
+                self.follow_call(method, &call, this, sequence, way);
+            }
+            way.methods.pop();
+        }
+        let open = sequence
             .iter()
-            .flatten()
+            .map(|part| {
+                if is_parameter(part) {
+                    Part::Unknown
+                } else {
+                    part.clone()
+                }
+            })
+            .collect();
+        way.found.extend(self.member_values(&open, this));
+    }
+
+    /// Replaces the parameters with the arguments of `call` and continues in its method.
+    fn follow_call(
+        &mut self,
+        method: MethodIdentifier,
+        call: &CallSite,
+        this: &Classes,
+        sequence: &Sequence,
+        way: &mut Way,
+    ) {
+        let own = Classes::of_this(call.caller);
+        // The receiver of a call of an unknown object still has the class of the method.
+        let (object, caller_this) = match &call.receiver {
+            Some(Object::This) => (Object::This, this.and(&own)),
+            Some(Object::Other(known)) => (
+                Object::other(known.id.clone(), known.classes.and(this)),
+                own,
+            ),
+            None => (Object::other(ObjectId::unnamed(), this.clone()), own),
+        };
+        let classes = object.classes(&caller_this);
+        // The call of an object of another class.
+        if self.objects.is_impossible(classes) {
+            return;
+        }
+        for sequence in self.with_arguments(method, call, sequence, &object) {
+            let sequence = with_classes(&sequence, &object);
+            self.follow(call.caller, &caller_this, &sequence, way);
+        }
+    }
+
+    /// The names that the arguments of `call` give. A parameter has the same value everywhere
+    /// in one name.
+    fn with_arguments(
+        &self,
+        method: MethodIdentifier,
+        call: &CallSite,
+        sequence: &Sequence,
+        this: &Object,
+    ) -> Vec<Sequence> {
+        let declared = self.metadata.get_method_by_id(&method);
+        let signature =
+            declared.and_then(|declared| metadata_signature(&declared.parameters, self.version));
+        let bound = signature
+            .as_ref()
+            .and_then(|signature| call.shape.bind(&call.positional, signature));
+        let argument = |index: usize| -> Option<Vec<Sequence>> {
+            let bound = bound.as_ref()?;
+            if bound.definitely_omitted(index) {
+                let default = declared?.parameters.get(index)?.default_type.as_ref()?;
+                return Some(default_values(&default.type_union));
+            }
+            bound.explicit.get(index).copied().flatten().cloned()
+        };
+        let used: BTreeSet<_> = sequence
+            .iter()
             .filter_map(|part| match part {
                 Part::Parameter(index) => Some(*index),
                 _ => None,
             })
             .collect();
-        let calls = self.values(method, &used);
-        let mut is_open = calls.is_empty() || calls.iter().any(Option::is_none);
-        for values in calls.into_iter().flatten() {
-            for sequence in &sequences {
-                resolved.extend(with_values(sequence, &values));
-            }
-        }
-        is_open = is_open || self.is_reachable(method);
-        resolved.extend(sequences.into_iter().filter(|sequence| {
-            is_open
-                || !sequence
-                    .iter()
-                    .any(|part| matches!(part, Part::Parameter(_)))
-        }));
-        resolved.sort_by_key(|sequence| format!("{sequence:?}"));
-        resolved.dedup();
-        resolved
-    }
-
-    /// The values of the `used` parameters for each call, or None when a call does not show
-    /// them all.
-    fn values(
-        &self,
-        method: MethodIdentifier,
-        used: &BTreeSet<usize>,
-    ) -> Vec<Option<BTreeMap<usize, Vec<String>>>> {
-        let Some(declared) = self.metadata.get_method_by_id(&method) else {
-            return Vec::new();
-        };
-        let signature = metadata_signature(&declared.parameters, self.version);
-        self.accesses
-            .calls
-            .get(&method)
+        let values = used
+            .iter()
+            .map(|&index| argument(index).unwrap_or_else(unknown));
+        combinations(values, |_| vec![Part::Unknown])
             .into_iter()
-            .flatten()
-            .map(|call| {
-                let arguments = &self.accesses.arguments[*call];
-                let bound = arguments
-                    .shape
-                    .bind(&arguments.positional, signature.as_ref()?)?;
-                used.iter()
-                    .map(|&index| {
-                        let values = if bound.definitely_omitted(index) {
-                            let default = declared.parameters.get(index)?.default_type.as_ref()?;
-                            known_strings(&default.type_union)?
-                        } else {
-                            bound.explicit.get(index).copied().flatten()?.clone()
-                        };
-                        Some((index, values))
+            .map(|choice| {
+                let choice: BTreeMap<_, _> = used.iter().zip(choice).collect();
+                sequence
+                    .iter()
+                    .flat_map(|part| match part {
+                        Part::Parameter(index) => choice[index].clone(),
+                        Part::Member(member) => vec![Part::Member(Member {
+                            object: member.object.in_caller(this),
+                            ..member.clone()
+                        })],
+                        part => vec![part.clone()],
                     })
                     .collect()
             })
             .collect()
     }
-
-    fn is_reachable(&mut self, method: MethodIdentifier) -> bool {
-        if let Some(&known) = self.reachable.get(&method) {
-            return known;
-        }
-        let reachable = self.can_have_other_calls(method).unwrap_or(true);
-        self.reachable.insert(method, reachable);
-        reachable
-    }
-
-    /// Whether code can call `method` where no call was found. None is unknown.
-    fn can_have_other_calls(&mut self, method: MethodIdentifier) -> Option<bool> {
-        let metadata = self.metadata;
-        let declaring = metadata.get_class_like(method.get_class_name().as_ref())?;
-        // PHP calls magic methods itself, and `new` is not in the index.
-        if method.get_method_name().as_ref().starts_with(b"__") {
-            return Some(true);
-        }
-        let owners: Vec<_> = if declaring.kind.is_trait() {
-            metadata
-                .class_likes
-                .values()
-                .filter(|class| !class.kind.is_trait())
-                .filter(|class| class.used_traits.contains(&declaring.name))
-                .map(|class| &**class)
-                .collect()
-        } else {
-            vec![declaring]
-        };
-        if owners.is_empty() {
-            return Some(true);
-        }
-
-        let mut selectors = BTreeSet::from([method.get_method_name().as_ref().to_vec()]);
-        let mut accessible = BTreeSet::from([declaring.name]);
-        for owner in &owners {
-            if owner.has_incomplete_hierarchy() {
-                return Some(true);
-            }
-            accessible.insert(owner.name);
-            // A trait method can have another name and visibility in the class that uses it.
-            for (&selector, _) in owner
-                .declaring_method_ids
-                .iter()
-                .filter(|(_, declared)| **declared == method)
-            {
-                let visibility = metadata
-                    .get_method_visibility_by_id(&MethodIdentifier::new(owner.name, selector))?;
-                if visibility.is_public() {
-                    return Some(true);
-                }
-                selectors.insert(selector.as_ref().to_vec());
-                let mut ancestors = owner
-                    .all_parent_classes
-                    .iter()
-                    .chain(&owner.all_parent_interfaces)
-                    .chain(&owner.used_traits);
-                if ancestors.any(|ancestor| {
-                    metadata
-                        .get_method(ancestor.as_ref(), selector.as_ref())
-                        .is_some_and(|method| !method.flags.is_user_defined())
-                }) {
-                    return Some(true);
-                }
-                if visibility.is_protected() {
-                    accessible.extend(owner.all_parent_classes.iter().copied());
-                    // Classes that share an ancestor's declaration can call each other's.
-                    let declaring = owner.all_parent_classes.iter().filter(|class| {
-                        metadata
-                            .get_method(class.as_ref(), selector.as_ref())
-                            .is_some()
-                    });
-                    for class in declaring.chain([&owner.name]) {
-                        accessible.extend(metadata.get_all_descendants(class.as_ref()));
-                    }
-                }
-            }
-        }
-        // The code of a trait runs in the class that uses it.
-        let traits: Vec<_> = accessible
-            .iter()
-            .filter_map(|class| metadata.get_class_like(class.as_ref()))
-            .flat_map(|class| class.used_traits.iter().copied())
-            .collect();
-        accessible.extend(traits);
-
-        let is_static = metadata
-            .get_method_by_id(&method)?
-            .method_metadata
-            .as_ref()?
-            .is_static;
-        for class in accessible {
-            let class = metadata.get_class_like(class.as_ref())?;
-            if !class.flags.is_user_defined() {
-                self.read_vendor(class)?;
-            }
-            let found = self
-                .accesses
-                .indirect
-                .get(class.name.as_ref() as &[u8])
-                .into_iter()
-                .flatten()
-                .any(|access| {
-                    access.method.as_ref().is_none_or(|name| {
-                        selectors
-                            .iter()
-                            .any(|selector| selector.eq_ignore_ascii_case(name))
-                    }) && can_hold(metadata, &access.receiver, &owners, is_static)
-                });
-            if found {
-                return Some(true);
-            }
-        }
-        Some(false)
-    }
-
-    /// Adds the accesses in the file of a vendor class. Mago analyzes only application code, so
-    /// each call there is unresolved.
-    fn read_vendor(&mut self, class: &ClassLikeMetadata) -> Option<()> {
-        // The classes of PHP itself call no application method by name.
-        let Some(location) = self.locations.get(&class.span.file_id) else {
-            return Some(());
-        };
-        if !self.read.insert(class.span.file_id) {
-            return Some(());
-        }
-        let path = self.root.join(&location.path);
-        let file = File::read(self.root, &path, FileType::Vendored).ok()?;
-        let arena = LocalArena::new();
-        let program = parse_file(&arena, &file);
-        let names = NameResolver::new(&arena).resolve(program);
-        let mut found = TemplateNames::default();
-        found.read(program, &names, location, None, Origin::Vendor);
-        for (class, accesses) in found.accesses.indirect {
-            self.accesses
-                .indirect
-                .entry(class)
-                .or_default()
-                .extend(accesses);
-        }
-        Some(())
-    }
 }
 
-/// Every name that the values of the parameters give. A parameter has the same value everywhere
-/// in one name.
-fn with_values(sequence: &Sequence, values: &BTreeMap<usize, Vec<String>>) -> Vec<Sequence> {
-    let mut names = vec![sequence.clone()];
-    for (&index, values) in values {
-        let parameter = Part::Parameter(index);
-        if !sequence.contains(&parameter) {
-            continue;
-        }
-        let values = if names.len() * values.len() > MAX_SEQUENCES {
-            vec![Part::Unknown]
-        } else {
-            values.iter().cloned().map(Part::Literal).collect()
-        };
-        names = names
-            .iter()
-            .flat_map(|name| {
-                values.iter().map(|value| {
-                    name.iter()
-                        .map(|part| if *part == parameter { value } else { part })
-                        .cloned()
-                        .collect()
+/// Applies what is known about the class of `object` to each place of `sequence` that uses it.
+pub(super) fn with_classes(sequence: &Sequence, object: &Object) -> Sequence {
+    sequence
+        .iter()
+        .map(|part| match (part, object) {
+            (Part::Member(member), Object::Other(known)) if member.object.is_same(object) => {
+                let classes = member.object.classes(&known.classes).and(&known.classes);
+                Part::Member(Member {
+                    object: Object::other(known.id.clone(), classes),
+                    ..member.clone()
                 })
-            })
-            .collect();
-    }
-    names
-}
-
-/// Whether the receiver can be an object of one of the classes or their descendants.
-fn can_hold(
-    metadata: &CodebaseMetadata,
-    receiver: &Receiver,
-    owners: &[&ClassLikeMetadata],
-    is_static: bool,
-) -> bool {
-    let classes = match receiver {
-        Receiver::Unknown => return true,
-        Receiver::ClassName => return is_static,
-        Receiver::Classes(classes) => classes,
-    };
-    classes.iter().any(|name| {
-        let Some(class) = metadata.get_class_like(name.strip_prefix(b"\\").unwrap_or(name)) else {
-            return true;
-        };
-        owners.iter().any(|owner| {
-            metadata
-                .get_all_descendants(owner.name.as_ref())
-                .iter()
-                .filter_map(|name| metadata.get_class_like(name.as_ref()))
-                .chain([*owner])
-                .any(|object| {
-                    object.name == class.name
-                        || object.all_parent_classes.contains(&class.name)
-                        || object.all_parent_interfaces.contains(&class.name)
-                        || object.used_traits.contains(&class.name)
-                })
+            }
+            _ => part.clone(),
         })
-    })
+        .collect()
 }

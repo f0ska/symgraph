@@ -110,14 +110,14 @@ fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: 
             path: path.to_owned(),
             line: site.line,
         };
-        let mut is_known = site.values.is_empty();
+        let mut is_undecided = false;
         for text in site.values {
             let usable = if vendor {
                 text.can_name_template_in_vendor(site.loading)
             } else {
                 text.can_name_template(site.loading)
             };
-            is_known |= usable;
+            is_undecided |= !usable;
             if usable {
                 evidence.template_names.insert(TemplateName {
                     text,
@@ -127,7 +127,7 @@ fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: 
                 });
             }
         }
-        if site.loading && !is_known && !vendor {
+        if site.loading && is_undecided && !vendor {
             evidence.undecided_template_names.insert(Undecided {
                 reason: "template_name_unknown",
                 locator: Some(locator),

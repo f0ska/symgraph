@@ -327,7 +327,7 @@ fn every_string_in_template_code_can_name_a_template() {
         (
             "{% include x == 'a.twig' ? 'b.twig' : y ?: z|default('c.twig') %}",
             &["!b.twig", "!c.twig", "a.twig"],
-            false,
+            true,
         ),
         (
             "{% include 'receipt-' ~ id %}{{ 'other-' ~ id }}",

@@ -158,6 +158,28 @@ The other 59 are named only in templates that lose their use.
 
 The whole feature added at most 0.4 seconds to a run. On application A, runs took 12.1 seconds before it and 12.4 seconds with it, with 1.49 and 1.50 GB of peak memory. The other applications took 4.4–7.8 seconds in both cases.
 
+### Template names from getters, properties and calls
+
+On 2026-12-31, the check ran again after it learned to compute names from getters, properties, the calls of methods and constructors, and the status codes of error pages. The same applications then had these results.
+
+| Application | Undecided before | Undecided after | Used after | Findings |
+| --- | ---: | ---: | ---: | ---: |
+| A | 67 | 32 | 1,027 | 79 |
+| B | 56 | 11 | 496 | 13 |
+| C | 2 | 0 | 58 | 8 |
+| D | 0 | 0 | 48 | 5 |
+| E | 57 | 20 | 139 | 4 |
+
+All 119 templates that left the undecided state are used. No finding of any check appeared or disappeared, and no template became undecided. A script that does not use the check composed the names of the mail, viewer and error templates from the source with regular expressions. It found 100 of the 119. The other 19 were confirmed by reading the code. Nine take the start of their name from a property with a default value, two from values that the code writes to a property, and templates that are now used include the other eight.
+
+The [backlog](backlog.md#add-new-features) lists what keeps the other 63 undecided.
+
+The check never takes the visible calls and writes as complete, so a parameter, getter or property also stays an unknown part beside its known values. An earlier version decided for each method and property whether every call and write was visible. Both versions gave the same findings and the same undecided templates in all five applications, because each of the 119 templates is named by a complete known name.
+
+The entries `template_name_unknown` changed from 41 to 43 in application A, from 17 to 18 in B and from 4 to 9 in E. No place lost its entry. Seven of the eight new places are in PHP and load the template that a parameter names. The other one is a Twig `extends` that chooses between a written name and a variable. Before the change, one known name was enough to leave out the entry.
+
+On application A, a run took 12.7–13.9 seconds and 1.56–1.60 GB of peak memory, compared with 12.1–12.4 seconds and 1.50 GB before the change. The other applications took 4.3–7.7 seconds.
+
 ## Agent trials
 
 These exploratory runs used fresh `gpt-6-luna` contexts at low reasoning effort and one small Symfony fixture. In first-choice trials, the agent saw a skill catalog and could read the skill before choosing a command. Each first-choice task allowed one inspection without a retry. The agent trials were separate from the automated acceptance suite.

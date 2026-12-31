@@ -83,7 +83,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "priority=-3, position=1, callable_type=closure", listeners)
         report = self.text("analyze").splitlines()
         self.assertEqual(report[:2], [
-            "9 confirmed, 12 possible, 0 deprecated (dev environment, PHP 8.6.0)",
+            "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
         ])
         self.assertEqual(report[8:10], [
@@ -92,7 +92,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertIn(
             "templates/links.html.twig:6: confirmed routes/route_not_loaded: route fixture.gone; "
             "template possibly unused", report)
-        self.assertEqual(len(report), 30)
+        self.assertEqual(len(report), 29)
         # The query leaves out the possible implementations, and the call to the interface is certain.
         interface = self.text("--standalone", "callers", r"Fixture\Operation::run")
         self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
@@ -558,7 +558,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         report = json.loads(run.stdout)
         self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks"})
         self.assertEqual(report["environment"], "dev")
-        self.assertEqual(report["total"], {"confirmed": 9, "possible": 12, "deprecated": 0})
+        self.assertEqual(report["total"], {"confirmed": 9, "possible": 11, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
         php, twig = findings[:2], findings[2:]
         self.assertEqual(
@@ -599,8 +599,8 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         }, {
             "check": "certain_errors", "status": "complete", "examined": 18, "undecided": [],
         }, {
-            "check": "templates", "status": "complete", "examined": 16,
-            "undecided": [{"reason": "template_name_dynamic", "count": 2},
+            "check": "templates", "status": "complete", "examined": 15,
+            "undecided": [{"reason": "template_name_dynamic", "count": 3},
                           {"reason": "template_name_unknown", "count": 1},
                           {"reason": "vendor_template_overridden", "count": 1}],
         }])
@@ -694,13 +694,12 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             finding("letters/any.html.twig"),
             finding("letters/note.txt.twig", "letters/any.html.twig"),
             finding("links.html.twig"),
-            finding("pages/closed.html.twig"),
             finding("theme/banner.html.twig"),
         ])
         diagnostics = json.loads(next(line.removeprefix("diagnostics ")
                                       for line in run.stderr.decode().splitlines()
                                       if line.startswith("diagnostics ")))["checks"][-1]
-        override, order, refund, unknown = diagnostics["undecided"]
+        override, order, refund, closed, unknown = diagnostics["undecided"]
         self.assertEqual(override, {
             "reason": "vendor_template_overridden",
             "locator": {"kind": "twig", "line": 1, "path": "vendor/symfony/twig-bridge/Resources/views"
@@ -711,6 +710,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             self.assertEqual((entry["reason"], entry["subject"]),
                              ("template_name_dynamic", {"kind": "file", "name": f"templates/mail/{name}.html.twig"}))
             self.assertEqual(self.source_text(entry), "$template .= '.html.twig'")
+        self.assertEqual((closed["reason"], closed["subject"]),
+                         ("template_name_dynamic", {"kind": "file", "name": "templates/pages/closed.html.twig"}))
+        self.assertEqual(self.source_text(closed), "'pages/' . $page . '.html.twig'")
         self.assertEqual(unknown, {
             "reason": "template_name_unknown",
             "locator": {"kind": "twig", "path": "templates/pages/home.html.twig", "line": 4},

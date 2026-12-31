@@ -94,15 +94,15 @@ The workflows `article` and `order.return` are configured in [config/services.ph
 
 The other ten registrations of fixture methods declare no parameter. They are undecided with reason `event_class_unknown`.
 
-The check `templates` covers the 19 files in [templates](templates). The names in PHP are in [src/Pages.php](src/Pages.php), and the loader paths and the form theme are in [config/services.php](config/services.php). Ten templates are `possible` findings, six are used and three are undecided.
+The check `templates` covers the 19 files in [templates](templates). The names in PHP are in [src/Pages.php](src/Pages.php), and the loader paths and the form theme are in [config/services.php](config/services.php). Nine templates are `possible` findings, six are used and four are undecided.
 
 | Template | Expected evidence |
 | --- | --- |
 | `archive/list.html.twig`, `archive/row.html.twig` | A chain of two unused templates. The first is `template_not_used`. The second is `template_used_only_by_unused` with the first as `subject`. |
 | `cycle/first.html.twig`, `cycle/second.html.twig` | Each names only the other. Both are `template_used_only_by_unused`. |
 | `commented.html.twig` | `template_not_used`. Only a PHP comment and a Twig comment name it. |
-| `pages/home.html.twig`, `pages/about.html.twig` | Used. `Pages::show` composes both names from the values that all its calls pass. |
-| `pages/closed.html.twig` | `template_not_used`. No call of `Pages::show` passes `closed`. |
+| `pages/home.html.twig`, `pages/about.html.twig` | Used. `Pages::show` composes both names from the values that its calls pass. |
+| `pages/closed.html.twig` | Undecided with reason `template_name_dynamic` at the name in `Pages::show`. No visible call passes `closed`, but a call that is not visible can. |
 | `grid/price.html.twig` | Used. `Pages::grid` passes the name to a setter that is unrelated to Twig. |
 | `form/theme.html.twig` | Used. Only the configuration of TwigBundle names it. |
 | `mail/order.html.twig`, `mail/refund-short.html.twig` | Undecided with reason `template_name_dynamic` at the last `.=` in `Pages::mail`. The known start `mail/` leaves every other template unaffected. |

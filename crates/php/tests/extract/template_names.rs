@@ -1,7 +1,7 @@
 use super::Project;
 use std::collections::BTreeSet;
 use std::fs;
-use symgraph_graph::{Evidence, Locator, NamePart, TemplateName};
+use symgraph_graph::{Evidence, Locator, NamePart, Template, TemplateName};
 use symgraph_php::{configuration_paths, extract, extract_for_analysis};
 
 const STOCK: &str = r#"<?php
@@ -378,75 +378,77 @@ fn wrapper_methods_take_the_values_of_their_calls() {
             }}"
         )
     };
-    let closed: &[&str] = &["p/one.html.twig"];
-    let open: &[&str] = &["p/one.html.twig", "p/?.?.twig"];
+    let one: &[&str] = &["p/one.html.twig", "p/?.?.twig"];
+    let one_name: &[&str] = &["p/one.html.twig", "p/?.html.twig"];
+    let narrowed: &[&str] = &["p/one.html.twig", "p/?.html.twig", "p/?.?.twig"];
     let cases: Vec<(String, &[&str])> = vec![
-        (wrapper("private", ""), closed),
+        // Code can call a method of any visibility in ways that are not seen.
+        (wrapper("private", ""), one),
+        (wrapper("protected", ""), one),
+        (wrapper("public", ""), one),
         (
             wrapper("private", "public function two(bool $x): object { return $this->page(end: 'txt', page: $x ? 'two' : 'three'); }"),
-            &["p/one.html.twig", "p/two.txt.twig", "p/three.txt.twig"],
+            &["p/one.html.twig", "p/two.txt.twig", "p/three.txt.twig", "p/?.?.twig"],
         ),
+        // One call gives a value to only one of the parameters.
+        (wrapper("private", "public function two(string $x): object { return $this->page($x); }"), narrowed),
         // The argument can change through a reference.
-        (wrapper("private", "public function two(string $x): object { $p = 'two'; $q = &$p; $q = $x; return $this->page($p); }"), open),
-        // Every condition that leaves the calls open.
-        (wrapper("public", ""), open),
-        (wrapper("private", "public function two(string $x): object { return $this->page($x); }"), open),
-        (wrapper("private", "public function two(): \\Closure { return $this->page(...); }"), open),
-        (wrapper("private", "public function two(): array { return [$this, 'page']; }"), open),
-        (wrapper("private", "public function two(string $m): array { return [$this, $m]; }"), open),
-        (wrapper("private", "public function two(string $m): object { return $this->{$m}('x'); }"), open),
-        // Its type excludes the class.
-        (wrapper("private", "public function two(string $m, \\Twig\\Environment $twig): array { $twig->{$m}('x'); return [$twig, $m]; }"), closed),
-        (wrapper("private", "public function two(string $m, int $x): array { return [[$x, $m], ['label', $m], [$this, $x]]; }"), closed),
-        (
-            format!("{BASE}class Page extends AbstractController {{
-                protected function hook(string $name): string {{ return 'p/' . $name . '.html.twig'; }}
-                public function one(): string {{ return $this->hook('one'); }}
-            }}"),
-            &["p/one.html.twig", "p/?.html.twig"],
-        ),
+        (wrapper("private", "public function two(string $x): object { $p = 'two'; $q = &$p; $q = $x; return $this->page($p); }"), narrowed),
         // One parameter has one value in a name, and different parameters combine.
         (
             "class Page {
                 private function page(string $kind, string $end): string { return $kind . '/' . $kind . $end . '.twig'; }
                 public function one(bool $x, bool $y): string { return $this->page($x ? 'a' : 'b', $y ? '.txt' : '.html'); }
             }".into(),
-            &["a/a.html.twig", "a/a.txt.twig", "b/b.html.twig", "b/b.txt.twig"],
+            &["a/a.html.twig", "a/a.txt.twig", "b/b.html.twig", "b/b.txt.twig", "?/?.twig"],
         ),
         // No call.
         (
             "class Page { private function page(string $page): string { return 'p/' . $page . '.html.twig'; } }".into(),
             &["p/?.html.twig"],
         ),
-        // Descendants can call a protected method, and can override it.
-        (
-            wrapper("protected", "") + "class Child extends Page { public function two(string $m): object { return $this->$m('x'); } }",
-            open,
-        ),
-        (
-            wrapper("private", "") + "class Child extends Page { public function two(string $m): object { return $this->$m('x'); } }",
-            closed,
-        ),
+        // A call of the method that this one overrides.
         (
             "abstract class Base { abstract protected function name(string $x): string; public function run(): string { return $this->name('one'); } }
              class Child extends Base { protected function name(string $x): string { return 'p/' . $x . '.html.twig'; } }".into(),
-            closed,
+            one_name,
         ),
-        // The class that uses a trait can call its methods and rename them.
+        // A trait calls its own method, or the one that the class with the trait declares.
         (
             "trait Pages { private function page(string $x): string { return 'p/' . $x . '.html.twig'; } public function one(): string { return $this->page('one'); } }
              class Page { use Pages; }".into(),
-            closed,
+            one_name,
         ),
         (
-            "trait Pages { private function page(string $x): string { return 'p/' . $x . '.html.twig'; } public function one(): string { return $this->page('one'); } }
-             class Page { use Pages; public function two(string $m): string { return $this->$m('x'); } }".into(),
-            &["p/one.html.twig", "p/?.html.twig"],
+            "trait Pages { abstract protected function page(string $x): string; public function one(): string { return $this->page('one'); } }
+             class Page { use Pages; protected function page(string $x): string { return 'p/' . $x . '.html.twig'; } }".into(),
+            one_name,
         ),
+        // `__call` gets the name of the missing method and an array instead of these arguments.
         (
-            "trait Pages { private function page(string $x): string { return 'p/' . $x . '.html.twig'; } public function one(): string { return $this->page('one'); } }
-             class Page { use Pages { page as public; } }".into(),
-            &["p/one.html.twig", "p/?.html.twig"],
+            "class Page { public function __call(string $name, array $x): string { return 'p/' . $name . '.html.twig'; } }
+             function run(Page $page): void { $page->missing('x', []); $page->__call('one', []); }".into(),
+            one_name,
+        ),
+        // A call that uses the parameter of its own method again.
+        (
+            "class Page {
+                private function page(string $x): string { if ($_GET) { $this->page($x . '-old'); } return 'p/' . $x . '.html.twig'; }
+                public function one(): string { return $this->page('one'); }
+            }".into(),
+            &["p/one.html.twig", "p/?-old.html.twig", "p/?.html.twig"],
+        ),
+        // Too many values in one call.
+        (
+            format!(
+                "class Page {{
+                    private function page(string $x, string $y): string {{ return 'p/' . $x . $y . '.html.twig'; }}
+                    public function one(): string {{ return $this->page('one', ''); }}
+                    public function many(bool $x, int $y): string {{ return $this->page($x ? 'a' : 'b', match ($y) {{ {} default => '' }}); }}
+                }}",
+                (0..100).map(|value| format!("{value} => 'v{value}', ")).collect::<String>()
+            ),
+            &["p/one.html.twig", "p/a?.html.twig", "p/b?.html.twig", "p/?.html.twig"],
         ),
         // A parameter that the method changes.
         (
@@ -462,57 +464,550 @@ fn wrapper_methods_take_the_values_of_their_calls() {
 }
 
 #[test]
-fn a_forwarded_name_is_known_from_the_calls() {
-    let source = |call: &str| {
+fn constructors_take_the_values_of_their_calls() {
+    let page = |rest: &str| {
         format!(
-            "use Symfony\\Bundle\\FrameworkBundle\\Controller\\AbstractController;
-            class Page extends AbstractController {{
-                private function page(string $view): object {{ return $this->render($view); }}
-                public function one(string $name): object {{ return $this->page({call}); }}
-            }}"
+            "class Page {{
+                public function __construct(string $kind) {{ strlen('new/' . $kind . '.html.twig'); }}
+            }}
+            {rest}"
         )
     };
-    let (known, unknown) = (source("'one.html.twig'"), source("$name"));
-    check(&[(&known, &["one.html.twig"], false), (&unknown, &[], true)]);
+    let cases: Vec<(String, &[&str])> = vec![
+        (
+            page("new Page('a');"),
+            &["new/a.html.twig", "new/?.html.twig"],
+        ),
+        (page("new Page($_GET['a']);"), &["new/?.html.twig"]),
+        (
+            page(
+                "class Child extends Page { static function make() { return [new static('a'), new self('b'), new parent('c')]; } }",
+            ),
+            &[
+                "new/a.html.twig",
+                "new/b.html.twig",
+                "new/c.html.twig",
+                "new/?.html.twig",
+            ],
+        ),
+        (
+            page(
+                "class Child extends Page { function __construct(string $x) { parent::__construct('p' . $x); } } new Child(x: 'a');",
+            ),
+            &["new/pa.html.twig", "new/p?.html.twig", "new/?.html.twig"],
+        ),
+        (
+            page("new class('a') extends Page {};"),
+            &["new/a.html.twig", "new/?.html.twig"],
+        ),
+        (
+            page("new class(...$_GET) extends Page {};"),
+            &["new/?.html.twig"],
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(source, expected)| (source.as_str(), *expected, false))
+        .collect();
+    check(&cases);
+}
+
+/// The members of `Base` name templates of `X` with the kind `a` and of `Y` with the kind `b`.
+fn family(base: &str, x: &str, y: &str) -> String {
+    format!(
+        "abstract class Base {{ {base} }}
+         class X extends Base {{ {x} public function run(): string {{ return $this->page('a'); }} }}
+         class Y extends Base {{ {y} public function run(): string {{ return $this->page('b'); }} }}"
+    )
 }
 
 #[test]
-fn a_vendor_ancestor_can_call_a_protected_method_by_a_dynamic_name() {
-    let project = Project::new(
-        r#"<?php
-class Closed extends \Lib\Plain {
-    protected function page(string $x): string { return 'closed/' . $x . '.html.twig'; }
-    public function one(): string { return $this->page('one'); }
+fn getters_take_the_value_of_the_class_that_calls_the_method() {
+    let part = |value: &str| format!("protected function part(): string {{ {value} }}");
+    let base = "protected function page(string $kind): string { return 'mail/' . $this->part() . '-' . $kind . '.html.twig'; }
+                abstract protected function part(): string;";
+    let run = "public function run(): string { return 'mail/' . $this->part() . '.html.twig'; }";
+    let (x, y) = (part("return 'x';"), part("return 'y';"));
+    let both: &[&str] = &[
+        "mail/x-a.html.twig",
+        "mail/x-?.html.twig",
+        "mail/y-b.html.twig",
+        "mail/y-?.html.twig",
+        "mail/?-a.html.twig",
+        "mail/?-b.html.twig",
+        "mail/?-?.html.twig",
+    ];
+    let forwarded = [
+        both,
+        &["mail/x-?.?.twig", "mail/y-?.?.twig", "mail/?-?.?.twig"],
+    ]
+    .concat();
+    let only_x: &[&str] = &["mail/x.html.twig", "mail/?.html.twig"];
+    let cases: Vec<(String, &[&str])> = vec![
+        (family(base, &x, &y), both),
+        // Through a second method.
+        (
+            family(
+                "protected function page(string $kind): string { return $this->compose($kind, 'html'); }
+                 private function compose(string $kind, string $end): string { return 'mail/' . $this->part() . '-' . $kind . '.' . $end . '.twig'; }
+                 abstract protected function part(): string;",
+                &x,
+                &y,
+            ),
+            &forwarded,
+        ),
+        // A getter in an argument, and a getter that calls another one.
+        (
+            family(
+                "protected function page(string $kind): string { return $this->compose($this->part(), $kind); }
+                 private function compose(string $part, string $kind): string { return 'mail/' . $part . '-' . $kind . '.html.twig'; }
+                 private function part(): string { return $this->name(); }
+                 abstract protected function name(): string;",
+                "protected function name(): string { return 'x'; }",
+                "protected function name(): string { return 'y'; }",
+            ),
+            both,
+        ),
+        // Two members of one object, and members of two objects.
+        (
+            "interface Kind { public function part(): string; public function end(): string; }
+             class One implements Kind { public function part(): string { return 'one'; } public function end(): string { return 'txt'; } }
+             enum Two implements Kind { case A; public function part(): string { return 'two'; } public function end(): string { return 'html'; } }
+             class Page {
+                public function same(Kind $kind): string { return 's/' . $kind->part() . '.' . $kind->end() . '.twig'; }
+                public function other(Kind $first, Kind $last): string { return 'o/' . $first->part() . '.' . $last->end() . '.twig'; }
+             }".into(),
+            &[
+                "s/one.txt.twig", "s/two.html.twig",
+                "s/one.?.twig", "s/two.?.twig", "s/?.txt.twig", "s/?.html.twig", "s/?.?.twig",
+                "o/one.txt.twig", "o/one.html.twig", "o/two.txt.twig", "o/two.html.twig",
+                "o/one.?.twig", "o/two.?.twig", "o/?.txt.twig", "o/?.html.twig", "o/?.?.twig",
+            ],
+        ),
+        // The same variable is another object in the next call.
+        (
+            "abstract class Node { abstract public function part(): string; }
+             class First extends Node { public function part(): string { return 'first'; } }
+             class Last extends Node { public function part(): string { return 'last'; } }
+             class Page {
+                private function page(string $part, Node $node, Node $other): string {
+                    if ($_GET) { $this->page($node->part(), $other, $node); }
+                    return 'n/' . $part . '-' . $node->part() . '.html.twig';
+                }
+                public function run(Node $node): string { return $this->page('new', $node, $node); }
+             }".into(),
+            &[
+                "n/new-first.html.twig", "n/new-last.html.twig", "n/new-?.html.twig",
+                "n/first-first.html.twig", "n/first-last.html.twig", "n/first-?.html.twig",
+                "n/last-first.html.twig", "n/last-last.html.twig", "n/last-?.html.twig",
+                "n/?-first.html.twig", "n/?-last.html.twig", "n/?-?.html.twig",
+            ],
+        ),
+        // Every `return` with a known value counts.
+        (
+            format!("class Page {{ {} {run} }}", part("if ($_GET) { return 'x'; } return $_GET['x'];")),
+            only_x,
+        ),
+        // Methods that are no getters.
+        (
+            format!("class Page {{ protected function part(string $x = 'z'): string {{ return 'x'; }} {run} }}"),
+            &["mail/?.html.twig"],
+        ),
+        (
+            format!("class Page {{ public function __call(string $x, array $y): string {{ return 'x'; }} {run} }}"),
+            &["mail/?.html.twig"],
+        ),
+        // A getter that calls itself.
+        (
+            format!("class Page {{ {} {run} }}", part("return $_GET ? 'x' : $this->part() . 'y';")),
+            &["mail/x.html.twig", "mail/?y.html.twig", "mail/?.html.twig"],
+        ),
+        // A private method belongs to the class around the call.
+        (
+            format!(
+                "class Page {{ private function part(): string {{ return 'x'; }} {run} }}
+                 class Child extends Page {{ private function part(): string {{ return 'y'; }} }}"
+            ),
+            only_x,
+        ),
+        (
+            format!(
+                "trait Parts {{ private function part(): string {{ return 'x'; }} {run} }}
+                 class Page {{ use Parts; }}
+                 class Child extends Page {{ protected function part(): string {{ return 'y'; }} }}"
+            ),
+            only_x,
+        ),
+        // The private members of the calling class are no members of another object.
+        (
+            "class Other { public string $end = 'txt'; public function part(): string { return 'other'; } }
+             class Page {
+                private string $end = 'html';
+                private function part(): string { return 'page'; }
+                public function run(Other $other): string { return 'mail/' . $other->part() . '.html.twig'; }
+                public function end(Other $other): string { return 'mail/x.' . $other->end . '.twig'; }
+             }".into(),
+            &["mail/other.html.twig", "mail/?.html.twig", "mail/x.txt.twig", "mail/x.?.twig"],
+        ),
+        // An anonymous class.
+        (
+            format!(
+                "abstract class Page {{ abstract protected function part(): string; {run} }}
+                 function make(): Page {{ return new class extends Page {{ {x} }}; }}"
+            ),
+            only_x,
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(source, expected)| (source.as_str(), *expected, false))
+        .collect();
+    check(&cases);
 }
-class Open extends \Lib\Dynamic {
-    protected function page(string $x): string { return 'open/' . $x . '.html.twig'; }
-    public function one(): string { return $this->page('one'); }
+
+#[test]
+fn properties_take_their_defaults_and_written_values() {
+    let page = |declared: &str, rest: &str| {
+        format!(
+            "class Page {{
+                {declared}
+                public function run(): string {{ return 'mail/' . $this->part . '.html.twig'; }}
+                {rest}
+            }}"
+        )
+    };
+    let with = |rest: &str| page("protected $part = 'x';", rest);
+    let open: &[&str] = &["mail/?.html.twig"];
+    let only_x: &[&str] = &["mail/x.html.twig", "mail/?.html.twig"];
+    let x_and_y: &[&str] = &["mail/x.html.twig", "mail/y.html.twig", "mail/?.html.twig"];
+    let cases: Vec<(String, &[&str])> = vec![
+        (with(""), only_x),
+        (
+            with("") + " class Child extends Page { protected $part = 'y'; }",
+            x_and_y,
+        ),
+        (page("protected $part = \\Missing::PART ?: 'x';", ""), open),
+        // A property without a value gives an empty text, and a typed one throws.
+        (page("protected $part;", ""), &["mail/.html.twig", "mail/?.html.twig"]),
+        (page("protected string $part;", ""), open),
+        // Written values, also through a method.
+        (with("public function set(): void { $this->part = 'y'; }"), x_and_y),
+        (with("public function set(self $other): void { $other->part = 'y'; }"), x_and_y),
+        (
+            with("public function y(): void { $this->set('y'); } private function set(string $x): void { $this->part = $x; }"),
+            x_and_y,
+        ),
+        (with("public function set(self $other): void { $other->part .= 'y'; }"), only_x),
+        // Not the property of this object.
+        (
+            with("public function set(\\ArrayObject $other): void { $other->part = 'y'; }"),
+            only_x,
+        ),
+        (
+            page("private $part = 'x';", "") + " class Child extends Page { private $part = 'z'; public function set(): void { $this->part = 'y'; } }",
+            only_x,
+        ),
+        // The class of the object that is written and read.
+        (
+            with("public function set(string $x): void { $this->part = $x; }")
+                + " class Child extends Page { public function y(): void { $this->set('y'); } }",
+            x_and_y,
+        ),
+        // A constructor argument, also when a getter of another object returns it.
+        (
+            page("", "public function __construct(private string $part = 'x') {}")
+                + " new Page('y'); new Page();",
+            x_and_y,
+        ),
+        (
+            "class Kind { public function __construct(private string $kind) {} public function kind(): string { return $this->kind; } }
+             class Page { public function run(): string { return 'mail/' . (new Kind('y'))->kind() . '.html.twig'; } }".into(),
+            &["mail/y.html.twig", "mail/?.html.twig"],
+        ),
+        // Reading these gives neither the default nor the written value.
+        (page("protected static $part = 'x';", "public function set(): void { $this->part = 'y'; }"), open),
+        (
+            page("public string $part = 'x' { get => $this->part . 'z'; }", "public function set(): void { $this->part = 'y'; }"),
+            open,
+        ),
+        (
+            page("public string $part = 'x' { set { $this->part = 'z'; } }", "public function set(): void { $this->part = 'y'; }"),
+            open,
+        ),
+        (
+            "class Base { public string $part = 'z' { get => $this->part . 'z'; } }
+             class Page extends Base { public string $part = 'x'; public function run(): string { return 'mail/' . $this->part . '.html.twig'; } }".into(),
+            open,
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(source, expected)| (source.as_str(), *expected, false))
+        .collect();
+    check(&cases);
 }
-"#,
+
+#[test]
+fn values_of_one_object_belong_to_one_class_that_it_can_have() {
+    // `Child` inherits the trait but does not use it.
+    let users = |body: &str| {
+        format!(
+            "trait Pages {{ {body} }}
+             class Base {{ public function __construct(string $x) {{ strlen('base/' . $x . '.twig'); }} }}
+             class Page extends Base {{ use Pages; public function __construct(string $x) {{ strlen('page/' . $x . '.twig'); }} }}
+             class Child extends Page {{ public function __construct(string $x) {{ strlen('child/' . $x . '.twig'); }} }}"
+        )
+    };
+    let kinds = "abstract class Base { public function name(string $end): string { return 'k/' . $this->part() . '.' . $end . '.twig'; } abstract public function part(): string; }
+         abstract class Kind extends Base { public string $end; abstract public function end(): string; public function full(): string { return 'f/' . $this->part() . '.' . $this->end . '.twig'; } }
+         class One extends Kind { public function part(): string { return 'one'; } public function end(): string { return 'one'; } }
+         class Two extends Kind { public function part(): string { return 'two'; } public function end(): string { return 'two'; } }";
+    let cases: Vec<(String, &[&str])> = vec![
+        // One variable is the object of the call and supplies its argument.
+        (
+            format!("{kinds} function run(Kind $kind): string {{ return $kind->name($kind->end()); }}"),
+            &[
+                "k/one.one.twig", "k/one.?.twig", "k/two.two.twig", "k/two.?.twig",
+                "k/?.one.twig", "k/?.two.twig", "k/?.?.twig",
+                "f/one.?.twig", "f/two.?.twig", "f/?.?.twig",
+            ],
+        ),
+        (
+            "interface Kind { public function name(string $end): string; public function end(): string; }
+             class One implements Kind { public function name(string $end): string { return 'one/' . $end . '.twig'; } public function end(): string { return 'a'; } }
+             class Two implements Kind { public function name(string $end): string { return 'two/' . $end . '.twig'; } public function end(): string { return 'b'; } }
+             function run(Kind $kind): string { return $kind->name($kind->end()); }".into(),
+            &["one/a.twig", "one/?.twig", "two/b.twig", "two/?.twig"],
+        ),
+        // The object that is written supplies the value.
+        (
+            format!("{kinds} function run(Kind $kind): void {{ $kind->end = $kind->end(); }}"),
+            &[
+                "f/one.one.twig", "f/one.?.twig", "f/two.two.twig", "f/two.?.twig",
+                "f/?.one.twig", "f/?.two.twig", "f/?.?.twig",
+                "k/one.?.twig", "k/two.?.twig", "k/?.?.twig",
+            ],
+        ),
+        // `new Page` is no `Child`.
+        (
+            "class Page { public string $end = 'x'; public function part(): string { return 'x'; } public function name(string $x): string { return 'n/' . $this->part() . '.' . $x . '.twig'; } }
+             class Child extends Page { public string $end = 'y'; public function part(): string { return 'y'; } }
+             function run(): array { return ['g/' . (new Page)->part() . '.twig', 'p/' . (new Page())->end . '.twig', (new Page)->name('a')]; }".into(),
+            &[
+                "g/x.twig", "g/?.twig", "p/x.twig", "p/?.twig",
+                "n/x.a.twig", "n/x.?.twig", "n/y.?.twig", "n/?.a.twig", "n/?.?.twig",
+            ],
+        ),
+        // An intersection requires every class, and a union one of them.
+        (
+            "interface Kind { public function part(): string; }
+             interface Other {}
+             class One implements Kind { public function part(): string { return 'one'; } }
+             class Two implements Kind, Other { public function part(): string { return 'two'; } }
+             class Three implements Other { public function part(): string { return 'three'; } }
+             function both(Kind&Other $kind): string { return 'b/' . $kind->part() . '.twig'; }
+             function either((Kind&Other)|Three $kind): string { return 'e/' . $kind->part() . '.twig'; }".into(),
+            &["b/two.twig", "b/?.twig", "e/two.twig", "e/three.twig", "e/?.twig"],
+        ),
+        // `self` and `parent` in a trait belong to the class that uses it.
+        (
+            users("public static function make(): object { return new self('a'); }"),
+            &["page/a.twig", "page/?.twig", "base/?.twig", "child/?.twig"],
+        ),
+        (
+            users("public static function make(): object { return new parent('a'); }"),
+            &["base/a.twig", "base/?.twig", "page/?.twig", "child/?.twig"],
+        ),
+        (
+            "trait Pages { public static function one(): string { return self::page('one'); } abstract protected static function page(string $x): string; }
+             class Page { use Pages; protected static function page(string $x): string { return 'p/' . $x . '.twig'; } }
+             class Child extends Page { protected static function page(string $x): string { return 'c/' . $x . '.twig'; } }".into(),
+            &["p/one.twig", "p/?.twig", "c/?.twig"],
+        ),
+        // So do private members.
+        (
+            "trait Pages { private function part(): string { return 'x'; } private $end = 'x'; public function run(): string { return 'm/' . $this->part() . '.' . $this->end . '.twig'; } }
+             class Page { use Pages; }
+             class Child extends Page { private function part(): string { return 'y'; } private $end = 'y'; }".into(),
+            &["m/x.x.twig", "m/x.?.twig", "m/?.x.twig", "m/?.?.twig"],
+        ),
+        // One getter or property of one object has one value in a name.
+        (
+            "class Page {
+                private $end = 'x';
+                private function part(): string { return $_GET ? 'x' : $_GET['x']; }
+                private function other(): string { return $_GET ? 'x' : 'y'; }
+                public function set(): void { $this->end = 'y'; }
+                public function run(): array { return ['g/' . $this->other() . '/' . $this->other() . '.twig', 'p/' . $this->end . '/' . $this->end . '.twig', $this->name($this->part())]; }
+                private function name(string $x): string { return 'n/' . $x . '/' . $this->part() . '.twig'; }
+             }".into(),
+            &[
+                "g/x/x.twig", "g/y/y.twig", "g/?/?.twig",
+                "p/x/x.twig", "p/y/y.twig", "p/?/?.twig",
+                "n/x/x.twig", "n/?/x.twig", "n/?/?.twig",
+            ],
+        ),
+        // Also when the code of two classes reads it.
+        (
+            "abstract class Base {
+                protected string $end = 'x';
+                protected function part(): string { return $_GET ? 'x' : 'y'; }
+                protected function name(string $a, string $b): string { return 'n/' . $a . $this->end . '/' . $b . $this->part() . '.twig'; }
+             }
+             class Page extends Base {
+                public function set(): void { $this->end = 'y'; }
+                public function run(): string { return $this->name($this->end, $this->part()); }
+             }".into(),
+            &[
+                "n/xx/xx.twig", "n/xx/yy.twig", "n/xx/?.twig",
+                "n/yy/xx.twig", "n/yy/yy.twig", "n/yy/?.twig",
+                "n/?/xx.twig", "n/?/yy.twig", "n/?/?.twig",
+                "n/?x/?x.twig", "n/?x/?y.twig", "n/?x/?.twig",
+                "n/?y/?x.twig", "n/?y/?y.twig", "n/?y/?.twig",
+                "n/?/?x.twig", "n/?/?y.twig",
+            ],
+        ),
+        // No object has the abstract class itself.
+        (
+            "abstract class Base { public function __construct(string $x) { strlen('base/' . $x . '.twig'); } public static function make(): object { return new static('home'); } }
+             class Child extends Base { public function __construct(string $x) { strlen('child/' . $x . '.twig'); } }".into(),
+            &["base/?.twig", "child/home.twig", "child/?.twig"],
+        ),
+        // The code of the trait in `Page` does not reach a private method of `Child`.
+        (
+            "trait Pages { public function run(): string { return $this->page('one'); } abstract private function page(string $x): string; }
+             class Page { use Pages; private function page(string $x): string { return 'p/' . $x . '.twig'; } }
+             class Child extends Page { private function page(string $x): string { return 'c/' . $x . '.twig'; } }".into(),
+            &["p/one.twig", "p/?.twig", "c/?.twig"],
+        ),
+        // A type with too many combinations of classes tells none.
+        (
+            format!(
+                "class Kind {{ public function part(): string {{ return 'x'; }} }}
+                 {} function run({} $kind): string {{ return 'k/' . $kind->part() . '.twig'; }}",
+                (0..24).map(|i| format!("interface A{i} {{}} interface B{i} {{}} ")).collect::<String>(),
+                (0..24).map(|i| format!("(Kind&A{i}&B{i})")).collect::<Vec<_>>().join("|"),
+            ),
+            &["k/?.twig"],
+        ),
+        // Code that PHP rejects does not stop the analysis.
+        (
+            "trait A { use B; }
+             trait B { use A; }
+             class Base { private function part(): string { return 'x'; } public function run(): string { return 'a/' . $this->part() . '.twig'; } }
+             class Page extends Base { use B; }".into(),
+            &["a/x.twig", "a/?.twig"],
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(source, expected)| (source.as_str(), *expected, false))
+        .collect();
+    check(&cases);
+}
+
+#[test]
+fn a_forwarded_name_is_known_from_the_calls() {
+    let source = |view: &str, rest: &str| {
+        format!(
+            "use Symfony\\Bundle\\FrameworkBundle\\Controller\\AbstractController;
+            class Page extends AbstractController {{
+                private function page(string $view): object {{ return $this->render({view}); }}
+                {rest}
+            }}"
+        )
+    };
+    let call = |call: &str| {
+        let call =
+            format!("public function one(string $name): object {{ return $this->page({call}); }}");
+        source("$view", &call)
+    };
+    let getter = source(
+        "$this->view()",
+        "private function view(): string { return 'one.html.twig'; }",
     );
-    fs::create_dir_all(project.0.join("vendor/acme/lib")).unwrap();
-    fs::write(
-        project.0.join("vendor/acme/lib/lib.php"),
-        r#"<?php namespace Lib;
-abstract class Plain { public function run(): void { $this->other('x'); } }
-abstract class Dynamic { public function run(string $m): void { $this->$m('x'); } }
-"#,
-    )
-    .unwrap();
-    let names: BTreeSet<_> = analyze(&project)
+    check(&[
+        (&call("'one.html.twig'"), &["one.html.twig"], true),
+        (&call("$name"), &[], true),
+        (&getter, &["one.html.twig"], true),
+        (
+            &source("$_GET ? 'one.html.twig' : $view", ""),
+            &["one.html.twig"],
+            true,
+        ),
+        (&source("'one/' . $view", ""), &["one/?"], false),
+    ]);
+}
+
+#[test]
+fn the_error_renderer_names_a_page_for_each_status_code() {
+    let project = Project::new("<?php");
+    fs::create_dir_all(project.0.join("vendor/symfony")).unwrap();
+    let renderer = |namespace: &str, page: &str| {
+        format!(
+            "<?php namespace {namespace}; class TwigErrorRenderer {{
+                private function findTemplate(int $statusCode): string {{ return \\sprintf('@Twig/{page}%s.html.twig', $statusCode); }}
+            }}"
+        )
+    };
+    for (file, namespace, page) in [
+        (
+            "stock",
+            "Symfony\\Bridge\\Twig\\ErrorRenderer",
+            "Exception/error",
+        ),
+        ("other", "Acme", "Exception/error"),
+        (
+            "changed",
+            "Symfony\\Bridge\\Twig\\ErrorRenderer",
+            "Other/error",
+        ),
+    ] {
+        fs::write(
+            project.0.join(format!("vendor/symfony/{file}.php")),
+            renderer(namespace, page),
+        )
+        .unwrap();
+    }
+    let mut evidence = analyze(&project);
+    let complete: Vec<_> = evidence
         .template_names
         .iter()
-        .map(pattern)
+        .filter(|name| name.text.complete().is_some())
+        .collect();
+    assert_eq!(complete.len(), 500);
+    assert!(
+        complete
+            .iter()
+            .all(|name| path(&name.locator) == "vendor/symfony/stock.php")
+    );
+    evidence.templates = ["404", "999", "599", "600", "099"]
+        .map(|code| Template {
+            path: format!("error{code}.html.twig"),
+            names: [format!("@Twig/Exception/error{code}.html.twig")].into(),
+            replaces: None,
+            component_finder: None,
+        })
+        .into();
+    let report = symgraph_graph::analyze(&[evidence], Ok(Default::default()), "8.4.0".into());
+    let check = report.checks.last().unwrap();
+    assert_eq!((check.check, check.examined), ("templates", 2));
+    let undecided: Vec<_> = report
+        .diagnostics
+        .checks
+        .last()
+        .unwrap()
+        .undecided
+        .iter()
+        .filter_map(|entry| Some(entry.subject.as_ref()?.name.as_str()))
         .collect();
     assert_eq!(
-        names,
+        undecided,
         [
-            "closed/one.html.twig",
-            "open/?.html.twig",
-            "open/one.html.twig"
+            "error099.html.twig",
+            "error600.html.twig",
+            "error999.html.twig"
         ]
-        .map(str::to_owned)
-        .into()
     );
 }
 
