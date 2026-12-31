@@ -94,6 +94,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
 - [x] **Self-update** — Check daily for a newer GitHub release in the background, name it on stderr and install it with `symgraph update` after a trial run on the system. Ask for a newer release at once with `symgraph update --check`. All of this is only in builds with the [`self-update` feature](daemon.md#update-check-and-self-update).
+- [x] **Comparison of PHP facts** — Compare every PHP fact of two revisions on real applications, with their container data, with `scripts/compare_php_facts.py`, to see what an upgrade of Mago changes. A test keeps the Mago version in `--version` equal to the locked one.
 - [x] **CI and releases** — Run the lint, Rust and acceptance checks of both builds on every push and pull request, and publish the tested `self-update` executable for x86-64 Linux with its checksum for each version tag.
 
 ## Maintained without further development

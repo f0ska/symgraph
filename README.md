@@ -171,6 +171,12 @@ python3 tests/fixture_acceptance.py target/release/symgraph
 
 With `--shard 1/4`, the acceptance script runs only the first of four parts. CI runs the parts in parallel.
 
+After an upgrade of Mago or a change of the PHP analysis, compare the PHP facts of the working tree with those of a Git revision on real applications. The script only reads their files, but the Console command can refresh the `dev` cache of Symfony. It prints the facts that differ with their places, which contain names from the application. Without `--console`, it takes several projects, but leaves out the facts that depend on the container. The first comparison with a commit takes a few minutes, because it builds that commit.
+
+~~~sh
+python3 scripts/compare_php_facts.py --revision HEAD --console 'php bin/console' ~/projects/shop
+~~~
+
 To publish a release, follow these steps.
 
 1. Set `version` in [Cargo.toml](Cargo.toml) to the new `X.Y.Z` and run `cargo update --workspace` to record it in `Cargo.lock`.

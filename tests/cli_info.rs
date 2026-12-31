@@ -24,6 +24,17 @@ fn help_and_skill_work_without_an_application_or_external_tools() {
     );
 }
 
+#[test]
+fn the_version_names_the_mago_that_is_built_in() {
+    let lock = include_str!("../Cargo.lock");
+    let (_, package) = lock
+        .split_once("name = \"mago-analyzer\"\nversion = \"")
+        .unwrap();
+    let (mago, _) = package.split_once('"').unwrap();
+    let expected = format!("symgraph {} (Mago {mago})\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(read_info(&["--version"]), expected.as_bytes());
+}
+
 /// The name of an option and its default as the help states it, or an empty string.
 type OptionDefault = (&'static str, &'static str);
 
