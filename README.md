@@ -128,7 +128,7 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 | `possible` | Search the code before acting on it. `template possibly unused` at the end of any finding means that it lies in a template that the report lists as unused. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. A line that starts with `hint:` ends with the query that says more about such a template or an unused one. It repeats your `--console` value and answers from the data of the report, as every query after `analyze` does. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. The report lists every template whose use is undecided after the findings, with the place that prevents the decision. Add `--diagnostics` to list the other undecided entries on stderr. A line that starts with `hint:` ends with the query that says more about an unused template. It repeats your `--console` value and answers from the data of the report, as every query after `analyze` does. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 

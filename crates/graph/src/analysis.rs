@@ -119,6 +119,9 @@ pub struct UndecidedCount {
 pub struct Check {
     pub check: &'static str,
     pub status: Status,
+    /// Why the check did not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<SourceFailure>,
     /// References and registrations compared with the configuration, analyzed PHP files, mapped
     /// entity properties, or templates.
     /// Undecided entries are counted separately.
@@ -136,32 +139,19 @@ pub struct Undecided {
     pub source: Option<Identity>,
 }
 
-/// An undecided entry in the diagnostics of a check.
+/// A project template whose use is undecided, with the place that prevents the decision.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct UndecidedEntry {
+pub struct UndecidedTemplate {
+    pub subject: Identity,
     #[serde(flatten)]
     pub entry: Undecided,
-    /// The template whose use is undecided. Entries with a template are always listed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<Identity>,
-}
-
-impl From<Undecided> for UndecidedEntry {
-    fn from(entry: Undecided) -> Self {
-        Self {
-            entry,
-            subject: None,
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct CheckDiagnostics {
     pub check: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unavailable: Option<SourceFailure>,
-    /// Every entry with a template, then a sample of the others.
-    pub undecided: Vec<UndecidedEntry>,
+    /// A sample of the entries, without the templates that the report lists.
+    pub undecided: Vec<Undecided>,
     pub undecided_count: usize,
     pub undecided_truncated: bool,
 }
@@ -169,10 +159,6 @@ pub struct CheckDiagnostics {
 #[derive(Debug, Serialize)]
 pub struct ReportDiagnostics {
     pub environment: &'static str,
-    /// Why no Twig template was read. The route check still reports PHP references, and the
-    /// check `templates` is unavailable.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub twig_unavailable: Option<SourceFailure>,
     pub checks: Vec<CheckDiagnostics>,
 }
 
@@ -184,8 +170,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub total: Totals,
     pub checks: Vec<Check>,
-    /// Queries that say more than the findings and the undecided entries. The caller adds the
-    /// command of each.
+    /// Every undecided template. The check `templates` counts them too.
+    pub undecided_templates: Vec<UndecidedTemplate>,
+    /// Queries that say more than the findings. The caller adds the command of each.
     #[serde(skip)]
     pub suggestions: Vec<Suggestion>,
     #[serde(skip)]
@@ -198,7 +185,7 @@ pub fn analyze(
     routes: Result<BTreeSet<String>, SourceFailure>,
     php_version: String,
 ) -> Report {
-    let mut report = Report::new(evidence, php_version);
+    let mut report = Report::new(php_version);
     let unread = unread_application(evidence);
     let routes_unavailable = routes.is_err();
     check_routes(evidence, routes, unread.clone(), &mut report);
@@ -286,19 +273,17 @@ fn check_routes(
 }
 
 impl Report {
-    fn new(evidence: &[Evidence], php_version: String) -> Self {
+    fn new(php_version: String) -> Self {
         Self {
             environment: ENVIRONMENT,
             php_version,
             findings: Vec::new(),
             total: Totals::default(),
             checks: Vec::new(),
+            undecided_templates: Vec::new(),
             suggestions: Vec::new(),
             diagnostics: ReportDiagnostics {
                 environment: ENVIRONMENT,
-                twig_unavailable: evidence
-                    .iter()
-                    .find_map(|source| source.twig_failure.clone()),
                 checks: Vec::new(),
             },
         }
@@ -310,7 +295,7 @@ impl Report {
         unavailable: Option<SourceFailure>,
         examined: usize,
         mut findings: Vec<Finding>,
-        undecided: Vec<impl Into<UndecidedEntry>>,
+        mut undecided: Vec<Undecided>,
     ) {
         findings.sort_by(|a, b| {
             (&a.locator, &a.subject, &a.registration).cmp(&(
@@ -321,11 +306,6 @@ impl Report {
         });
         self.findings.extend(findings);
 
-        let undecided: Vec<UndecidedEntry> = undecided.into_iter().map(Into::into).collect();
-        let mut counts = BTreeMap::<_, usize>::new();
-        for undecided in &undecided {
-            *counts.entry(undecided.entry.reason).or_default() += 1;
-        }
         self.checks.push(Check {
             check,
             status: if unavailable.is_some() {
@@ -333,28 +313,30 @@ impl Report {
             } else {
                 Status::Complete
             },
+            unavailable,
             examined,
-            undecided: counts
-                .into_iter()
-                .map(|(reason, count)| UndecidedCount { reason, count })
-                .collect(),
+            undecided: undecided_counts(&undecided),
         });
 
         let undecided_count = undecided.len();
-        let (mut listed, mut sample): (Vec<_>, Vec<_>) = undecided
-            .into_iter()
-            .partition(|undecided| undecided.subject.is_some());
-        listed.sort_by(|a, b| (&a.subject, &a.entry).cmp(&(&b.subject, &b.entry)));
-        sample.sort();
-        let is_truncated = sample.len() > UNDECIDED_SAMPLE_LIMIT;
-        sample.truncate(UNDECIDED_SAMPLE_LIMIT);
-        listed.extend(sample);
+        undecided.sort();
+        undecided.truncate(UNDECIDED_SAMPLE_LIMIT);
         self.diagnostics.checks.push(CheckDiagnostics {
             check,
-            unavailable,
-            undecided: listed,
+            undecided,
             undecided_count,
-            undecided_truncated: is_truncated,
+            undecided_truncated: undecided_count > UNDECIDED_SAMPLE_LIMIT,
         });
     }
+}
+
+fn undecided_counts<'a>(entries: impl IntoIterator<Item = &'a Undecided>) -> Vec<UndecidedCount> {
+    let mut counts = BTreeMap::<_, usize>::new();
+    for entry in entries {
+        *counts.entry(entry.reason).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(reason, count)| UndecidedCount { reason, count })
+        .collect()
 }

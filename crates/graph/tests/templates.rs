@@ -84,11 +84,10 @@ fn decisions(report: &Report) -> (Vec<String>, Vec<String>) {
             format!("{template}: {} {user}", finding.reason)
         })
         .collect();
-    let undecided = check(report)
-        .1
-        .undecided
+    let undecided = report
+        .undecided_templates
         .iter()
-        .filter_map(|entry| {
+        .map(|entry| {
             let place = match entry.entry.locator.as_ref().unwrap() {
                 Locator::Php { line, .. } => format!("php:{line}"),
                 Locator::Twig { path, line } => {
@@ -97,8 +96,8 @@ fn decisions(report: &Report) -> (Vec<String>, Vec<String>) {
                 Locator::Console { path, .. } => path.clone(),
                 Locator::Config { path, .. } => path.clone(),
             };
-            let template = file(entry.subject.as_ref()?);
-            Some(format!("{template}: {} {place}", entry.entry.reason))
+            let template = file(&entry.subject);
+            format!("{template}: {} {place}", entry.entry.reason)
         })
         .collect();
     (findings, undecided)
@@ -346,7 +345,7 @@ fn report_marks_other_findings_in_a_reported_template() {
 }
 
 #[test]
-fn diagnostics_list_every_undecided_template_and_a_sample_of_the_other_entries() {
+fn report_lists_every_undecided_template_and_diagnostics_sample_the_other_entries() {
     let gap = |reason, line| Gap {
         reason,
         locator: Some(php(line)),
@@ -385,10 +384,11 @@ fn diagnostics_list_every_undecided_template_and_a_sample_of_the_other_entries()
     );
     assert_eq!(
         (diagnostics.undecided.len(), diagnostics.undecided_count),
-        (110, 123)
+        (50, 63)
     );
     assert!(diagnostics.undecided_truncated);
-    let listed: Value = serde_json::to_value(&diagnostics.undecided[0]).unwrap();
+    assert_eq!(report.undecided_templates.len(), 60);
+    let listed: Value = serde_json::to_value(&report.undecided_templates[0]).unwrap();
     assert_eq!(
         listed,
         json!({
@@ -409,14 +409,10 @@ fn check_is_unavailable_without_the_loader_roots() {
         }),
         ..Evidence::default()
     });
-    let (check, diagnostics) = check(&report);
+    let check = check(&report).0;
     assert_eq!((check.status, check.examined), (Status::Unavailable, 0));
-    let reason = |failure: &Option<SourceFailure>| failure.as_ref().unwrap().reason.clone();
-    assert_eq!(reason(&diagnostics.unavailable), "Console command failed");
-    assert_eq!(
-        reason(&report.diagnostics.twig_unavailable),
-        "Console command failed"
-    );
+    let failure = check.unavailable.as_ref().unwrap();
+    assert_eq!(failure.reason, "Console command failed");
     assert_eq!(report.checks[0].status, Status::Complete);
 }
 
@@ -919,17 +915,12 @@ fn routes_come_from_every_chain_of_the_group_of_a_place() {
 }
 
 #[test]
-fn report_suggests_the_uses_of_a_template_that_say_more_than_it() {
+fn report_suggests_the_uses_of_an_unused_template_that_say_more_than_it() {
     let suggested = |names: Vec<TemplateName>| {
         let paths = ["a.twig", "b/1.twig", "b/2.twig", "old.twig", "older.twig"];
         let report = report(Evidence {
             templates: paths.map(template).into(),
             template_names: names.into_iter().collect(),
-            routes: [route("page", "App\\Page::show")].into(),
-            declarations: vec![Declaration {
-                identity: method("App\\Page::show"),
-                locator: None,
-            }],
             ..Evidence::default()
         });
         assert!(
@@ -940,26 +931,14 @@ fn report_suggests_the_uses_of_a_template_that_say_more_than_it() {
         );
         suggestions(&report.suggestions)
     };
-    let used = || ["a.twig", "old.twig", "older.twig"].map(|used| name(php(1), used));
-    let with = |names: Vec<TemplateName>| suggested([used().to_vec(), names].concat());
-    // The entry already names the only place.
-    assert!(with(vec![name(php(2), "b/")]).is_empty());
-    assert_eq!(
-        with(vec![name(php(2), "b/"), name(php(3), "b/1?.twig")]),
-        ["template_name_dynamic 1 templates/b/1.twig"]
-    );
-    assert_eq!(
-        with(vec![name(php(2), "b/"), inside("a.twig", 1, "b/?")]),
-        ["template_name_dynamic 2 templates/b/1.twig"]
-    );
-    assert_eq!(
-        with(vec![in_method(
+    // The report already lists an undecided template with the place to read.
+    assert!(
+        suggested(vec![
             name(php(2), "b/"),
-            "App\\Page::show",
-            &[],
-            &["App\\Page::show"]
-        )]),
-        ["template_name_dynamic 2 templates/b/1.twig"]
+            name(php(3), "b/1?.twig"),
+            name(php(1), "a.twig")
+        ])
+        .is_empty()
     );
     // Without a use there is nothing to show, and the finding names a single user.
     let unused = |names: Vec<TemplateName>| {

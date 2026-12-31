@@ -131,7 +131,7 @@ The check `templates` covers the 21 files in [templates](templates). The names i
 | `mail/order.html.twig` | Three `possible` places in `Pages::mail`, one for each step that builds the name. |
 | `cycle/first.html.twig` | No place. The use in `cycle/second.html.twig` is marked as possibly unused. |
 
-`analyze` suggests this query for `email/default/notification/body.txt.twig` with the reason `vendor_template_overridden`, and for `mail/order.html.twig` with the reason `template_name_dynamic`.
+`analyze` lists `email/default/notification/body.txt.twig` as undecided with the reason `vendor_template_overridden`, and `mail/order.html.twig`, `mail/refund-short.html.twig` and `pages/closed.html.twig` with the reason `template_name_dynamic`.
 
 ## Framework answer key
 

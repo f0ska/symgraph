@@ -430,23 +430,15 @@ impl<'l, 'a> TemplateUses<'l, 'a> {
         }
     }
 
-    /// Whether the uses of the project template at `path` have a place, another template or a
-    /// route beside the `place` and the template `user` that the report names.
-    pub(crate) fn add_to(&self, path: &str, place: Option<&Locator>, user: Option<&str>) -> bool {
+    /// Whether a template other than `user` names the unused project template at `path`.
+    pub(crate) fn has_other_user(&self, path: &str, user: &str) -> bool {
         let project = self.links.project();
         let Ok(subject) = project.binary_search_by(|template| template.path.as_str().cmp(path))
         else {
             return false;
         };
-        let uses = self.of(subject);
-        let user = user.or_else(|| twig_path(place?));
-        let is_other = |link: &&Link<'_>| twig_path(link.locator) != user;
-        uses.templates.iter().any(is_other)
-            || uses.places.iter().any(|found| {
-                Some(found.link.locator) != place
-                    || !found.routes.is_empty()
-                    || found.via.iter().any(is_other)
-            })
+        let mut users = self.of(subject).templates.into_iter();
+        users.any(|link| twig_path(link.locator) != Some(user))
     }
 
     /// How to go further from the places of an answer.

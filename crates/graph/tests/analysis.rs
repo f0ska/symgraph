@@ -244,6 +244,7 @@ fn report_separates_findings_from_undecided_entries() {
                     {"reason": "twig_export_unavailable", "count": 1},
                 ],
             }],
+            "undecided_templates": [],
         })
     );
 }
@@ -280,7 +281,7 @@ fn failed_route_export_leaves_only_undecided_evidence() {
     );
     let diagnostics = &report.diagnostics.checks[0];
     assert_eq!(
-        diagnostics.unavailable.as_ref().unwrap().reason,
+        check.unavailable.as_ref().unwrap().reason,
         "Console command failed"
     );
     assert_eq!(
@@ -499,11 +500,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
     assert_eq!((check.status, check.examined), (Status::Unavailable, 0));
     assert_eq!(check.undecided[0].count, 1);
     assert_eq!(
-        report.diagnostics.checks[1]
-            .unavailable
-            .as_ref()
-            .unwrap()
-            .reason,
+        check.unavailable.as_ref().unwrap().reason,
         "unsupported workflow definition"
     );
 }

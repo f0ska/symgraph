@@ -69,7 +69,8 @@ const CHECKS: &str = r#"
 Checks
   analyze always reads current files and takes no subject or query options.
   The following queries answer from the data of its report.
-  A hint line in its text names a query that says more about a finding or an undecided template.
+  Its text lists each template whose use is undecided after the findings.
+  A hint line names a query that says more about a finding.
 "#;
 
 const PHP_VERSION: &str = r#"  --php-version X.Y[.Z]  Analyze PHP for this version (default the newest that Mago knows)

@@ -125,8 +125,10 @@ The text leaves out byte offsets, `producer`, the `resolved` resolution, the `de
 - Each occurrence, finding and diagnostic entry is one line. Control characters in names and messages are escaped.
 - An occurrence is `place: source relation target (declaration) [marks]; details; via wrapper at place`. The marks are `possible`, `unresolved`, `candidate` and `di_supported`. `other targets possible` marks an occurrence whose uncertain targets the query leaves out, so the listed target is resolved. Details have the form `name=value`, with nested values as JSON. `via` is an entry of `details.dispatch_path`.
 - A finding is `place: level check/reason in source: subject or message; doubt=code; registration=place`. `; template possibly unused` at the end marks a finding in a template that the check `templates` reports. Confirmed findings come first, then possible and deprecated ones. The `source` is absent when it is the file of the place or the class of the named property.
-- A diagnostic entry is `place: undecided check: reason in source: subject` or `place: gap producer: reason`. Only an undecided template has a `subject`. An entry without a place starts with the next word.
+- A diagnostic entry is `place: undecided check: reason in source` or `place: gap producer: reason`. An entry without a place starts with the next word.
 - A place is `path:line`, or the Console command and JSON Pointer of a Console locator.
+- An unavailable check has a second line `check unavailable: producer reason`.
+- An undecided template is `place: undecided templates/reason: template`, after the findings and an empty line.
 - A [suggested command](#suggested-commands) is a line `hint: reason, more about N templates, run: command`, or `run for the first: command` for several, before the first empty line. In a report the check stands before the reason.
 - Services, events, messages and the subject of a template query have the prefix that a query subject needs.
 
@@ -180,7 +182,7 @@ The target also decides how the other checks bind arguments. A route name that b
 
 ### Report
 
-With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total`, `checks` and, when there are any, `suggestions`. `php_version` is the target version in the form `8.6.0`.
+With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total`, `checks`, `undecided_templates` and, when there are any, `suggestions`. `php_version` is the target version in the form `8.6.0`.
 
 | Field | Meaning |
 |---|---|
@@ -195,15 +197,17 @@ With `--json`, stdout is one JSON object with `environment`, `php_version`, `fin
 | `findings[].template_possibly_unused` | `true` for a finding of another check in a template that the check `templates` reports. Otherwise absent. It changes neither the level nor the totals. |
 | `total` | The number of findings at each level. |
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
+| `checks[].unavailable` | The `producer` and `reason` of the failure. Present only when the check is unavailable. |
 | `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. For templates, those that are used or reported. |
 | `checks[].undecided` | References, registrations, mapped properties, expressions, templates and inputs that could not be checked, counted by reason and separately from `examined`. |
-| `suggestions` | [Commands](#suggested-commands) that say more about a template than its finding or undecided entry. Each has `check`, `reason`, the `count` of templates with this reason that qualify, and the `command` for the first of them. |
+| `undecided_templates` | Every project template whose use is [undecided](#templates), with `subject`, `reason` and `locator`. `checks[].undecided` counts them too. |
+| `suggestions` | [Commands](#suggested-commands) that say more about an unused template than its finding. Each has `check`, `reason`, the `count` of templates with this reason that qualify, and the `command` for the first of them. |
 
 A `confirmed` finding means that the code is wrong under the [assumptions](#analyze-assumptions) below. The exact route, workflow, place or transition name is absent from the stock Symfony export, or PHP throws an `Error` whenever it runs the expression. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
 Application PHP that extraction could not read counts as undecided in every check, because it can hide references. This covers files with parse errors, unavailable application roots and an unavailable Composer manifest. Vendor gaps are not counted. Unread PHP in the `autoload-dev` paths counts only in the checks `deprecations` and `templates`. Both can make a single [certain error](#certain-errors) undecided. Unread Twig templates count only in the checks `routes` and `templates`.
 
-`--diagnostics` keeps stdout identical. It adds diagnostics on stderr that name the reason for an unavailable check or Twig export and list at most 50 undecided locators per check, and every undecided template. Separate lines report phase timings.
+`--diagnostics` keeps stdout identical. It adds diagnostics on stderr that list at most 50 undecided locators per check, without the undecided templates that the report lists. Separate lines report phase timings.
 
 The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
 
@@ -250,7 +254,7 @@ The name is the `name` argument, positional or named. It is decided only when it
 | Reason | Case |
 |---|---|
 | `route_name_unknown` | The name is not one complete string literal, or the literal has a control or numeric escape. |
-| `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. With `--diagnostics`, `twig_unavailable` holds the reason. |
+| `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. The unavailable check `templates` holds the reason. |
 | `twig_root_unavailable` | A root, or a template link under it, is missing or unreadable in the local project. |
 | `twig_root_outside_project` | A root, or a link under it, leads outside the project and the vendor tree. |
 | `twig_file_unreadable` | A template cannot be read. |
@@ -451,7 +455,7 @@ Vendor code contributes no other incomplete name. Generators would otherwise mat
 
 #### Undecided templates and inputs
 
-An undecided template has a `subject` in `--diagnostics`, which lists all of them. The `locator` is the place that prevents the decision. When several names match, it is the one with the most known text.
+`undecided_templates` lists every undecided template as `subject`. The `locator` is the place that prevents the decision. When several names match, it is the one with the most known text.
 
 | Reason | Case |
 |---|---|
@@ -459,7 +463,7 @@ An undecided template has a `subject` in `--diagnostics`, which lists all of the
 | `vendor_template_overridden` | The loader opens the template before a vendor template with the same name, and nothing visible names it. The locator is the vendor template. |
 | `component_template` | Symfony UX can open the template as an anonymous component. It lies below the directory of the component finder, or below `components` in a namespace, as `@Shop/components/Button.html.twig` for `<twig:Shop:Button>`. The locator is the Console record of its finder. |
 
-`examined` plus the undecided entries with a `subject` is the number of project templates. The other undecided entries have no `subject`. Their locator in a YAML or XML file has the kind `config`, the project-relative `path` and the one-based `line`.
+`examined` plus the undecided templates is the number of project templates. `--diagnostics` lists the other undecided entries. Their locator in a YAML or XML file has the kind `config`, the project-relative `path` and the one-based `line`.
 
 | Reason | Case |
 |---|---|
@@ -500,7 +504,7 @@ An unused template can be missing from the findings for these reasons.
 
 ### Suggested commands
 
-A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has a finding or an undecided entry of the check `templates`, and its answer has a place, another template or a route that this finding or entry does not name. There is one suggestion for each reason. `template_not_used` never has one, because its answer is empty.
+A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has the finding `template_used_only_by_unused` and another template than the `subject` of the finding names it or can name it. There is one suggestion for all of them. An undecided template has none, because the report lists it with the place that prevents the decision.
 
 The command runs unchanged in the shell and directory in which `analyze` ran, and answers from the same snapshot. It has `--standalone` when `analyze` ran without a usable daemon, and then reads the current files. It repeats the program as it was called and the given values of `--project` and `--console`, quoted for a POSIX shell. A report or answer that is passed on therefore contains the `--console` value. Remove the command first when that value is private.
 

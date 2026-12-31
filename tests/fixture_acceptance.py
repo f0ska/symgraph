@@ -94,17 +94,18 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
             "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
         ])
-        self.assertEqual(report[8:12], [
-            "hint: templates/vendor_template_overridden, more about 1 template, run: "
-            f"{self.binary} usages template:./templates/email/default/notification/body.txt.twig",
-            "hint: templates/template_name_dynamic, more about 2 templates, run for the first: "
-            f"{self.binary} usages template:./templates/mail/order.html.twig",
-            "", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing",
+        self.assertEqual(report[8:10], ["", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing"])
+        self.assertEqual(report[29:], [
+            "",
+            "vendor/symfony/twig-bridge/Resources/views/Email/default/notification/body.txt.twig:1: undecided "
+            "templates/vendor_template_overridden: templates/email/default/notification/body.txt.twig",
+            "src/Pages.php:38: undecided templates/template_name_dynamic: templates/mail/order.html.twig",
+            "src/Pages.php:38: undecided templates/template_name_dynamic: templates/mail/refund-short.html.twig",
+            "src/Pages.php:23: undecided templates/template_name_dynamic: templates/pages/closed.html.twig",
         ])
         self.assertIn(
             "templates/links.html.twig:6: confirmed routes/route_not_loaded: route fixture.gone; "
             "template possibly unused", report)
-        self.assertEqual(len(report), 31)
         # The query leaves out the possible implementations, and the call to the interface is certain.
         interface = self.text("--standalone", "usages", r"Fixture\Operation::run")
         self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
@@ -568,7 +569,8 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stderr, b"")
         report = json.loads(run.stdout)
-        self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks", "suggestions"})
+        self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks",
+                                       "undecided_templates"})
         self.assertEqual(report["environment"], "dev")
         self.assertEqual(report["total"], {"confirmed": 9, "possible": 11, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
@@ -711,7 +713,8 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
         diagnostics = json.loads(next(line.removeprefix("diagnostics ")
                                       for line in run.stderr.decode().splitlines()
                                       if line.startswith("diagnostics ")))["checks"][-1]
-        override, order, refund, closed, unknown = diagnostics["undecided"]
+        unknown, = diagnostics["undecided"]
+        override, order, refund, closed = report["undecided_templates"]
         self.assertEqual(override, {
             "reason": "vendor_template_overridden",
             "locator": {"kind": "twig", "line": 1, "path": "vendor/symfony/twig-bridge/Resources/views"
@@ -732,8 +735,7 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
         })
         # Every template is used, reported or listed as undecided.
         templates = len(list((FIXTURE / "templates").rglob("*.twig")))
-        listed = sum("subject" in entry for entry in diagnostics["undecided"])
-        self.assertEqual(report["checks"][-1]["examined"] + listed, templates)
+        self.assertEqual(report["checks"][-1]["examined"] + len(report["undecided_templates"]), templates)
 
     def uses(self, subject, *args, cwd=FIXTURE):
         run = subprocess.run([self.binary, "usages", f"template:{subject}", "--json", *args],
@@ -846,9 +848,9 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
             with self.subTest(status=status, payload=payload), TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.write_failing_source(root, "debug:router", "", status, payload)
-                run = self.analyze("--diagnostics", cwd=root)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertNotIn(MARKER.encode(), run.stdout + run.stderr)
+                run = self.analyze(cwd=root)
+                self.assertEqual((run.returncode, run.stderr), (0, b""))
+                self.assertNotIn(MARKER.encode(), run.stdout)
                 report = json.loads(run.stdout)
                 self.assertEqual({finding["check"] for finding in report["findings"]},
                                  {"workflows", "event_classes"})
@@ -856,7 +858,9 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
                 self.assertEqual((check["status"], check["examined"]), ("unavailable", 0))
                 self.assertEqual({other["status"] for other in others}, {"complete"})
                 self.assertIn({"reason": "router_export_unavailable", "count": 1}, others[-1]["undecided"])
-                self.assertIn(b'"producer":"router"', run.stderr)
+                self.assertEqual(check["unavailable"]["producer"], "router")
+                if status:
+                    self.assertIn(f"exit status {status}", check["unavailable"]["reason"])
 
     def test_analyze_without_twig_export(self):
         for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
@@ -869,9 +873,9 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
                     "interface UrlGeneratorInterface"
                     " { public function generate(string $name, array $parameters = []): string; }\n"
                 )
-                run = self.analyze("--diagnostics", cwd=root)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertNotIn(MARKER.encode(), run.stdout + run.stderr)
+                run = self.analyze(cwd=root)
+                self.assertEqual((run.returncode, run.stderr), (0, b""))
+                self.assertNotIn(MARKER.encode(), run.stdout)
                 report = json.loads(run.stdout)
                 self.assertEqual([finding["subject"]["name"] for finding in report["findings"]
                                   if finding["check"] == "routes"], ["fixture.plain"])
@@ -881,10 +885,7 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
                 templates = report["checks"][-1]
                 self.assertEqual((templates["check"], templates["status"], templates["examined"]),
                                  ("templates", "unavailable", 0))
-                diagnostics = json.loads(next(line.removeprefix("diagnostics ")
-                                              for line in run.stderr.decode().splitlines()
-                                              if line.startswith("diagnostics ")))
-                failure = diagnostics["twig_unavailable"]
+                failure = templates["unavailable"]
                 self.assertEqual(failure["producer"], "twig")
                 if status:
                     self.assertIn(f"exit status {status}", failure["reason"])
@@ -1429,21 +1430,15 @@ if ($argv[1] === 'debug:router') {
         self.assertEqual(home["total"], 1)
 
         report = cli("analyze", "--php-version", "8.5", reason="restarted", **built)
-        self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in report["suggestions"]],
-                         [("templates", "vendor_template_overridden", 1),
-                          ("templates", "template_name_dynamic", 2)])
-        answers = suggested(report, **hit)
-        for reason, path in (("vendor_template_overridden", "email/default/notification/body.txt.twig"),
-                             ("template_name_dynamic", "mail/order.html.twig")):
-            self.assertEqual(answers[reason]["subject"]["name"], f"templates/{path}")
-            self.assertGreater(answers[reason]["total"], 1)
+        self.assertNotIn("suggestions", report)
 
-        # Edits that are not committed: a template that only a vendor template names, and a
-        # method without a route with its caller.
+        # Edits that are not committed: a template that only a vendor template names, a second
+        # unused template that names an unused one, and a method without a route with its caller.
         content = "email/zurb_2/notification/content_markdown.html.twig"
         target = root / "templates" / content
         target.parent.mkdir(parents=True)
         target.write_text("")
+        (root / "templates/archive/table.html.twig").write_text("{{ include('archive/row.html.twig') }}")
         (root / "src/Report.php").write_text(
             "<?php namespace Fixture; final class Report {\n"
             "function name(): string { return 'pages/contact.html.twig'; }\n"
@@ -1451,7 +1446,13 @@ if ($argv[1] === 'debug:router') {
         )
         self.assertNotEqual(self.cli("usages", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
         edited = cli("analyze", reason="restarted", **built)
-        self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 1)
+        self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 2)
+        self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in edited["suggestions"]],
+                         [("templates", "template_used_only_by_unused", 1)])
+        row = suggested(edited, **hit)["template_used_only_by_unused"]
+        self.assertEqual(row["subject"]["name"], "templates/archive/row.html.twig")
+        self.assertEqual([entry["locator"]["path"] for entry in row["templates"]],
+                         ["templates/archive/list.html.twig", "templates/archive/table.html.twig"])
         self.assertEqual(cli("usages", r"Fixture\Report::name", **hit)["total"], 1)
         for options, mode in (((), hit), (("--standalone",), {"execution_mode": "standalone"})):
             with self.subTest(options=options):

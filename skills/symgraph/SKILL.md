@@ -137,25 +137,27 @@ description: >-
 - `template_used_only_by_unused` → `subject` is another unused template that names or can name this one. Follow it to the finding of that template until the reason is `template_not_used` or a template repeats.
 - Template repeats while you follow `subject` → the shown chain is a cycle, and other unused templates can name its members too.
 - `template possibly unused` → decide whether the template is used before fixing the finding.
-- `template_name_dynamic`, `vendor_template_overridden` or `component_template` in `undecided` → run `symgraph analyze --diagnostics` and read the code at the place of the entry before calling the template at the end of the entry used or unused.
+- Line `place: undecided templates/reason: template` after the findings → the check could not decide whether the template is used.
+- `template_name_dynamic` in such a line → the code at the place builds a name that can match. The values of its unknown part decide.
+- `vendor_template_overridden` in such a line → the place is the vendor template that this template replaces. `symgraph usages 'template:./<template>'` shows the code that can load it.
+- `component_template` in such a line → the template can belong to a Twig component. A search for the name of the component in templates and PHP can decide.
 - `deprecated` in code that you wrote or changed → replace the deprecated use.
 - `deprecated` elsewhere → leave the code and mention the finding.
 - `event_class_unknown` in `undecided` → the first listener parameter has no single class type. This includes listeners without parameters.
 - `mapping_nullable_unknown` in `undecided` → the mapping has an argument that Mago cannot read. Read the attribute at the listed site.
 - `class_declaration_unread` in `undecided` → unread PHP can declare a class that decides. Read the listed site and search for the class and its descendants.
 - `property_hook` in `undecided` → a property hook can replace null. Read the hook.
-- Check line says `unavailable` → report that the check did not run and use `--diagnostics` to read the reason.
+- Check line says `unavailable` → the check did not run. Report it with the reason on the next line.
 - Check line says `complete` and lists `undecided` entries → the check did not cover those entries.
 - `undecided` → count of references, registrations, mapped properties, expressions, templates or inputs that the check could not decide or read. They are not findings.
 - `php_parse_error` or `twig_syntax_error` in `undecided` → fix the unfinished file and run `analyze` again.
-- `twig_export_unavailable` in `undecided` → report that no Twig template was checked.
+- `twig_export_unavailable` in `undecided` → report that no Twig template was checked. The line `templates unavailable` has the reason.
 - `template_name_unknown` in `undecided` → a call or tag loads a template with an unknown name. It leaves no template undecided.
-- Reason for `twig_export_unavailable` → read `twig unavailable` in the output of `symgraph analyze --diagnostics`.
 - No `deprecations` finding → the code can still have a deprecated use. Mago misses calls whose target it cannot infer and some PHP deprecations.
 - No `templates` finding → a template can still be unused. A string that equals a template name counts as a use.
 - No `certain_errors` finding → the code can still have PHP errors. The check knows only its four shapes.
 - A claim that no broken links exist depends on undecided entries → run `symgraph analyze --diagnostics` and inspect the listed sites.
-- Stderr says that a Console command failed or wrote no usable JSON → run the project's Console command with the arguments that stderr names, and print only its stderr and the first lines of its stdout, because the full export can contain secrets.
+- Output says that a Console command failed or wrote no usable JSON → run the project's Console command with the arguments that it names, and print only its stderr and the first lines of its stdout, because the full export can contain secrets.
 
 ### What does analyze assume?
 

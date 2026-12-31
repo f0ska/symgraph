@@ -9,7 +9,10 @@ use crate::{
     template_uses::TemplateUses,
 };
 
-use super::{Finding, Level, Report, ReportDiagnostics, Undecided, UndecidedCount, UndecidedEntry};
+use super::{
+    Finding, Level, Report, ReportDiagnostics, Undecided, UndecidedCount, UndecidedTemplate,
+    undecided_counts,
+};
 
 const CHECK: &str = "templates";
 
@@ -17,7 +20,9 @@ const CHECK: &str = "templates";
 pub(crate) struct Decisions {
     examined: usize,
     findings: Vec<Finding>,
-    undecided: Vec<UndecidedEntry>,
+    undecided_templates: Vec<UndecidedTemplate>,
+    /// What can hide a use of any template.
+    general: Vec<Undecided>,
 }
 
 pub(super) fn check(
@@ -33,14 +38,20 @@ pub(super) fn check(
     let decisions = decide(evidence, &links, unread, routes_unavailable);
     report
         .suggestions
-        .extend(suggestions(evidence, &links, &decisions));
+        .extend(suggestions(evidence, &links, &decisions.findings));
+    report.undecided_templates = decisions.undecided_templates;
+    let templates = report.undecided_templates.iter().map(|known| &known.entry);
+    let counts = undecided_counts(templates.chain(&decisions.general));
     report.finish_check(
         CHECK,
         unavailable,
         decisions.examined,
         decisions.findings,
-        decisions.undecided,
+        decisions.general,
     );
+    if let Some(check) = report.checks.last_mut() {
+        check.undecided = counts;
+    }
 }
 
 /// Starts at the names outside project templates and follows the names in every template that is
@@ -56,7 +67,7 @@ pub(crate) fn decide(
     let is_possible = |template: usize| certain[template] || doubts[template].is_some();
 
     let mut findings = Vec::new();
-    let mut undecided = Vec::new();
+    let mut undecided_templates = Vec::new();
     let project = links.project();
     for (position, template) in project.iter().enumerate() {
         if certain[position] {
@@ -64,8 +75,8 @@ pub(crate) fn decide(
         }
         let file = Identity::new(Kind::File, &template.path);
         if let Some(doubt) = &doubts[position] {
-            undecided.push(UndecidedEntry {
-                subject: Some(file),
+            undecided_templates.push(UndecidedTemplate {
+                subject: file,
                 entry: Undecided {
                     reason: doubt.reason,
                     locator: Some(doubt.locator.clone()),
@@ -96,7 +107,7 @@ pub(crate) fn decide(
             template_possibly_unused: false,
         });
     }
-    let examined = project.len() - undecided.len();
+    let examined = project.len() - undecided_templates.len();
 
     let gaps = evidence
         .iter()
@@ -117,18 +128,12 @@ pub(crate) fn decide(
         locator: None,
         source: None,
     });
-    undecided.extend(
-        unread
-            .into_iter()
-            .chain(gaps)
-            .chain(sites)
-            .chain(router)
-            .map(UndecidedEntry::from),
-    );
+    let general = unread.into_iter().chain(gaps).chain(sites).chain(router);
     Decisions {
         examined,
         findings,
-        undecided,
+        undecided_templates,
+        general: general.collect(),
     }
 }
 
@@ -143,42 +148,24 @@ impl Decisions {
 
     /// What can hide a use of any template, as counts and as the diagnostics of the check.
     pub(crate) fn general_doubts(self) -> (Vec<UndecidedCount>, ReportDiagnostics) {
-        let mut report = Report::new(&[], String::new());
-        let entries = self
-            .undecided
-            .into_iter()
-            .filter(|entry| entry.subject.is_none())
-            .collect();
-        report.finish_check(CHECK, None, 0, Vec::new(), entries);
+        let mut report = Report::new(String::new());
+        report.finish_check(CHECK, None, 0, Vec::new(), self.general);
         let counts = report.checks.remove(0).undecided;
         (counts, report.diagnostics)
     }
 }
 
-/// One suggestion for each reason with a template whose uses say more than the report.
-fn suggestions(evidence: &[Evidence], links: &Links<'_>, decisions: &Decisions) -> Vec<Suggestion> {
+/// One suggestion for each reason with an unused template whose uses say more than its finding.
+fn suggestions(evidence: &[Evidence], links: &Links<'_>, findings: &[Finding]) -> Vec<Suggestion> {
     let mut suggestions: Vec<Suggestion> = Vec::new();
-    let findings = decisions
-        .findings
-        .iter()
-        .filter(|finding| finding.subject.is_some())
-        .map(|finding| (finding.reason, &finding.source, None, &finding.subject));
-    let undecided = decisions.undecided.iter().map(|entry| {
-        (
-            entry.entry.reason,
-            &entry.subject,
-            entry.entry.locator.as_ref(),
-            &None,
-        )
-    });
     let mut uses = None;
-    for (reason, template, place, user) in findings.chain(undecided) {
-        let Some(path) = template.as_ref().map(|template| template.name.as_str()) else {
+    for finding in findings {
+        let (Some(template), Some(user)) = (&finding.source, &finding.subject) else {
             continue;
         };
+        let (reason, path) = (finding.reason, template.name.as_str());
         let uses = uses.get_or_insert_with(|| TemplateUses::new(evidence, links));
-        let user = user.as_ref().map(|user| user.name.as_str());
-        if !uses.add_to(path, place, user) {
+        if !uses.has_other_user(path, &user.name) {
             continue;
         }
         match suggestions.iter_mut().find(|known| known.reason == reason) {

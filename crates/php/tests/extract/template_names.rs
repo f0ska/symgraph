@@ -992,13 +992,9 @@ fn the_error_renderer_names_a_page_for_each_status_code() {
     let check = report.checks.last().unwrap();
     assert_eq!((check.check, check.examined), ("templates", 2));
     let undecided: Vec<_> = report
-        .diagnostics
-        .checks
-        .last()
-        .unwrap()
-        .undecided
+        .undecided_templates
         .iter()
-        .filter_map(|entry| Some(entry.subject.as_ref()?.name.as_str()))
+        .map(|entry| entry.subject.name.as_str())
         .collect();
     assert_eq!(
         undecided,

@@ -319,11 +319,27 @@ fn report(report: &Value) -> String {
             line.push_str(&format!(", undecided: {undecided}"));
         }
         text.line(&line);
+        if let Some(failure) = check.get("unavailable") {
+            text.line(&format!(
+                "{} unavailable: {} {}",
+                word(&check["check"]),
+                word(&failure["producer"]),
+                word(&failure["reason"])
+            ));
+        }
     }
     text.hints(report);
     let mut findings: Vec<_> = list(&report["findings"]).iter().collect();
     findings.sort_by_key(|finding| LEVELS.iter().position(|level| finding["level"] == *level));
     text.section("", findings, finding);
+    text.section("", list(&report["undecided_templates"]), |template| {
+        format!(
+            "{}: undecided templates/{}: {}",
+            place(&template["locator"]),
+            word(&template["reason"]),
+            identity(&template["subject"]),
+        )
+    });
     text.0
 }
 
@@ -392,9 +408,6 @@ pub(crate) fn diagnostics(diagnostics: &Value) -> String {
     if !roots.is_empty() {
         text.line(&format!("covered roots: {}", words(roots)));
     }
-    if let Some(failure) = diagnostics.get("twig_unavailable") {
-        text.line(&format!("twig unavailable: {}", word(&failure["reason"])));
-    }
     for source in list(&diagnostics["coverage"]) {
         let name = format!(
             "{} ({})",
@@ -414,16 +427,8 @@ pub(crate) fn diagnostics(diagnostics: &Value) -> String {
         );
     }
     for check in list(&diagnostics["checks"]) {
-        let name = word(&check["check"]);
-        if let Some(failure) = check.get("unavailable") {
-            text.line(&format!(
-                "{name} unavailable: {} {}",
-                word(&failure["producer"]),
-                word(&failure["reason"])
-            ));
-        }
         text.gaps(
-            &format!("undecided {name}"),
+            &format!("undecided {}", word(&check["check"])),
             check,
             "undecided",
             "undecided_count",
@@ -504,9 +509,6 @@ impl Text {
             }
             line.push_str(&format!("{title}: {}", word(&entry["reason"])));
             push_source(&mut line, entry);
-            if let Some(subject) = entry.get("subject") {
-                line.push_str(&format!(": {}", identity(subject)));
-            }
             self.line(&line);
         }
         let hidden = count(&record[total]).saturating_sub(entries.len() as u64);
@@ -605,12 +607,21 @@ mod tests {
             ],
             "total": {"confirmed": 2, "possible": 2, "deprecated": 1},
             "checks": [
-                {"check": "routes", "status": "unavailable", "examined": 0, "undecided": [
-                    {"reason": "php_parse_error", "count": 1},
-                    {"reason": "route_name_unknown", "count": 4},
-                ]},
+                {
+                    "check": "routes", "status": "unavailable", "examined": 0,
+                    "unavailable": {"producer": "router", "reason": "Console command failed"},
+                    "undecided": [
+                        {"reason": "php_parse_error", "count": 1},
+                        {"reason": "route_name_unknown", "count": 4},
+                    ],
+                },
                 {"check": "deprecations", "status": "complete", "examined": 7, "undecided": []},
             ],
+            "undecided_templates": [{
+                "reason": "template_name_dynamic",
+                "locator": {"kind": "php", "path": "src/a.php", "start": 1, "end": 2, "line": 7},
+                "subject": {"kind": "file", "name": "c.html.twig"},
+            }],
             "suggestions": [{
                 "check": "templates", "reason": "template_used_only_by_unused", "count": 1,
                 "command": "symgraph usages 'template:./a b.twig' --console 'php c'",
@@ -621,6 +632,7 @@ mod tests {
             "\
 2 confirmed, 2 possible, 1 deprecated (dev environment, PHP 8.6.0)
 routes: unavailable, 0 examined, undecided: 1 php_parse_error, 4 route_name_unknown
+routes unavailable: router Console command failed
 deprecations: complete, 7 examined
 hint: templates/template_used_only_by_unused, more about 1 template, run: symgraph usages 'template:./a b.twig' --console 'php c'
 
@@ -629,6 +641,8 @@ a.html.twig:2: confirmed routes/route_not_loaded: route gone; template possibly 
 src/Order.php:9: possible entity_nullability/property_rejects_null: App\\Order::$note; doubt=null_not_seen
 a.html.twig:1: possible templates/template_used_only_by_unused: b.html.twig; doubt=use_not_visible
 src/a.php:3: deprecated deprecations/deprecated-method: Call to\\ndeprecated method.
+
+src/a.php:7: undecided templates/template_name_dynamic: c.html.twig
 "
         );
     }
@@ -826,14 +840,12 @@ templates/c.twig:1: possible; name=a*.twig; template possibly unused
     }
 
     #[test]
-    fn diagnostics_name_failures_and_the_entries_they_leave_out() {
+    fn diagnostics_name_the_entries_they_leave_out() {
         let data = json!({
             "environment": "dev",
             "execution_mode": "standalone",
-            "twig_unavailable": {"producer": "twig", "reason": "Console command failed"},
             "checks": [{
                 "check": "routes",
-                "unavailable": {"producer": "router", "reason": "Console command failed"},
                 "undecided": [{
                     "reason": "route_name_unknown",
                     "locator": {"kind": "twig", "path": "a.html.twig", "line": 2},
@@ -844,9 +856,8 @@ templates/c.twig:1: possible; name=a*.twig; template possibly unused
             }, {
                 "check": "templates",
                 "undecided": [{
-                    "reason": "template_name_dynamic",
+                    "reason": "template_name_unknown",
                     "locator": {"kind": "twig", "path": "a.html.twig", "line": 4},
-                    "subject": {"kind": "file", "name": "b.html.twig"},
                 }],
                 "undecided_count": 1,
                 "undecided_truncated": false,
@@ -856,12 +867,10 @@ templates/c.twig:1: possible; name=a*.twig; template possibly unused
             diagnostics(&data),
             "\
 environment=dev, execution_mode=standalone
-twig unavailable: Console command failed
-routes unavailable: router Console command failed
 a.html.twig:2: undecided routes: route_name_unknown
 undecided routes: twig_export_unavailable
 undecided routes: 3 more
-a.html.twig:4: undecided templates: template_name_dynamic: b.html.twig
+a.html.twig:4: undecided templates: template_name_unknown
 "
         );
     }
