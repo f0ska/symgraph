@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 pub(crate) fn result(value: &Value, offset: usize) -> String {
     if value.get("findings").is_some() {
         report(value)
+    } else if value.get("places").is_some() {
+        template_uses(value, offset)
     } else {
         answer(value, offset)
     }
@@ -148,6 +150,120 @@ fn push_details(line: &mut String, details: &Map<String, Value>) {
     }
 }
 
+/// Renders the uses of a template. A hint line names the command that continues the answer.
+fn template_uses(answer: &Value, offset: usize) -> String {
+    let mut text = Text::default();
+    let (places, templates) = (list(&answer["places"]), list(&answer["templates"]));
+    let (total, template_total) = (count(&answer["total"]), count(&answer["template_total"]));
+    let groups: Vec<_> = ["loading_site", "named", "possible"]
+        .into_iter()
+        .map(|group| format!("{} {group}", count(&answer["groups"][group])))
+        .collect();
+    let groups = match total {
+        0 => String::new(),
+        _ => format!(" ({})", groups.join(", ")),
+    };
+    text.line(&format!(
+        "{} {}: {}{groups}, {} in project templates",
+        word(&answer["query"]),
+        identity(&answer["subject"]),
+        counted(total, "place", "places"),
+        counted(template_total, "place", "places"),
+    ));
+    let shown = places.len().max(templates.len());
+    let end = offset.saturating_add(shown);
+    let range = |list: &[Value]| match list.len() {
+        0 => "none".to_owned(),
+        count => format!("{}-{}", offset + 1, offset.saturating_add(count)),
+    };
+    let ranges = if places.len() == templates.len() {
+        format!("{} of each list", range(places))
+    } else {
+        format!(
+            "{} of the places and {} in project templates",
+            range(places),
+            range(templates)
+        )
+    };
+    if shown == 0 && total.max(template_total) > 0 {
+        text.line(&format!("--offset {offset} is past the end of both lists"));
+    } else if answer["truncated"] == true {
+        text.line(&format!("showing {ranges}, next page: --offset {end}"));
+    } else if offset > 0 && shown > 0 {
+        text.line(&format!("showing {ranges}, the last page"));
+    }
+    let undecided = reasons(&answer["undecided"]);
+    if !undecided.is_empty() {
+        text.line(&format!("undecided, matches can be missing: {undecided}"));
+    }
+    text.hints(answer);
+    text.section("", places, template_place);
+    text.section("in project templates", templates, |user| {
+        let mut line = format!("{}: {}", place(&user["locator"]), word(&user["group"]));
+        push_name(&mut line, user);
+        if user["template_possibly_unused"] == true {
+            line.push_str("; template possibly unused");
+        }
+        line
+    });
+    text.0
+}
+
+fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn template_place(found: &Value) -> String {
+    let mut line = format!("{}: {}", place(&found["locator"]), word(&found["group"]));
+    if let Some(source) = found.get("source") {
+        line.push_str(&format!(" in {}", identity(source)));
+    }
+    push_name(&mut line, found);
+    if let Some(reason) = found["reason"].as_str() {
+        line.push_str(&format!("; {reason}"));
+    }
+    let routes: Vec<_> = list(&found["routes"])
+        .iter()
+        .map(|route| {
+            let name = word(&route["name"]);
+            match route.get("controller") {
+                // The line already names this method.
+                Some(controller) if Some(controller) != found.get("source") => {
+                    format!("{name} ({})", identity(controller))
+                }
+                _ => name.to_owned(),
+            }
+        })
+        .collect();
+    if !routes.is_empty() {
+        line.push_str(&format!("; routes {}", routes.join(", ")));
+    }
+    for (index, step) in list(&found["via"]).iter().enumerate() {
+        line.push_str(if index == 0 { "; via " } else { ", " });
+        line.push_str(&place(&step["locator"]));
+        if let Some(name) = step["name"].as_str() {
+            line.push_str(&format!(" ({name})"));
+        }
+    }
+    line
+}
+
+/// Appends the written name of a use that only can open its template.
+fn push_name(line: &mut String, record: &Value) {
+    if let Some(name) = record["name"].as_str() {
+        line.push_str(&format!("; name={name}"));
+    }
+}
+
+/// Renders undecided counts as `2 reason, 1 reason`.
+fn reasons(counts: &Value) -> String {
+    let counts: Vec<_> = list(counts)
+        .iter()
+        .map(|entry| format!("{} {}", count(&entry["count"]), word(&entry["reason"])))
+        .collect();
+    counts.join(", ")
+}
+
 fn report(report: &Value) -> String {
     const LEVELS: [&str; 3] = ["confirmed", "possible", "deprecated"];
     let mut text = Text::default();
@@ -165,16 +281,13 @@ fn report(report: &Value) -> String {
             word(&check["status"]),
             count(&check["examined"]),
         );
-        for (index, entry) in list(&check["undecided"]).iter().enumerate() {
-            line.push_str(if index == 0 { ", undecided: " } else { ", " });
-            line.push_str(&format!(
-                "{} {}",
-                count(&entry["count"]),
-                word(&entry["reason"])
-            ));
+        let undecided = reasons(&check["undecided"]);
+        if !undecided.is_empty() {
+            line.push_str(&format!(", undecided: {undecided}"));
         }
         text.line(&line);
     }
+    text.hints(report);
     let mut findings: Vec<_> = list(&report["findings"]).iter().collect();
     findings.sort_by_key(|finding| LEVELS.iter().position(|level| finding["level"] == *level));
     text.section("", findings, finding);
@@ -319,6 +432,27 @@ impl Text {
         }
     }
 
+    /// Appends one line for each suggested command, which ends the line unchanged.
+    fn hints(&mut self, record: &Value) {
+        for suggestion in list(&record["suggestions"]) {
+            let reason = word(&suggestion["reason"]);
+            let (one, many) = match reason {
+                "vendor_template" => ("vendor template", "vendor templates"),
+                "method_without_route" => ("method or function", "methods and functions"),
+                _ => ("template", "templates"),
+            };
+            let count = count(&suggestion["count"]);
+            let subjects = counted(count, one, many);
+            let check = suggestion["check"].as_str();
+            let check = check.map(|check| format!("{check}/")).unwrap_or_default();
+            let first = if count == 1 { "" } else { " for the first" };
+            self.line(&format!(
+                "hint: {check}{reason}, more about {subjects}, run{first}: {}",
+                word(&suggestion["command"])
+            ));
+        }
+    }
+
     /// Appends the listed entries of `record` and says how many the list leaves out.
     fn gaps(&mut self, title: &str, record: &Value, entries: &str, total: &str) {
         let entries = list(&record[entries]);
@@ -347,6 +481,7 @@ fn identity(identity: &Value) -> String {
     let mut text = match word(&identity["kind"]) {
         kind @ ("service" | "event" | "message") => format!("{kind}:{name}"),
         "route" => format!("route {name}"),
+        "template" => format!("template:./{name}"),
         _ => name.to_owned(),
     };
     if let Some(dispatcher) = identity["dispatcher"].as_str() {
@@ -435,6 +570,10 @@ mod tests {
                 ]},
                 {"check": "deprecations", "status": "complete", "examined": 7, "undecided": []},
             ],
+            "suggestions": [{
+                "check": "templates", "reason": "template_used_only_by_unused", "count": 1,
+                "command": "symgraph references 'template:./a b.twig' --console 'php c'",
+            }],
         });
         assert_eq!(
             result(&report, 0),
@@ -442,6 +581,7 @@ mod tests {
 2 confirmed, 2 possible, 1 deprecated (dev environment, PHP 8.6.0)
 routes: unavailable, 0 examined, undecided: 1 php_parse_error, 4 route_name_unknown
 deprecations: complete, 7 examined
+hint: templates/template_used_only_by_unused, more about 1 template, run: symgraph references 'template:./a b.twig' --console 'php c'
 
 src/B.php:5: confirmed certain_errors/too-few-arguments in App\\B::run: Too few arguments.
 a.html.twig:2: confirmed routes/route_not_loaded: route gone; template possibly unused
@@ -493,6 +633,92 @@ src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.
         assert_eq!(
             result(&empty, 9),
             "callers App\\Store::save: 3 total\n--offset 9 is past the last occurrence\n"
+        );
+    }
+
+    #[test]
+    fn uses_of_a_template_show_the_way_from_each_place() {
+        let method = |name: &str| json!({"kind": "method", "name": name});
+        let php = |line: u32| json!({"kind": "php", "path": "src/a.php", "start": 1, "end": 2, "line": line});
+        let twig = |path: &str, line: u32| json!({"kind": "twig", "path": path, "line": line});
+        let subject = json!({"kind": "template", "name": "templates/a.twig"});
+        let answer = json!({
+            "query": "references",
+            "subject": subject,
+            "places": [
+                {
+                    "group": "loading_site", "locator": php(3), "source": method("App\\Page::show"),
+                    "routes": [
+                        {"name": "page", "controller": method("App\\Page::show")},
+                        {"name": "shop", "controller": method("App\\Shop::list")},
+                    ],
+                    "via": [],
+                },
+                {
+                    "group": "named", "via": [],
+                    "locator": {"kind": "console", "command": "debug:router --show-aliases", "path": "/x/defaults/template"},
+                    "routes": [{"name": "x"}],
+                },
+                {
+                    "group": "possible", "locator": php(9), "source": method("App\\Mail::send"),
+                    "name": "mail/*.twig",
+                    "via": [
+                        {"locator": twig("templates/mail/b.twig", 4)},
+                        {"locator": twig("templates/c.twig", 1), "name": "a*.twig"},
+                    ],
+                },
+                {
+                    "group": "possible", "locator": twig("vendor/v.twig", 1),
+                    "reason": "vendor_template_overridden", "via": [],
+                },
+            ],
+            "total": 5,
+            "groups": {"loading_site": 1, "named": 2, "possible": 2},
+            "templates": [
+                {"group": "loading_site", "locator": twig("templates/c.twig", 2)},
+                {
+                    "group": "possible", "locator": twig("templates/c.twig", 1), "name": "a*.twig",
+                    "template_possibly_unused": true,
+                },
+            ],
+            "template_total": 2,
+            "undecided": [
+                {"reason": "router_export_unavailable", "count": 1},
+                {"reason": "template_name_unknown", "count": 3},
+            ],
+            "truncated": true,
+            "suggestions": [
+                {"reason": "vendor_template", "count": 1, "command": "symgraph references template:./vendor/v.twig"},
+                {"reason": "method_without_route", "count": 2, "command": "symgraph callers 'App\\Mail::send' --standalone"},
+            ],
+        });
+        assert_eq!(
+            result(&answer, 0),
+            "\
+references template:./templates/a.twig: 5 places (1 loading_site, 2 named, 2 possible), 2 places in project templates
+showing 1-4 of the places and 1-2 in project templates, next page: --offset 4
+undecided, matches can be missing: 1 router_export_unavailable, 3 template_name_unknown
+hint: vendor_template, more about 1 vendor template, run: symgraph references template:./vendor/v.twig
+hint: method_without_route, more about 2 methods and functions, run for the first: symgraph callers 'App\\Mail::send' --standalone
+
+src/a.php:3: loading_site in App\\Page::show; routes page, shop (App\\Shop::list)
+debug:router --show-aliases /x/defaults/template: named; routes x
+src/a.php:9: possible in App\\Mail::send; name=mail/*.twig; via templates/mail/b.twig:4, templates/c.twig:1 (a*.twig)
+vendor/v.twig:1: possible; vendor_template_overridden
+
+in project templates:
+templates/c.twig:2: loading_site
+templates/c.twig:1: possible; name=a*.twig; template possibly unused
+"
+        );
+        let empty = json!({
+            "query": "references", "subject": subject, "places": [], "total": 0,
+            "groups": {"loading_site": 0, "named": 0, "possible": 0},
+            "templates": [], "template_total": 0, "undecided": [], "truncated": false,
+        });
+        assert_eq!(
+            result(&empty, 7),
+            "references template:./templates/a.twig: 0 places, 0 places in project templates\n"
         );
     }
 

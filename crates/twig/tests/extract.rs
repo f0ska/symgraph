@@ -553,6 +553,37 @@ fn the_first_root_of_a_namespace_gives_a_file_its_name() {
             "only.html.twig",
         ]
     );
+    let vendor: Vec<_> = evidence
+        .vendor_templates
+        .iter()
+        .map(|template| {
+            assert_eq!(
+                (&template.replaces, &template.component_finder),
+                (&None, &None)
+            );
+            let names: Vec<_> = template.names.iter().map(String::as_str).collect();
+            (template.path.as_str(), names)
+        })
+        .collect();
+    assert_eq!(
+        vendor,
+        [
+            (
+                "vendor/acme/views/shared.html.twig",
+                vec!["@!Acme/shared.html.twig"]
+            ),
+            (
+                "vendor/acme/views/vendor.html.twig",
+                vec!["@!Acme/vendor.html.twig", "@Acme/vendor.html.twig"]
+            ),
+            ("vendor/early/only.html.twig", vec!["only.html.twig"]),
+            // The files of a linked package lie outside the project.
+            (
+                "vendor/linked/linked.html.twig",
+                vec!["@Linked/linked.html.twig"]
+            ),
+        ]
+    );
     let linked = evidence.template_names.first().unwrap();
     assert_eq!(
         place(&linked.locator),

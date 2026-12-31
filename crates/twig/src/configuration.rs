@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use symgraph_graph::{Evidence, Locator, NamePart, NameText, TemplateName, Undecided};
+use symgraph_graph::{Evidence, Locator, NameOrigin, NamePart, NameText, TemplateName, Undecided};
 
 use crate::inputs::is_below;
 
@@ -125,6 +125,7 @@ impl Configuration<'_> {
                     locator: self.locator(path, line),
                     loading_site: false,
                     exact: true,
+                    origin: NameOrigin::Place,
                 });
             }
         }

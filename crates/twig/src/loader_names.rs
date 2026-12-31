@@ -17,8 +17,15 @@ pub(crate) struct LoaderNames {
     pub templates: BTreeMap<PathBuf, FileNames>,
     /// The names of all other files.
     pub others: BTreeSet<String>,
-    /// The canonical paths of the vendor templates with the paths that lead to them.
-    pub vendor: BTreeMap<PathBuf, PathBuf>,
+    /// The vendor templates by canonical path.
+    pub vendor: BTreeMap<PathBuf, VendorFile>,
+}
+
+pub(crate) struct VendorFile {
+    /// The path that leads to the file in the first root that holds it.
+    pub path: PathBuf,
+    /// Empty when other files have every name of this one.
+    pub names: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -52,7 +59,11 @@ pub(crate) fn read(
             let path = logical.join(&relative);
             let is_vendor = !is_template && (is_below(vendor, &path) || is_below(vendor, file));
             if is_vendor {
-                found.vendor.entry(file.clone()).or_insert(path);
+                let entry = found.vendor.entry(file.clone());
+                entry.or_insert(VendorFile {
+                    path,
+                    names: BTreeSet::new(),
+                });
             }
             let name = NameText::new([NamePart::Literal(format!("@{namespace}/{relative}"))]);
             let name = name.complete().expect("a file name is known").to_owned();
@@ -67,6 +78,9 @@ pub(crate) fn read(
                 entry.names.insert(name.clone());
             } else {
                 found.others.insert(name.clone());
+                if let Some(vendor) = found.vendor.get_mut(file) {
+                    vendor.names.insert(name.clone());
+                }
             }
             owners.insert(name, file.clone());
         }

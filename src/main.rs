@@ -14,6 +14,7 @@ mod application;
 mod client;
 mod daemon;
 mod help;
+mod hints;
 mod project;
 mod protocol;
 mod runtime;
@@ -23,10 +24,20 @@ mod update;
 
 const SKILL: &str = include_str!("../skills/symgraph/SKILL.md");
 
+/// The start of a subject that is a Twig template.
+const TEMPLATE: &str = "template:";
+
 enum Command {
     Query {
         operation: Operation,
         standalone: bool,
+    },
+    /// Finds the uses of a Twig template in the current files.
+    TemplateUses {
+        /// The text after `template:`.
+        template: String,
+        target: TargetVersion,
+        limit: NonZeroUsize,
     },
     Analyze(TargetVersion),
     Rebuild,
@@ -37,6 +48,9 @@ struct Invocation {
     command: Command,
     project: PathBuf,
     console: Vec<String>,
+    /// The given `--project` and `--console` options.
+    selection: Vec<(&'static str, String)>,
+    php_version: Option<String>,
     presentation: Presentation,
 }
 
@@ -163,6 +177,10 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         json,
         offset: offset.unwrap_or_default(),
     };
+    let selection = [("--project", &project), ("--console", &console)]
+        .into_iter()
+        .filter_map(|(option, value)| Some((option, value.clone()?)))
+        .collect();
     let project = PathBuf::from(project.as_deref().unwrap_or("."));
     let console = match console {
         Some(value) => shlex::split(&value)
@@ -187,8 +205,12 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         ["daemon", "stop"] => Some(Command::Stop),
         _ => None,
     };
-    if target.is_some() && !matches!(command, Some(Command::Analyze(_))) {
-        return Err("--php-version is only accepted by analyze");
+    let template = match operands.as_slice() {
+        [_, subject] if command.is_none() => subject.strip_prefix(TEMPLATE).map(str::to_owned),
+        _ => None,
+    };
+    if target.is_some() && !matches!(command, Some(Command::Analyze(_))) && template.is_none() {
+        return Err("--php-version is only accepted by analyze and references template:<name>");
     }
     if let Some(command) = command {
         if limit.is_some() || offset.is_some() || standalone || !argument_filters.is_empty() {
@@ -202,12 +224,14 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
             command,
             project,
             console,
+            selection,
+            php_version,
             presentation,
         });
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
+            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--json] [--standalone] | symgraph references template:<name> [--php-version X.Y[.Z]] [--limit N] [--offset N] [--diagnostics] [--json]",
         );
     };
     let query = match query.as_str() {
@@ -223,11 +247,29 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
     if subject.is_empty() || subject.starts_with("--") {
         return Err("invalid subject");
     }
+    let limit = limit.unwrap_or(NonZeroUsize::new(50).unwrap());
+    if let Some(template) = template {
+        if !matches!(query, Query::References) {
+            return Err("only references accepts template:<name>");
+        }
+        return Ok(Invocation {
+            command: Command::TemplateUses {
+                template,
+                target: target.unwrap_or_default(),
+                limit,
+            },
+            project,
+            console,
+            selection,
+            php_version,
+            presentation,
+        });
+    }
     let filtered = !argument_filters.is_empty();
     let operation = Operation::Query {
         query,
         subject: subject.clone(),
-        limit: limit.unwrap_or(NonZeroUsize::new(50).unwrap()),
+        limit,
         offset: offset.unwrap_or_default(),
         argument_filters,
         diagnostics,
@@ -247,6 +289,8 @@ fn arguments(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'sta
         },
         project,
         console,
+        selection,
+        php_version,
         presentation,
     })
 }
@@ -272,8 +316,12 @@ fn print(text: &str) -> io::Result<()> {
 }
 
 fn run(start: Instant) -> Result<(), String> {
-    let args = env::args_os()
-        .skip(1)
+    let mut args = env::args_os();
+    let program = args.next().map_or_else(
+        || "symgraph".into(),
+        |program| program.to_string_lossy().into_owned(),
+    );
+    let args = args
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
     if let [option] = args.as_slice() {
@@ -322,8 +370,15 @@ fn run(start: Instant) -> Result<(), String> {
         command,
         project,
         console,
+        selection: given,
+        php_version,
         presentation,
     } = arguments(args)?;
+    let hinted = hints::Command {
+        program,
+        selection: given,
+        php_version,
+    };
     let diagnostics = presentation.diagnostics;
     #[cfg(feature = "self-update")]
     update::on_launch();
@@ -368,7 +423,17 @@ fn run(start: Instant) -> Result<(), String> {
                     ),
                 },
             },
-            Command::Analyze(target) => run_analysis(&selection, target, presentation),
+            Command::Analyze(target) => run_current(presentation, |timings| {
+                application::analyze(&selection, target, &hinted, timings)
+            }),
+            Command::TemplateUses {
+                template,
+                target,
+                limit,
+            } => run_current(presentation, |timings| {
+                let query = (template.as_str(), limit, presentation.offset);
+                application::template_uses(&selection, target, query, &hinted, timings)
+            }),
             Command::Rebuild => match client::execute(&selection, Operation::Rebuild)? {
                 client::Execution::TreeUnavailable => Err("committed Git tree unavailable".into()),
                 client::Execution::Daemon(response, reason) => present(
@@ -426,13 +491,13 @@ fn run_standalone(
     )
 }
 
-fn run_analysis(
-    selection: &Selection,
-    target: TargetVersion,
+/// Runs an operation that always reads the current files in this process.
+fn run_current(
     presentation: Presentation,
+    operation: impl FnOnce(&mut application::Timings) -> Result<application::QueryResult, String>,
 ) -> Result<(), String> {
     let mut timings = Vec::new();
-    let output = match application::analyze(selection, target, &mut timings) {
+    let output = match operation(&mut timings) {
         Ok(result) => Output::Query {
             stdout: result.stdout,
             diagnostics: result.diagnostics.filter(|_| presentation.diagnostics),

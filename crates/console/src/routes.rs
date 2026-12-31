@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use serde_json::Value;
-use symgraph_graph::{Producer, SourceFailure, TemplateName};
+use symgraph_graph::{LoadedRoute, NameOrigin, Producer, SourceFailure, TemplateName};
 
 use crate::{Export, entries, exported_name, field, pointer, template_names};
 
@@ -18,6 +18,7 @@ pub(crate) const ROUTES: Export = Export {
 pub struct LoadedRoutes {
     /// Every name that `UrlGenerator::generate` accepts for some locale.
     pub names: BTreeSet<String>,
+    pub routes: BTreeSet<LoadedRoute>,
     /// The names of Twig templates in the defaults of the routes.
     pub template_names: BTreeSet<TemplateName>,
 }
@@ -29,6 +30,7 @@ pub fn loaded_routes(root: &Path, command: &[String]) -> Result<LoadedRoutes, So
 pub(crate) fn read_routes(value: &Value) -> Result<LoadedRoutes, SourceFailure> {
     let unsupported = || ROUTES.failure("unsupported route JSON schema");
     let mut names = BTreeSet::new();
+    let mut routes = BTreeSet::new();
     let mut template_names = BTreeSet::new();
     for (name, route) in entries(value).ok_or_else(unsupported)? {
         let defaults = route
@@ -36,7 +38,12 @@ pub(crate) fn read_routes(value: &Value) -> Result<LoadedRoutes, SourceFailure> 
             .filter(|defaults| defaults.is_object() || defaults.is_array())
             .ok_or_else(unsupported)?;
         let path = pointer(&pointer("", &name), "defaults");
-        template_names::collect(defaults, &path, ROUTES, &mut template_names);
+        let origin = NameOrigin::Route(name.clone());
+        template_names::collect(defaults, &path, ROUTES, &origin, &mut template_names);
+        routes.insert(LoadedRoute {
+            name: name.clone(),
+            controller: field(defaults, "_controller").map(str::to_owned),
+        });
         let aliases = match route.get("aliases") {
             None => Vec::new(),
             Some(aliases) => aliases
@@ -66,6 +73,7 @@ pub(crate) fn read_routes(value: &Value) -> Result<LoadedRoutes, SourceFailure> 
     }
     Ok(LoadedRoutes {
         names,
+        routes,
         template_names,
     })
 }

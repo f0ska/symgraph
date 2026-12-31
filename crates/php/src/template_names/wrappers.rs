@@ -13,8 +13,9 @@ use mago_codex::{
     ttype::union::TUnion,
 };
 use mago_php_version::PHPVersion;
-use mago_span::HasSpan;
+use mago_span::{HasSpan, Span};
 use mago_syntax::cst::*;
+use symgraph_graph::Identity;
 
 use super::{
     Sites,
@@ -43,6 +44,10 @@ pub(super) struct Accesses {
 struct CallSite {
     /// The method around the call, whose parameters and `$this` the values can use.
     caller: Option<MethodIdentifier>,
+    /// The symbol around the call, also when the call stands in a closure.
+    source: Option<Identity>,
+    /// The method that the call certainly reaches. The other targets are only possible.
+    resolved: Option<MethodIdentifier>,
     /// None when Mago does not know all classes of the object.
     receiver: Option<Object>,
     /// None is an unknown value.
@@ -51,15 +56,18 @@ struct CallSite {
 }
 
 impl<'x, 'arena> Sites<'x, '_, 'arena> {
-    /// Records a call of `targets` that Mago resolves.
+    /// Records a call that can reach `targets`.
     fn call(
         &mut self,
-        targets: BTreeSet<MethodIdentifier>,
+        span: Span,
+        (targets, resolved): (BTreeSet<MethodIdentifier>, Option<MethodIdentifier>),
         receiver: Option<Object>,
         (positional, shape): (Vec<Option<Vec<Sequence>>>, CallShape<Vec<Sequence>>),
     ) {
         let site = Rc::new(CallSite {
             caller: self.scopes.last().and_then(|scope| scope.method),
+            source: self.site(span, false).symbol().cloned(),
+            resolved,
             receiver,
             positional,
             shape,
@@ -97,9 +105,13 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
         let Some(analysis) = self.source.analysis else {
             return;
         };
-        let targets: BTreeSet<_> = analysis
-            .methods
-            .at(call.span().to_offset_tuple())
+        let references = analysis.methods.at(call.span().to_offset_tuple());
+        // The rule for the calls of the graph.
+        let resolved = match references {
+            [reference] if !reference.uncertain => Some(reference.method),
+            _ => None,
+        };
+        let targets: BTreeSet<_> = references
             .iter()
             // `__call` gets other arguments than those written here.
             .filter(|reference| !reference.magic)
@@ -109,7 +121,7 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
         if !targets.is_empty() {
             let passed = self.passed(call.get_argument_list());
             let receiver = called_object(&self.reader(), object);
-            self.call(targets, receiver, passed);
+            self.call(call.span(), (targets, resolved), receiver, passed);
         }
     }
 
@@ -127,7 +139,7 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
                 .map(|arguments| self.passed(arguments))
                 .unwrap_or_default();
             let receiver = Object::other(ObjectId::unnamed(), classes);
-            self.call(targets, Some(receiver), passed);
+            self.call(new.span(), only(targets), Some(receiver), passed);
         }
     }
 
@@ -157,7 +169,12 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
             .map(|argument| known_values(&reader, argument.value()?))
             .collect();
         let receiver = Object::other(ObjectId::unnamed(), Classes::exactly(&[constructed]));
-        self.call(targets, Some(receiver), (positional, shape));
+        self.call(
+            class.span(),
+            only(targets),
+            Some(receiver),
+            (positional, shape),
+        );
     }
 }
 
@@ -201,6 +218,14 @@ impl<'x, 'arena> Reader<'x, '_, 'arena> {
         let exact = Classes::exactly(&classes);
         Some((classes, exact))
     }
+}
+
+/// The constructors that `new` can run, and the one that it certainly runs.
+fn only(
+    targets: BTreeSet<MethodIdentifier>,
+) -> (BTreeSet<MethodIdentifier>, Option<MethodIdentifier>) {
+    let resolved = targets.first().copied().filter(|_| targets.len() == 1);
+    (targets, resolved)
 }
 
 fn known_values<'arena>(
@@ -323,13 +348,25 @@ pub(super) struct Wrappers<'a> {
     pub(super) values: BTreeMap<MemberKey, Option<Rc<Vec<Sequence>>>>,
 }
 
+/// How a value reaches the place of a name.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Given {
+    /// It is written there.
+    Here,
+    /// A part is unknown or comes from a getter or a property, whose origin is not followed.
+    Unseen,
+    /// The code around the last call on the way gave it. None when a call on the way reaches its
+    /// method only possibly.
+    Call(Option<Identity>),
+}
+
 /// The way from a name through the calls of its methods.
 struct Way {
     methods: Vec<MethodIdentifier>,
     /// How many more calls can be followed.
     calls: usize,
     /// The values found so far, without parameters and members.
-    found: BTreeSet<Sequence>,
+    found: BTreeSet<(Sequence, Given)>,
 }
 
 impl Wrappers<'_> {
@@ -342,15 +379,27 @@ impl Wrappers<'_> {
         this: &Classes,
         sequences: &[Sequence],
     ) -> Vec<Sequence> {
+        let given = self.given(method, this, sequences);
+        let values: BTreeSet<_> = given.into_iter().map(|(value, _)| value).collect();
+        values.into_iter().collect()
+    }
+
+    /// The values of [`Self::resolve`], each with every way that it is given.
+    pub(super) fn given(
+        &mut self,
+        method: Option<MethodIdentifier>,
+        this: &Classes,
+        sequences: &[Sequence],
+    ) -> BTreeSet<(Sequence, Given)> {
         let mut way = Way {
             methods: Vec::new(),
             calls: MAX_CALLS,
             found: BTreeSet::new(),
         };
         for sequence in sequences {
-            self.follow(method, this, sequence, &mut way);
+            self.follow(method, this, sequence, Given::Here, &mut way);
         }
-        way.found.into_iter().collect()
+        way.found
     }
 
     fn follow(
@@ -358,6 +407,7 @@ impl Wrappers<'_> {
         method: Option<MethodIdentifier>,
         this: &Classes,
         sequence: &Sequence,
+        given: Given,
         way: &mut Way,
     ) {
         let is_parameter = |part: &Part| matches!(part, Part::Parameter(_));
@@ -370,7 +420,7 @@ impl Wrappers<'_> {
             way.calls -= calls.len();
             way.methods.push(method);
             for call in calls {
-                self.follow_call(method, &call, this, sequence, way);
+                self.follow_call((method, &given), &call, this, sequence, way);
             }
             way.methods.pop();
         }
@@ -384,13 +434,21 @@ impl Wrappers<'_> {
                 }
             })
             .collect();
-        way.found.extend(self.member_values(&open, this));
+        let is_seen = |part: &Part| !matches!(part, Part::Parameter(_) | Part::Member(_));
+        let given = if sequence.iter().all(is_seen) {
+            given
+        } else {
+            Given::Unseen
+        };
+        let values = self.member_values(&open, this);
+        way.found
+            .extend(values.into_iter().map(|value| (value, given.clone())));
     }
 
     /// Replaces the parameters with the arguments of `call` and continues in its method.
     fn follow_call(
         &mut self,
-        method: MethodIdentifier,
+        (method, given): (MethodIdentifier, &Given),
         call: &CallSite,
         this: &Classes,
         sequence: &Sequence,
@@ -411,9 +469,11 @@ impl Wrappers<'_> {
         if self.objects.is_impossible(classes) {
             return;
         }
+        let is_resolved = call.resolved == Some(method) && *given != Given::Call(None);
+        let given = Given::Call(call.source.clone().filter(|_| is_resolved));
         for sequence in self.with_arguments(method, call, sequence, &object) {
             let sequence = with_classes(&sequence, &object);
-            self.follow(call.caller, &caller_this, &sequence, way);
+            self.follow(call.caller, &caller_this, &sequence, given.clone(), way);
         }
     }
 

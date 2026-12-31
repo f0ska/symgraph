@@ -39,4 +39,9 @@ final class Pages extends AbstractController
 
         return $template;
     }
+
+    public function contact(): Response
+    {
+        return $this->render('pages/contact.html.twig');
+    }
 }

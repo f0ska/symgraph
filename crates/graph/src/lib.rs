@@ -4,10 +4,15 @@ use serde::Serialize;
 
 mod analysis;
 mod query;
+mod route_callers;
+mod template_links;
 mod template_names;
+mod template_uses;
 pub use analysis::*;
 pub use query::*;
+pub use template_links::TemplateUseGroup;
 pub use template_names::*;
+pub use template_uses::*;
 
 const ENVIRONMENT: &str = "dev";
 
@@ -24,6 +29,8 @@ pub enum Kind {
     Message,
     Route,
     File,
+    /// A Twig template by its path. Only a query for the uses of a template names one.
+    Template,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -399,6 +406,11 @@ pub struct Evidence {
     pub undecided_template_names: std::collections::BTreeSet<Undecided>,
     /// The templates of the project under the loader roots.
     pub templates: std::collections::BTreeSet<Template>,
+    /// The vendor templates whose path in locators is relative to the project. They replace no
+    /// other template.
+    pub vendor_templates: std::collections::BTreeSet<Template>,
+    /// Every route of the router. Only extraction for `analyze` reads them.
+    pub routes: std::collections::BTreeSet<LoadedRoute>,
     /// The names for which the loader opens a template that is not in `templates`, such as a
     /// vendor template.
     pub other_template_names: std::collections::BTreeSet<String>,
@@ -413,6 +425,13 @@ impl Evidence {
     fn is_application(&self, declaration: &Declaration) -> bool {
         matches!(&declaration.locator, Some(Locator::Php { path, .. }) if self.application_files.contains(path))
     }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LoadedRoute {
+    pub name: String,
+    /// The text of `_controller`. None when the route has none or it is no text.
+    pub controller: Option<String>,
 }
 
 /// A directory of templates that the Twig loader reads. A directory of several namespaces is one

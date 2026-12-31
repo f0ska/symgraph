@@ -9,11 +9,11 @@ mod loader_names;
 mod routes;
 mod template_names;
 
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use symgraph_graph::{
-    ComponentTemplates, Evidence, Gap, Identity, Kind, Locator, RouteReference, Template,
-    TemplateName, TemplateRoot, Undecided,
+    ComponentTemplates, Evidence, Gap, Identity, Kind, Locator, NameOrigin, RouteReference,
+    Template, TemplateName, TemplateRoot, Undecided,
 };
 
 pub use configuration::{Configuration, extract_configuration};
@@ -35,21 +35,23 @@ pub fn extract(
         other_template_names: loader.others,
         ..Evidence::default()
     };
+    let component_finder = |names: &BTreeSet<String>| {
+        components
+            .filter(|components| {
+                names
+                    .iter()
+                    .any(|name| is_component(name, &components.directory))
+            })
+            .map(|components| components.locator.clone())
+    };
     for file in inputs.templates {
         let path = relative(root, &file).expect("template is within project");
         let names = loader.templates.remove(&file).unwrap_or_default();
         evidence.templates.insert(Template {
             path: path.clone(),
-            component_finder: components
-                .filter(|components| {
-                    names
-                        .names
-                        .iter()
-                        .any(|name| is_component(name, &components.directory))
-                })
-                .map(|components| components.locator.clone()),
+            component_finder: component_finder(&names.names),
             replaces: names.replaces.map(|file| Locator::Twig {
-                path: vendor_path(root, &file, &loader.vendor[&file]),
+                path: vendor_path(root, &file, &loader.vendor[&file].path),
                 line: 1,
             }),
             names: names.names,
@@ -82,11 +84,19 @@ pub fn extract(
                 .push(gap("twig_syntax_error", locator(line))),
         }
     }
-    for (file, logical) in &loader.vendor {
+    for (file, vendor) in loader.vendor {
+        let path = vendor_path(root, &file, &vendor.path);
+        if Path::new(&path).is_relative() {
+            evidence.vendor_templates.insert(Template {
+                path: path.clone(),
+                component_finder: component_finder(&vendor.names),
+                replaces: None,
+                names: vendor.names,
+            });
+        }
         if let Ok(source) = fs::read(file)
             && let Ok(tokens) = lexer::tokenize(&source)
         {
-            let path = vendor_path(root, file, logical);
             add_names(&tokens, &path, true, &mut evidence);
         }
     }
@@ -124,6 +134,7 @@ fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: 
                     locator: locator.clone(),
                     loading_site: site.loading,
                     exact: vendor,
+                    origin: NameOrigin::Place,
                 });
             }
         }

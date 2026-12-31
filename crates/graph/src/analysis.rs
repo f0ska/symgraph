@@ -6,14 +6,14 @@ mod deprecations;
 mod entities;
 mod events;
 mod listeners;
-mod templates;
+pub(crate) mod templates;
 mod workflows;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure};
+use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure, Suggestion};
 
 pub use entities::{MappedProperty, NullRejection};
 pub use workflows::Workflow;
@@ -184,6 +184,10 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub total: Totals,
     pub checks: Vec<Check>,
+    /// Queries that say more than the findings and the undecided entries. The caller adds the
+    /// command of each.
+    #[serde(skip)]
+    pub suggestions: Vec<Suggestion>,
     #[serde(skip)]
     pub diagnostics: ReportDiagnostics,
 }
@@ -194,26 +198,8 @@ pub fn analyze(
     routes: Result<BTreeSet<String>, SourceFailure>,
     php_version: String,
 ) -> Report {
-    let mut report = Report {
-        environment: ENVIRONMENT,
-        php_version,
-        findings: Vec::new(),
-        total: Totals::default(),
-        checks: Vec::new(),
-        diagnostics: ReportDiagnostics {
-            environment: ENVIRONMENT,
-            twig_unavailable: evidence
-                .iter()
-                .find_map(|source| source.twig_failure.clone()),
-            checks: Vec::new(),
-        },
-    };
-    // PHP that was not read can hide a reference from every check.
-    let unread: Vec<_> = evidence
-        .iter()
-        .flat_map(|source| &source.application_gaps)
-        .map(unread_input)
-        .collect();
+    let mut report = Report::new(evidence, php_version);
+    let unread = unread_application(evidence);
     let routes_unavailable = routes.is_err();
     check_routes(evidence, routes, unread.clone(), &mut report);
     workflows::check(evidence, unread.clone(), &mut report);
@@ -231,6 +217,15 @@ pub fn analyze(
         }
     }
     report
+}
+
+/// PHP that was not read can hide a reference from every check.
+pub(crate) fn unread_application(evidence: &[Evidence]) -> Vec<Undecided> {
+    evidence
+        .iter()
+        .flat_map(|source| &source.application_gaps)
+        .map(unread_input)
+        .collect()
 }
 
 fn unread_input(gap: &Gap) -> Undecided {
@@ -291,6 +286,24 @@ fn check_routes(
 }
 
 impl Report {
+    fn new(evidence: &[Evidence], php_version: String) -> Self {
+        Self {
+            environment: ENVIRONMENT,
+            php_version,
+            findings: Vec::new(),
+            total: Totals::default(),
+            checks: Vec::new(),
+            suggestions: Vec::new(),
+            diagnostics: ReportDiagnostics {
+                environment: ENVIRONMENT,
+                twig_unavailable: evidence
+                    .iter()
+                    .find_map(|source| source.twig_failure.clone()),
+                checks: Vec::new(),
+            },
+        }
+    }
+
     fn finish_check(
         &mut self,
         check: &'static str,

@@ -167,7 +167,7 @@ fn class_identity(metadata: &CodebaseMetadata, name: &[u8]) -> Option<Identity> 
         .map(|class| Identity::new(Kind::Class, class.original_name.to_string()))
 }
 
-pub(super) fn method_identity(metadata: &CodebaseMetadata, method: MethodIdentifier) -> Identity {
+pub(crate) fn method_identity(metadata: &CodebaseMetadata, method: MethodIdentifier) -> Identity {
     let owner = method.get_class_name();
     let class = metadata
         .get_class_like(owner.as_ref())

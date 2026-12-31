@@ -86,13 +86,17 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
         ])
-        self.assertEqual(report[8:10], [
+        self.assertEqual(report[8:12], [
+            "hint: templates/vendor_template_overridden, more about 1 template, run: "
+            f"{self.binary} references template:./templates/email/default/notification/body.txt.twig",
+            "hint: templates/template_name_dynamic, more about 2 templates, run for the first: "
+            f"{self.binary} references template:./templates/mail/order.html.twig",
             "", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing",
         ])
         self.assertIn(
             "templates/links.html.twig:6: confirmed routes/route_not_loaded: route fixture.gone; "
             "template possibly unused", report)
-        self.assertEqual(len(report), 29)
+        self.assertEqual(len(report), 31)
         # The query leaves out the possible implementations, and the call to the interface is certain.
         interface = self.text("--standalone", "callers", r"Fixture\Operation::run")
         self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
@@ -556,7 +560,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stderr, b"")
         report = json.loads(run.stdout)
-        self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks"})
+        self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks", "suggestions"})
         self.assertEqual(report["environment"], "dev")
         self.assertEqual(report["total"], {"confirmed": 9, "possible": 11, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
@@ -599,7 +603,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         }, {
             "check": "certain_errors", "status": "complete", "examined": 18, "undecided": [],
         }, {
-            "check": "templates", "status": "complete", "examined": 15,
+            "check": "templates", "status": "complete", "examined": 17,
             "undecided": [{"reason": "template_name_dynamic", "count": 3},
                           {"reason": "template_name_unknown", "count": 1},
                           {"reason": "vendor_template_overridden", "count": 1}],
@@ -722,6 +726,156 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         templates = len(list((FIXTURE / "templates").rglob("*.twig")))
         listed = sum("subject" in entry for entry in diagnostics["undecided"])
         self.assertEqual(report["checks"][-1]["examined"] + listed, templates)
+
+    def uses(self, subject, *args, cwd=FIXTURE):
+        run = subprocess.run([self.binary, "references", f"template:{subject}", "--json", *args],
+                             cwd=cwd, capture_output=True)
+        self.assertEqual((run.returncode, run.stderr), (0, b""))
+        return json.loads(run.stdout)
+
+    def test_template_uses(self):
+        def places(answer):
+            """Each place with its source, routes and the lines of its chain."""
+            return [(
+                place["group"],
+                place["locator"]["path"],
+                place.get("source", {}).get("name"),
+                {route["name"]: route["controller"]["name"] for route in place.get("routes", [])},
+                [step["locator"]["path"] for step in place["via"]],
+            ) for place in answer["places"]]
+
+        pages, show = "src/Pages.php", r"Fixture\Pages::show"
+        composed = ("possible", pages, show, {}, [])
+        home = {"fixture.pages.home": r"Fixture\Pages::home"}
+        contact = {"fixture.pages.contact": r"Fixture\Pages::contact"}
+        page = "templates/pages/contact.html.twig"
+        for subject, expected in (
+            # The call of Pages::about gives another name.
+            ("pages/home.html.twig", [("loading_site", pages, show, home, [])]),
+            ("pages/contact.html.twig", [("loading_site", pages, contact["fixture.pages.contact"], contact, [])]),
+            ("pages/address.html.twig", [("loading_site", pages, contact["fixture.pages.contact"], contact, [page])]),
+            ("grid/price.html.twig", [("named", pages, r"Fixture\Pages::grid", {}, [])]),
+            ("mail/order.html.twig", [("possible", pages, r"Fixture\Pages::mail", {}, [])] * 3),
+            ("cycle/first.html.twig", []),
+        ):
+            with self.subTest(subject=subject):
+                answer = self.uses(subject)
+                self.assertEqual(answer["subject"], {"kind": "template", "name": f"templates/{subject}"})
+                found = places(answer)
+                # The composed name in Pages::show can open every page.
+                if subject.startswith("pages/") and subject != "pages/home.html.twig":
+                    self.assertEqual(found.pop(), composed)
+                self.assertEqual(found, expected)
+        self.assertEqual(answer["templates"], [{
+            "group": "loading_site", "template_possibly_unused": True,
+            "locator": {"kind": "twig", "path": "templates/cycle/second.html.twig", "line": 1},
+        }])
+        self.assertEqual(answer["undecided"], [{"reason": "template_name_unknown", "count": 1}])
+
+        menu = self.uses("@shared/menu.html.twig")
+        self.assertEqual(menu, self.uses("shared/menu.html.twig"))
+        self.assertEqual(menu, self.uses("./templates/shared/menu.html.twig", "--standalone"))
+        self.assertEqual(places(menu), [
+            ("loading_site", pages, show, home, ["templates/pages/home.html.twig"])])
+
+        diagnosed = subprocess.run([self.binary, "references", "template:pages/home.html.twig", "--diagnostics"],
+                                   cwd=FIXTURE, capture_output=True, text=True)
+        self.assertEqual(diagnosed.stdout, self.text("references", "template:pages/home.html.twig"))
+        self.assertEqual(diagnosed.stdout.splitlines()[-1],
+                         r"src/Pages.php:23: loading_site in Fixture\Pages::show; "
+                         r"routes fixture.pages.home (Fixture\Pages::home)")
+        self.assertIn("templates/pages/home.html.twig:4: undecided templates: template_name_unknown",
+                      diagnosed.stderr)
+        self.assertIn("execution_mode=standalone", diagnosed.stderr)
+
+    def test_suggested_commands_run_unchanged(self):
+        def shell(command, cwd):
+            run = subprocess.run(["sh", "-c", f"{command} --json"], cwd=cwd, capture_output=True)
+            self.assertEqual((run.returncode, run.stderr), (0, b""), command)
+            return json.loads(run.stdout)
+
+        def commands(result):
+            return {entry["reason"]: entry["command"] for entry in result["suggestions"]}
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "it's $HOME"
+            shutil.copytree(FIXTURE, root, symlinks=True, ignore=shutil.ignore_patterns("var"))
+            console = """sh -c 'exec php "$0" "$@"' bin/console"""
+            selection = ("--project", root.name, "--console", console, "--php-version", "8.5")
+            report = json.loads(self.analyze(*selection, cwd=directory).stdout)
+            self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in report["suggestions"]],
+                             [("templates", "vendor_template_overridden", 1),
+                              ("templates", "template_name_dynamic", 2)])
+            for command, path in zip(commands(report).values(),
+                                     ("email/default/notification/body.txt.twig", "mail/order.html.twig")):
+                self.assertTrue(command.endswith(" --php-version 8.5"), command)
+                answer = shell(command, directory)
+                self.assertEqual(answer["subject"]["name"], f"templates/{path}")
+                self.assertGreater(answer["total"], 1)
+
+            # Edits that are not committed: a template that only a vendor template names, and a
+            # method without a route with its caller.
+            content = "email/zurb_2/notification/content_markdown.html.twig"
+            target = root / "templates" / content
+            target.parent.mkdir(parents=True)
+            target.write_text("")
+            (root / "src/Report.php").write_text(
+                "<?php namespace Fixture; final class Report {\n"
+                "function name(): string { return 'pages/contact.html.twig'; }\n"
+                "function send(): string { return $this->name(); } }\n"
+            )
+            markdown = self.uses(content, *selection, cwd=directory)
+            body = "vendor/symfony/twig-bridge/Resources/views/Email/zurb_2/notification/body.html.twig"
+            self.assertIn(("loading_site", body),
+                          [(place["group"], place["locator"]["path"]) for place in markdown["places"]])
+            above = shell(commands(markdown)["vendor_template"], directory)
+            self.assertEqual(above["subject"], {"kind": "template", "name": body})
+            self.assertIn("vendor/symfony/twig-bridge/Mime/NotificationEmail.php",
+                          [place["locator"]["path"] for place in above["places"]])
+
+            contact = self.uses("pages/contact.html.twig", *selection, cwd=directory)
+            self.assertIn(("named", r"Fixture\Report::name"),
+                          [(place["group"], place["source"]["name"]) for place in contact["places"]])
+            command = commands(contact)["method_without_route"]
+            self.assertNotIn("--php-version", command)
+            callers = shell(command, directory)
+            self.assertEqual([entry["source"]["name"] for entry in callers["occurrences"]],
+                             [r"Fixture\Report::send"])
+
+            stopped = subprocess.run([self.binary, "daemon", "stop", *selection[:4], "--diagnostics", "--json"],
+                                     cwd=directory, capture_output=True, text=True)
+            self.assertIn('"daemon_status":"absent"', stopped.stderr)
+
+    def test_template_uses_without_an_export(self):
+        for command, status, payload in (
+            ("debug:router", 7, MARKER), ("debug:twig", 7, MARKER), ("debug:twig", 0, json.dumps([MARKER])),
+        ):
+            with self.subTest(command=command, status=status), TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write_failing_source(root, command, "", status, payload)
+                shutil.copytree(FIXTURE / "templates", root / "templates")
+                run = subprocess.run([self.binary, "references", "template:pages/home.html.twig", "--json"],
+                                     cwd=root, capture_output=True)
+                if command == "debug:twig":
+                    self.expect_failure(run, command)
+                    continue
+                self.assertEqual(run.returncode, 0, run.stderr)
+                answer = json.loads(run.stdout)
+                place, = answer["places"]
+                self.assertEqual((place["source"]["name"], place.get("routes")), (r"Fixture\Pages::show", None))
+                self.assertIn({"reason": "router_export_unavailable", "count": 1}, answer["undecided"])
+
+    def test_template_subject_is_only_for_references(self):
+        with TemporaryDirectory() as directory:
+            for arguments, diagnostic in (
+                *(((query, "template:pages/home.html.twig"), "only references")
+                  for query in ("dependencies", "callers", "origins")),
+                (("references", SAVE, "--php-version", "8.5"), "--php-version is only accepted by"),
+                (("references", "template:a", "--arg", "0=value"), "only accepted by callers"),
+            ):
+                with self.subTest(arguments=arguments):
+                    self.expect_failure(self.run_cli(*arguments, cwd=directory), diagnostic)
+        self.expect_failure(self.run_cli("references", "template:missing.html.twig"), "unknown subject")
 
     def test_analyze_without_route_export(self):
         for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):

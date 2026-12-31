@@ -25,7 +25,8 @@ Use the same selection for every command.
 
 Run symgraph <command> --help for the arguments and options of one command.
 
-Use a fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'.
+Use a fully qualified PHP name, 'service:<id>', 'event:<key>', 'message:<key>' or, with references,
+'template:<name>'.
 The 'event:<key>' subject selects the default dispatcher.
 Each indexed additional dispatcher costs one extra Console export per build.
 Message references show direct dispatches and possible origins through one PHP wrapper across buses.
@@ -35,6 +36,8 @@ Messenger facts describe dispatch sites and configuration. Runtime delivery requ
 Use the PHP callable name to find dispatch sites for a listener or message handler.
   symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
+A 'template:<name>' query reads current files in its own process, as analyze does.
+  symgraph references 'template:emails/order.html.twig'
 
 Query options
 "#;
@@ -58,6 +61,7 @@ A filtered result excludes sites where a required positional string is unknown.
 const CHECKS: &str = r#"
 Checks
   analyze reads current files in its own process and takes no subject or query options.
+  A hint line in its text names a query that says more about a finding or an undecided template.
 "#;
 
 const PHP_VERSION: &str = r#"  --php-version X.Y[.Z]  Analyze PHP for this version (default the newest that Mago knows)
@@ -100,12 +104,20 @@ Set SYMGRAPH_NO_UPDATE_CHECK=1 to disable the check and this line.
 const REFERENCES: &str = r#"Usage: symgraph references <subject> [options]
 
 Find uses, registrations and possible dispatch origins of a subject.
+For a Twig template, find the code that leads to it, through other templates and with its routes.
 
 Arguments
-  <subject>       A fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'
+  <subject>       A fully qualified PHP name, 'service:<id>', 'event:<key>', 'message:<key>'
+                  or 'template:<name>' with a loader name or a path, where './' starts a path
 
   symgraph references 'App\Repository\OrderRepository'
   symgraph references 'event:kernel.request'
+  symgraph references 'template:emails/order.html.twig'
+  symgraph references 'template:./templates/emails/order.html.twig'
+
+A template query always reads current files in its own process, as analyze does. It uses neither the
+daemon nor its graph, and only this query accepts --php-version. --limit and --offset apply to
+its places and to its places in project templates.
 "#;
 
 const DEPENDENCIES: &str = r#"Usage: symgraph dependencies <subject> [options]
@@ -212,7 +224,15 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             #[cfg(feature = "self-update")]
             UPDATES,
         ],
-        Some("references") => &query(REFERENCES),
+        Some("references") => &[
+            REFERENCES,
+            OPTIONS,
+            PAGE,
+            PHP_VERSION,
+            SELECTION,
+            OUTPUT,
+            EXIT_STATUS,
+        ],
         Some("dependencies") => &query(DEPENDENCIES),
         Some("origins") => &query(ORIGINS),
         Some("callers") => &[

@@ -1,8 +1,9 @@
 //! Text in code that can name a Twig template.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use crate::Locator;
+use crate::{Identity, Locator};
 
 /// Known text of a name, or a part whose value is not known.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -128,7 +129,17 @@ impl NameText {
     }
 }
 
-/// A template of the project.
+/// Shows `*` for an unknown part.
+impl fmt::Display for NameText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|part| match part {
+            NamePart::Literal(text) => formatter.write_str(text),
+            NamePart::Unknown => formatter.write_str("*"),
+        })
+    }
+}
+
+/// A template of the project, or a vendor template under a loader root.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Template {
     /// Relative to the project, as in the Twig locators of the names in this template.
@@ -160,6 +171,34 @@ pub struct TemplateName {
     /// A complete text names only the template with exactly this name, never one that merely
     /// ends with it. Set for vendor code, YAML, XML and Console exports.
     pub exact: bool,
+    pub origin: NameOrigin,
+}
+
+/// The code or the route that holds a name, as far as the input shows it.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NameOrigin {
+    /// The locator says everything that is known.
+    #[default]
+    Place,
+    /// Analyzed PHP.
+    Symbol {
+        /// The innermost class, method or function around the name.
+        source: Identity,
+        callers: NameCallers,
+    },
+    /// The defaults of the route with this name.
+    Route(String),
+}
+
+/// The methods and functions that lead to a name in PHP.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct NameCallers {
+    /// Whoever runs or calls one of these reaches the name. This is the method in which the name
+    /// is written, or the method around the call that gave the name.
+    pub called: BTreeSet<Identity>,
+    /// Whoever runs one of these can reach the name, but nothing shows which calls of it do. This
+    /// is the method around a name with an unknown origin.
+    pub run: BTreeSet<Identity>,
 }
 
 /// Compares `parts` with `name` from the byte `start`. `accepts` decides on the end of the last

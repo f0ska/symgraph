@@ -14,14 +14,13 @@ No known defect is open.
 
 1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
 2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
-3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). Let `analyze` suggest the query that continues the investigation of a finding, such as `callers` for a method that throws or `references` for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
+3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `callers` for a method that throws or `references` for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
 4. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
    - A property of an entity that a PHP method passes to a mail template name, 20 templates
    - A route parameter in PHP, 4 templates
    - A parameter of a public PHP method, 3 templates. The calls of a method are never taken as complete. No call that names one of the three templates was found, so they are probably unused.
-5. [ ] **Uses of one template** — Show what renders a given template file, through the templates that include it to the PHP code and its routes. The template check already collects these places. Keep three groups apart: the name stands at a stock load, the name is written here without a visible load, and the name has an unknown part. Suggest the query at template findings.
-6. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
+5. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
 ### Maintain the checks
 
@@ -65,6 +64,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Certain errors** — Report constants of missing classes, rejected arguments of application methods and method calls on null that throw whenever they run, as `confirmed` findings decided from Mago’s issues.
 - [x] **Twig template use** — Report templates that nothing visible uses, as `possible` findings, by following template names from PHP, configuration and Console exports through the templates that they reach. Mark the findings of other checks in these templates, and keep templates with a dynamic name undecided.
 - [x] **Template names from getters, properties and calls** — Compute known values for the unknown part of a template name from getters, properties, constructors and the calls of methods, and from the status codes of error pages. The part also stays unknown, because no code proves that these are all values. This decided 119 of 182 undecided templates in five applications.
+- [x] **Uses of one template** — Show the code and routes that lead to a template, through the templates that include it, with `references 'template:<name>'`. Keep a stock load, a written name and a possible name apart. Print the command that goes one step up from a vendor template or from a method without a route, and let `analyze` print the query at template findings.
 - [x] **PHP analysis** — Build symbol, reference and call relationships using Mago.
 - [x] **Composer application roots** — Discover PHP inputs from the root package’s autoload mappings, including bundles outside `src/` under arbitrary namespaces.
 - [x] **PHP dispatch analysis organization** — Share PHP argument binding and keep EventDispatcher and Messenger analysis and tests in their own modules.
@@ -104,8 +104,8 @@ Keep these features working and fix defects. Extend them only for a real applica
 
 In trials on a representative application, agents without SymGraph answered 12 of 12 Workflow and 9 of 9 Twig navigation questions correctly. Reconsider these areas when a real task shows a gap.
 
-- [ ] **Twig** — Resolve template references back to routes and PHP callables. The [template check](prototype.md#templates) already collects the names.
-- [ ] **Routing** — Link loaded route names and defaults to controller callables.
+- [ ] **Twig** — Follow a chain through a vendor template in one answer, and follow calls through an interface to the [routes of a place](prototype.md#routes-of-a-place).
+- [ ] **Routing** — Answer queries for a route name or for the routes of a controller. Only the [uses of a template](prototype.md#uses-of-a-template) link routes to controller methods, and not for a controller that the export gives as an array.
 - [ ] **Workflow** — Connect workflows, places and transitions to enabled events.
 - [ ] **Doctrine** — Link mapped entities to associations and repositories for each entity manager.
 - [ ] **Console** — Resolve registered command names and lazy loader entries to handler methods.

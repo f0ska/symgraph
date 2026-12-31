@@ -17,6 +17,7 @@ symgraph dependencies 'service:app.order_processor'
 symgraph dependencies 'App\Service\OrderService::process'
 symgraph dependencies 'event:App\Event\OrderCreated'
 symgraph callers 'App\Repository\OrderRepository::save'
+symgraph references 'template:emails/order.html.twig'
 symgraph analyze
 ```
 
@@ -24,7 +25,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 | Query | Required semantics |
 |---|---|
-| references | Incoming uses of the target, including typed framework registrations and possible dispatch origins through one PHP wrapper for events and messages. Exclude the declaration itself. |
+| references | Incoming uses of the target, including typed framework registrations and possible dispatch origins through one PHP wrapper for events and messages. Exclude the declaration itself. A subject `template:<name>` has its own [contract](#uses-of-a-template). |
 | dependencies | Direct outgoing facts for the selected node. Keep service, class and method identities distinct. |
 | callers | Only PHP invocation sites targeting a method or function. Exclude injections, framework registrations, callable creation and ordinary type references. |
 | origins | PHP dispatch sites linked by event and dispatcher or by message and confirmed bus. Accept a method or function, including the declaring method for an inherited registration. |
@@ -33,7 +34,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### PHP
 
-1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores classmap generation filters. It reads `autoload-dev` only for the [deprecation](#deprecations) and [certain error](#certain-errors) checks of `analyze`. Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
+1. Discover application PHP from the root Composer package’s `autoload` paths. Scan `psr-4` and `psr-0` directories for `.php` files regardless of namespace, include individual `files` entries, and scan `classmap` files and directories for `.php` and `.inc`. Each classmap `*` matches within one directory name. Fall back to `src/` when the manifest is unavailable or declares no application paths. Application roots and descendant links resolve within the selected project and outside the configured vendor tree. Discovery skips dangling links and cycles, and reports distinct canonical roots and files relative to the project. A project-wide root excludes files under installed package roots, including files reached through aliases. Other application roots, including fallback `src/`, include matching files from installed packages outside the vendor tree. Selected application files are removed from vendor inputs. Discovery ignores classmap generation filters. It reads `autoload-dev` only for `analyze` and the [uses of a template](#uses-of-a-template). Report unavailable mapped targets without exposing their raw paths. Resolve referenced dependencies using Composer metadata, vendor declarations and matching PHP stubs.
 2. Use [Mago's project metadata and editor artifacts](feasibility.md#mago-as-an-embedded-library). Index class, interface, method and function declarations, inheritance, implementations, named uses and call sites. Preserve project-relative source spans and enclosing symbols.
 3. Exercise direct function calls, instance and static method calls, inherited methods, union receivers, PHPDoc generics and dynamic selectors. Record unsupported cases and their locators. Do not implement a second type engine.
 4. Recognize dispatch calls only with evidence of the Symfony dispatcher contract. Honor explicit literal event names. For an omitted name, infer the event class only when justified by the event argument. Mark ambiguous receiver, dispatcher or event identity as possible or unresolved. A matching method name alone is insufficient.
@@ -42,7 +43,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### Symfony Console
 
-Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. `analyze` also runs one [route export](#routes) and, with TwigBundle, one [Twig export](#twig-templates). Queries and rebuild do not. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
+Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. `analyze` and the query for the [uses of a template](#uses-of-a-template) also run one [route export](#routes) and, with TwigBundle, one [Twig export](#twig-templates). Other queries and rebuild do not. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
 
 ```sh
 php bin/console debug:container --env=dev --format=json --no-interaction --no-ansi
@@ -61,7 +62,7 @@ php bin/console debug:event-dispatcher --env=dev --format=json --no-interaction 
 
 Read stock Messenger handler registrations, sender maps, attribute fallback declarations and receiver locator keys from the merged container views. Bus eligibility comes from ordinary shared, undecorated stock `MessageBus` definitions tagged `messenger.bus`. Resolve sender names through the typed sender locator and retain typed receiver injections independently of sender routes. Messenger uses the existing container exports.
 
-Validate the actual exported shape before interpreting fields. A failed command, invalid JSON or unsupported top-level schema fails the query with a nonzero status and a sanitized diagnostic identifying the source. For a Console command that fails or writes no valid JSON to stdout, the diagnostic names the exit status or signal and the arguments of the export, so that the user can run it and see its output. The diagnostic never contains that output or the `--console` command, because both can hold secrets. A recognized record with missing target information contributes to partial coverage. Keep raw Console payloads, scalar argument values and environment values out of results, logs and saved fixtures.
+Validate the actual exported shape before interpreting fields. A failed command, invalid JSON or unsupported top-level schema fails the query with a nonzero status and a sanitized diagnostic identifying the source. For a Console command that fails or writes no valid JSON to stdout, the diagnostic names the exit status or signal and the arguments of the export, so that the user can run it and see its output. The diagnostic never contains that output or the `--console` command, because both can hold secrets. A [suggested command](#suggested-commands) on stdout does repeat the given `--console` value. A recognized record with missing target information contributes to partial coverage. Keep raw Console payloads, scalar argument values and environment values out of results, logs and saved fixtures.
 
 ## Joining facts
 
@@ -114,7 +115,8 @@ The text leaves out byte offsets, `producer`, the `resolved` resolution, the `de
 - A finding is `place: level check/reason in source: subject or message; doubt=code; registration=place`. `; template possibly unused` at the end marks a finding in a template that the check `templates` reports. Confirmed findings come first, then possible and deprecated ones. The `source` is absent when it is the file of the place or the class of the named property.
 - A diagnostic entry is `place: undecided check: reason in source: subject` or `place: gap producer: reason`. Only an undecided template has a `subject`. An entry without a place starts with the next word.
 - A place is `path:line`, or the Console command and JSON Pointer of a Console locator.
-- Services, events and messages have the prefix that a query subject needs.
+- A [suggested command](#suggested-commands) is a line `hint: reason, more about N templates, run: command`, or `run for the first: command` for several, before the first empty line. In a report the check stands before the reason.
+- Services, events, messages and the subject of a template query have the prefix that a query subject needs.
 
 `--diagnostics` writes text to stderr in the same form, or with `--json` one `diagnostics ` line with JSON. Phase timings and errors are always text. A reader that closes stdout early, such as `head`, does not cause a failure.
 
@@ -160,13 +162,13 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. Queries and `rebuild` keep the project version and collect neither deprecations, entity mappings, certain errors nor template names.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The query for the [uses of a template](#uses-of-a-template) has the same target and accepts the same option. Other queries and `rebuild` keep the project version and collect neither deprecations, entity mappings, certain errors nor template names.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
 ### Report
 
-With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total` and `checks`. `php_version` is the target version in the form `8.6.0`.
+With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total`, `checks` and, when there are any, `suggestions`. `php_version` is the target version in the form `8.6.0`.
 
 | Field | Meaning |
 |---|---|
@@ -183,6 +185,7 @@ With `--json`, stdout is one JSON object with `environment`, `php_version`, `fin
 | `checks[].status` | `complete`, or `unavailable` when the configuration of this check could not be exported or had an unsupported schema. An unavailable check has no findings. |
 | `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. For templates, those that are used or reported. |
 | `checks[].undecided` | References, registrations, mapped properties, expressions, templates and inputs that could not be checked, counted by reason and separately from `examined`. |
+| `suggestions` | [Commands](#suggested-commands) that say more about a template than its finding or undecided entry. Each has `check`, `reason`, the `count` of templates with this reason that qualify, and the `command` for the first of them. |
 
 A `confirmed` finding means that the code is wrong under the [assumptions](#analyze-assumptions) below. The exact route, workflow, place or transition name is absent from the stock Symfony export, or PHP throws an `Error` whenever it runs the expression. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
@@ -483,6 +486,12 @@ An unused template can be missing from the findings for these reasons.
 - Vendor templates count as used, and so do the templates that they name.
 - A custom Twig loader that takes precedence over the filesystem loader is not seen.
 
+### Suggested commands
+
+A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has a finding or an undecided entry of the check `templates`, and its answer has a place, another template or a route that this finding or entry does not name. There is one suggestion for each reason. `template_not_used` never has one, because its answer is empty.
+
+The command runs unchanged in the shell and directory in which `analyze` ran. It repeats the program as it was called and the given values of `--project`, `--console` and `--php-version`, quoted for a POSIX shell. A report or answer that is passed on therefore contains the `--console` value. Remove the command first when that value is private.
+
 ### Analyze assumptions
 
 These assumptions apply to every check.
@@ -514,6 +523,96 @@ The certain error check also relies on the following assumptions.
 - A class generated at runtime, such as a proxy or a test double, keeps the parameters of the methods it overrides.
 - Composer loads only files with a PHP extension that extraction reads, and a class alias is registered by a direct call of `class_alias`.
 - The target version is at least PHP 7.1, where a missing argument throws.
+
+## Uses of a template
+
+`symgraph references 'template:<name>'` lists the code that leads to one Twig template, directly or through other templates, with the routes that can run this code. It uses the names and the matching rules of the [template check](#templates), so it has the same [limits](#limits-of-the-template-check). An empty answer does not prove that a template is unused.
+
+The query always extracts the current files in its own process, as `analyze` does. It contacts no daemon, reads no Git state and changes no cached graph. `--standalone` is accepted without effect. Only this query and `analyze` accept `--php-version`. `dependencies`, `callers` and `origins` reject the subject.
+
+### Template subjects
+
+The subject is a project template or a vendor template under a loader root.
+
+| Text after `template:` | Compared with |
+|---|---|
+| Starts with `./` | The project-relative path after `./` |
+| Starts with `@` | The loader names, `@__main__/` included |
+| Any other | The project-relative paths and the loader names |
+
+A text that selects two templates is rejected with both candidates in the form `template:./<path>`, which selects exactly one template. An application without Twig has no known template.
+
+### Places and groups
+
+A place is code outside project templates that names the template, or names another template from which a chain of names leads to it. It can be PHP, YAML, XML, a Console export or a vendor template. Each place is listed once. Its group is that of the weakest link in its chain.
+
+| Group | Every link of the chain |
+|---|---|
+| `loading_site` | Names exactly the next template as the template argument of a stock Symfony or Twig call, tag or attribute |
+| `named` | Names exactly the next template, and at least one link is written elsewhere, so its load is not proved |
+| `possible` | Names or can name the next template, and at least one link has an unknown part or no written name |
+
+A template that `analyze` counts as used has a `loading_site` or `named` place. An undecided template has only `possible` places, and a reported template has none.
+
+Places are ordered by group, then by the length of the chain, then by locator. A place that reaches the template through several chains shows the one with the strongest group, then the shortest one.
+
+### Template answer
+
+The text has the totals of both lists in the first line, then the page, the undecided names and the suggestions. After an empty line come the places and the uses in project templates. With `--json`, stdout is one JSON object.
+
+| Field | Meaning |
+|---|---|
+| `query`, `subject` | `references` and `{"kind": "template", "name": <project-relative path>}` |
+| `places[].group`, `locator` | The group and the place |
+| `places[].source` | The enclosing PHP symbol, when known |
+| `places[].routes[]` | `name` of a route that can run the code of the place, and `controller`, the declared method that the route runs, when known. Absent without a route |
+| `places[].via[]` | The `locator` of the name in each project template of the chain, from the place to the subject |
+| `places[].reason` | `vendor_template_overridden` or `component_template`, for the two links without a written name |
+| `name` in `places[]`, `via[]` and `templates[]` | Only for a link that can name the next template. The written name, with `*` for each unknown part |
+| `total`, `groups` | The number of places, and the number in each group |
+| `templates[]` | Every use in another project template that names or can name the subject directly: `group`, `locator`, and `template_possibly_unused` when `analyze` reports that template |
+| `template_total` | The number of entries in `templates` before pagination |
+| `undecided[]` | `reason` and `count` of the undecided entries of the template check that name no template. They can hide places or, for `router_export_unavailable`, routes |
+| `truncated` | `true` when one of the lists continues after the page |
+| `suggestions[]` | `reason`, `count` and `command` as described below. Absent without a suggestion |
+
+`--limit` and `--offset` apply to both lists in the same way. `--diagnostics` lists the entries behind `undecided` and leaves stdout identical. A failed Twig export fails the query. A failed router export leaves the answer without routes.
+
+### Routes of a place
+
+A route belongs to a place when its controller is the enclosing method, or reaches this method through any number of calls that Mago resolves. When a caller passes the name or a part of it, only the calls that gave the name of a chain count. When the place starts several chains of its group, for example because two callers pass different names, `routes` has the routes of all of them. A name in the defaults of a route has this route. A `#[Template]` attribute of a class has the routes that run a method of this class.
+
+`routes` does not say that every one of these routes renders the template. A place without `routes` does not prove that no route reaches it. These cases have only the routes of the enclosing method itself.
+
+- A place that only can name its template
+- A name with a part from a getter or a property, because nothing shows which calls gave this part
+
+These cases add no route.
+
+- A call whose target Mago marks as `possible`, such as a call through an interface
+- The default value of a parameter, for the method that declares it, because a route can give the argument. The calls that omit the argument count.
+- A `_controller` that the router export does not give as a string, such as an array of a class and a method
+
+### Suggestions of the answer
+
+The answer has at most one suggestion for each reason. It names the first case in the order of the places and is the same on every page. The [form of the command](#suggested-commands) is that of `analyze`.
+
+| Reason | Case | Command |
+|---|---|---|
+| `vendor_template` | A place is a vendor template that names the next template, and its own answer has a place or template that neither this answer shows nor the subject contains | `references` with the vendor template |
+| `method_without_route` | A place without `routes` lies in a method or function that has a visible call | `callers` with this method or function, and `--standalone` |
+
+### Limits of the answer
+
+- A chain ends at a vendor template. The suggestion `vendor_template` leads further.
+- Each place shows one chain, but its `routes` come from all chains of its group. `templates` has every direct use, and the query for one of its templates shows the chains through it.
+- `loading_site` does not say that the code runs. The template of a mail, for example, is rendered when the mail is sent.
+- Every existing name in a list of candidates counts, although Twig loads only the first one.
+- A name with little known text, such as `*.html.twig`, is a `possible` use of many templates.
+- When a method builds a name in several steps, each step that can name the template is a place.
+- A method that only creates a closure counts as running it, so its routes can belong to a name that the closure gives to Twig later or never.
+- The Twig function `source()` is a link like any other, although Twig does not render that text.
+- A vendor template whose path leaves the project directory is no subject, and a place in it gets no suggestion.
 
 ## Cross-checks
 

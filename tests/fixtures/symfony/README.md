@@ -58,7 +58,7 @@ The fixture registers the anonymous closure at [bin/console:15](bin/console#L15)
 
 ## Analyze answer key
 
-`symgraph analyze` reports 21 findings. Two are in `Fixture\Links::broken`, two are route names in Twig templates, five are workflow listeners, two are listeners of an event class that is never constructed and ten are unused templates. The names in `Links::known` cover a route, an alias, a localized route, an explicit locale suffix and a localized alias. All five generate a URL in the fixture.
+`symgraph analyze` reports 20 findings. Two are in `Fixture\Links::broken`, two are route names in Twig templates, five are workflow listeners, two are listeners of an event class that is never constructed and nine are unused templates. The names in `Links::known` cover a route, an alias, a localized route, an explicit locale suffix and a localized alias. All five generate a URL in the fixture.
 
 | Site in `Links::broken` | Expected evidence |
 | --- | --- |
@@ -94,7 +94,7 @@ The workflows `article` and `order.return` are configured in [config/services.ph
 
 The other ten registrations of fixture methods declare no parameter. They are undecided with reason `event_class_unknown`.
 
-The check `templates` covers the 19 files in [templates](templates). The names in PHP are in [src/Pages.php](src/Pages.php), and the loader paths and the form theme are in [config/services.php](config/services.php). Nine templates are `possible` findings, six are used and four are undecided.
+The check `templates` covers the 21 files in [templates](templates). The names in PHP are in [src/Pages.php](src/Pages.php), and the loader paths and the form theme are in [config/services.php](config/services.php). Nine templates are `possible` findings, eight are used and four are undecided.
 
 | Template | Expected evidence |
 | --- | --- |
@@ -102,6 +102,7 @@ The check `templates` covers the 19 files in [templates](templates). The names i
 | `cycle/first.html.twig`, `cycle/second.html.twig` | Each names only the other. Both are `template_used_only_by_unused`. |
 | `commented.html.twig` | `template_not_used`. Only a PHP comment and a Twig comment name it. |
 | `pages/home.html.twig`, `pages/about.html.twig` | Used. `Pages::show` composes both names from the values that its calls pass. |
+| `pages/contact.html.twig`, `pages/address.html.twig` | Used. `Pages::contact` renders the first, which includes the second. |
 | `pages/closed.html.twig` | Undecided with reason `template_name_dynamic` at the name in `Pages::show`. No visible call passes `closed`, but a call that is not visible can. |
 | `grid/price.html.twig` | Used. `Pages::grid` passes the name to a setter that is unrelated to Twig. |
 | `form/theme.html.twig` | Used. Only the configuration of TwigBundle names it. |
@@ -115,6 +116,22 @@ The check `templates` covers the 19 files in [templates](templates). The names i
 | `links.html.twig` | `template_not_used`. |
 
 `{{ include(widget) }}` in `pages/home.html.twig` is one undecided entry with reason `template_name_unknown` and without a template.
+
+## Template uses answer key
+
+`symgraph references 'template:<name>'` reads the same templates. Every answer has one undecided entry `template_name_unknown`, from `{{ include(widget) }}`.
+
+| Template | Expected evidence |
+| --- | --- |
+| `pages/contact.html.twig` | A `loading_site` in `Pages::contact` with the route `fixture.pages.contact`. The composed name in `Pages::show` is a `possible` place. |
+| `pages/address.html.twig` | The same places. The first one goes through `pages/contact.html.twig`, which is also the only use in project templates. |
+| `pages/home.html.twig` | A `loading_site` in `Pages::show` with the route `fixture.pages.home` of the method that passes `home`. The route `fixture.pages.about` passes another name and is absent. |
+| `shared/menu.html.twig` | The place of `pages/home.html.twig`, through that template. The loader names `shared/menu.html.twig` and `@shared/menu.html.twig` and the path give the same answer. |
+| `grid/price.html.twig` | A `named` place in `Pages::grid`. |
+| `mail/order.html.twig` | Three `possible` places in `Pages::mail`, one for each step that builds the name. |
+| `cycle/first.html.twig` | No place. The use in `cycle/second.html.twig` is marked as possibly unused. |
+
+`analyze` suggests this query for `email/default/notification/body.txt.twig` with the reason `vendor_template_overridden`, and for `mail/order.html.twig` with the reason `template_name_dynamic`.
 
 ## Framework answer key
 

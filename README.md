@@ -41,6 +41,7 @@ Substitute your project's fully qualified PHP names and exact Symfony keys. Appl
 | Which handlers and transports are configured for a message? | `symgraph dependencies 'message:App\Message\ShipOrder'` |
 | Where is the message dispatched? | `symgraph references 'message:App\Message\ShipOrder'` |
 | Which dispatches could reach a handler on its bus? | `symgraph origins 'App\MessageHandler\ShipOrderHandler::__invoke'` |
+| Which code and routes lead to a Twig template? | `symgraph references 'template:emails/order.html.twig'` |
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
@@ -75,6 +76,24 @@ Use `origins` to find indexed PHP dispatch sites for a listener. Match each disp
 
 Use `message:<key>` with the exact, case-sensitive Messenger key. `references` finds direct PHP dispatches and possible paths through one PHP method wrapper across buses, including dispatches of types that match a configured parent, interface or wildcard key. `dependencies` shows configured handlers and sender routes. Use `origins` on a handler to find dispatches that match the registered message key on the confirmed bus. `callers` still shows only direct PHP calls. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
 
+### Twig templates
+
+Use `template:<name>` with a loader name or a project path. The answer follows the template through the templates that include, extend or embed it to the code outside project templates, and names the routes that can run this code.
+
+~~~text
+references template:./templates/shop/_price.html.twig: 2 places (1 loading_site, 1 named, 0 possible), 1 place in project templates
+
+src/Controller/CartController.php:31: loading_site in App\Controller\CartController::show; routes cart_show; via templates/cart/show.html.twig:12
+src/Grid/ProductGrid.php:18: named in App\Grid\ProductGrid::columns
+
+in project templates:
+templates/cart/show.html.twig:12: loading_site
+~~~
+
+At a `loading_site` the code gives the name to Symfony or Twig to load it. A `named` place only contains the name, and a `possible` place can name the template with an unknown part. This query always reads the current files without the daemon, as `analyze` does.
+
+A line that starts with `hint:` ends with a command that is ready to run. In this answer it leads one step up, to the code behind a vendor template or to the callers of a method without a route.
+
 ## Check the current files
 
 Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links, entity properties and getters that reject a null their mapping allows, PHP that throws an error whenever it runs, deprecated PHP and unused Twig templates.
@@ -95,7 +114,7 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 | `possible` | Search the code before acting on it. `template possibly unused` at the end of any finding means that it lies in a template that the report lists as unused. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. A line that starts with `hint:` ends with the query that says more about such a template or an unused one. It repeats your `--console` value. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 

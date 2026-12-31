@@ -6,7 +6,7 @@ mod objects;
 mod sequences;
 mod wrappers;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mago_allocator::LocalArena;
@@ -25,7 +25,10 @@ use mago_syntax::{
     parser::parse_file,
     walker::{MutWalker, walk_expression_mut},
 };
-use symgraph_graph::{Evidence, Identity, NamePart, NameText, TemplateName, Undecided};
+use symgraph_graph::{
+    Evidence, Identity, Kind, Locator, NameCallers, NameOrigin, NamePart, NameText, TemplateName,
+    Undecided,
+};
 
 use crate::{
     SourceLocation,
@@ -36,20 +39,31 @@ use crate::{
 };
 use objects::Classes;
 use sequences::{Part, Reader, Scope, Sequence};
-use wrappers::Accesses;
+use wrappers::{Accesses, Given};
 
 pub(crate) use configuration::Configuration;
 
 /// The names of the files read so far.
 #[derive(Default)]
 pub(crate) struct TemplateNames {
-    names: BTreeSet<TemplateName>,
+    names: BTreeMap<Named, NameCallers>,
     undecided: BTreeSet<Undecided>,
     /// Names that need the calls of the enclosing method or the values of an object.
     wrapped: Vec<Wrapped>,
     accesses: Accesses,
     /// The project-relative directories whose files Symfony reads as configuration.
     configuration: Vec<PathBuf>,
+}
+
+/// A name at one place. Different calls can give the same one.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct Named {
+    text: NameText,
+    locator: Locator,
+    loading: bool,
+    exact: bool,
+    /// The symbol around the place when Mago analyzed it.
+    source: Option<Identity>,
 }
 
 struct Wrapped {
@@ -67,10 +81,19 @@ enum Origin {
 }
 
 struct Site {
-    locator: symgraph_graph::Locator,
+    locator: Locator,
     source: Option<Identity>,
     loading: bool,
     origin: Origin,
+}
+
+impl Site {
+    /// The symbol around the place, which is not the file.
+    fn symbol(&self) -> Option<&Identity> {
+        self.source
+            .as_ref()
+            .filter(|source| source.kind != Kind::File)
+    }
 }
 
 /// What Mago found in one file.
@@ -184,10 +207,10 @@ impl TemplateNames {
         Walker.walk_program(program, &mut sites);
     }
 
-    fn add(&mut self, sequences: Vec<Sequence>, site: &Site) {
+    fn add(&mut self, sequences: impl IntoIterator<Item = (Sequence, Given)>, site: &Site) {
         let is_vendor = site.origin == Origin::Vendor;
         let mut is_undecided = false;
-        for sequence in sequences {
+        for (sequence, given) in sequences {
             let parts = sequence.into_iter().map(|part| match part {
                 Part::Literal(text) => NamePart::Literal(text),
                 Part::Unknown | Part::Parameter(_) | Part::Member(_) => NamePart::Unknown,
@@ -204,12 +227,19 @@ impl TemplateNames {
             };
             is_undecided |= !usable;
             if usable {
-                self.names.insert(TemplateName {
+                let named = Named {
                     text,
                     locator: site.locator.clone(),
-                    loading_site: site.loading,
+                    loading: site.loading,
                     exact: is_vendor,
-                });
+                    source: site.symbol().cloned(),
+                };
+                let callers = self.names.entry(named).or_default();
+                match given {
+                    Given::Here => callers.called.extend(site.symbol().cloned()),
+                    Given::Unseen => callers.run.extend(site.symbol().cloned()),
+                    Given::Call(caller) => callers.called.extend(caller),
+                }
             }
         }
         if site.loading && is_undecided && !is_vendor {
@@ -232,10 +262,23 @@ impl TemplateNames {
         let mut wrappers = std::mem::take(&mut self.accesses).wrappers(metadata, version);
         for wrapped in std::mem::take(&mut self.wrapped) {
             let this = Classes::of_this(wrapped.method);
-            let sequences = wrappers.resolve(wrapped.method, &this, &wrapped.sequences);
+            let sequences = wrappers.given(wrapped.method, &this, &wrapped.sequences);
             self.add(sequences, &wrapped.site);
         }
-        evidence.template_names = self.names;
+        evidence.template_names = self
+            .names
+            .into_iter()
+            .map(|(named, callers)| TemplateName {
+                text: named.text,
+                locator: named.locator,
+                loading_site: named.loading,
+                exact: named.exact,
+                origin: match named.source {
+                    Some(source) => NameOrigin::Symbol { source, callers },
+                    None => NameOrigin::Place,
+                },
+            })
+            .collect();
         evidence.undecided_template_names = self.undecided;
     }
 }
@@ -305,7 +348,7 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
                 site,
             });
         } else {
-            self.out.add(sequences, &site);
+            self.out.add(written(sequences), &site);
         }
     }
 
@@ -473,7 +516,7 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
             // An unpacked array hides the name.
             None => {
                 let site = self.site(call.span(), true);
-                self.out.add(vec![vec![Part::Unknown]], &site);
+                self.out.add(written(vec![vec![Part::Unknown]]), &site);
             }
         }
     }
@@ -506,6 +549,13 @@ impl<'ast, 'arena> Sites<'_, 'ast, 'arena> {
             changes: None,
         });
     }
+}
+
+/// Values without a parameter or a member.
+fn written(sequences: Vec<Sequence>) -> impl Iterator<Item = (Sequence, Given)> {
+    sequences
+        .into_iter()
+        .map(|sequence| (sequence, Given::Here))
 }
 
 const ERROR_RENDERER: &[u8] = b"symfony\\bridge\\twig\\errorrenderer\\twigerrorrenderer";

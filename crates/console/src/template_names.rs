@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::Value;
-use symgraph_graph::{ComponentTemplates, Evidence, NamePart, NameText, TemplateName};
+use symgraph_graph::{ComponentTemplates, Evidence, NameOrigin, NamePart, NameText, TemplateName};
 
 use crate::{Export, entries, pointer};
 
@@ -20,6 +20,7 @@ pub(crate) fn read_container(value: &Value, export: Export<'_>, evidence: &mut E
                     value,
                     &pointer(&path, key),
                     export,
+                    &NameOrigin::Place,
                     &mut evidence.template_names,
                 );
             }
@@ -51,25 +52,27 @@ pub(crate) fn collect(
     value: &Value,
     path: &str,
     export: Export<'_>,
+    origin: &NameOrigin,
     names: &mut BTreeSet<TemplateName>,
 ) {
     if let Some(text) = value.as_str() {
-        names.extend(name(text, path, export));
+        names.extend(name(text, path, export, origin));
         return;
     }
     for (key, value) in entries(value).into_iter().flatten() {
         let path = pointer(path, &key);
-        names.extend(name(&key, &path, export));
-        collect(value, &path, export, names);
+        names.extend(name(&key, &path, export, origin));
+        collect(value, &path, export, origin, names);
     }
 }
 
-fn name(text: &str, path: &str, export: Export<'_>) -> Option<TemplateName> {
+fn name(text: &str, path: &str, export: Export<'_>, origin: &NameOrigin) -> Option<TemplateName> {
     let text = NameText::of_configuration([NamePart::Literal(text.to_owned())]);
     text.ends_in_twig().then(|| TemplateName {
         text,
         locator: export.locator(path),
         loading_site: false,
         exact: true,
+        origin: origin.clone(),
     })
 }

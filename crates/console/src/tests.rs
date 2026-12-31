@@ -147,7 +147,7 @@ fn loaded_route_names_follow_locale_and_alias_generation() {
             json!({"_locale": "en", "_canonical_route": "shop"}),
             json!(["store.en", "store.fr", "old_shop", 42]),
         ),
-        "plain.en": {"path": "/", "defaults": {"_locale": "en"}},
+        "plain.en": {"path": "/", "defaults": {"_locale": "en", "_controller": "App\\Plain::show"}},
         "other.en": {"path": "/", "defaults": {"_canonical_route": "unrelated"}},
     }))
     .unwrap();
@@ -156,6 +156,20 @@ fn loaded_route_names_follow_locale_and_alias_generation() {
         [
             "42", "home", "old_shop", "other.en", "plain.en", "shop", "shop.en", "store",
             "store.en", "store.fr",
+        ]
+    );
+    let controllers: Vec<_> = loaded
+        .routes
+        .iter()
+        .map(|route| (route.name.as_str(), route.controller.as_deref()))
+        .collect();
+    assert_eq!(
+        controllers,
+        [
+            ("home", None),
+            ("other.en", None),
+            ("plain.en", Some(r"App\Plain::show")),
+            ("shop.en", None),
         ]
     );
     assert!(routes::read_routes(&json!([])).unwrap().names.is_empty());
@@ -181,6 +195,11 @@ fn exports_contribute_template_names() {
             .into_iter()
             .map(|name| match name.locator {
                 Locator::Console { path, .. } => {
+                    let origin = match path.starts_with("/a~1b/") {
+                        true => symgraph_graph::NameOrigin::Route("a/b".into()),
+                        false => symgraph_graph::NameOrigin::Place,
+                    };
+                    assert_eq!(name.origin, origin);
                     let text = name.text.parts().iter().map(|part| match part {
                         symgraph_graph::NamePart::Literal(text) => text.as_str(),
                         symgraph_graph::NamePart::Unknown => "?",

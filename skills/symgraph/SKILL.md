@@ -5,6 +5,7 @@ description: >-
   Find listeners with symgraph dependencies event:KEY.
   Find event dispatch sites with symgraph references event:KEY.
   Find possible dispatch sites for a listener or handler with symgraph origins CALLABLE.
+  Find the PHP code and routes that render a Twig template, also through including templates, with symgraph references template:NAME.
   Check edited code for route names that are not loaded and listeners of unconfigured workflows or never constructed event classes with symgraph analyze.
   Find entity properties and getters that reject a null their Doctrine mapping allows with symgraph analyze.
   Find PHP that certainly throws, such as a missing class, a missing argument or a method call on null, with symgraph analyze.
@@ -29,6 +30,7 @@ description: >-
 - Service → use `service:<exact ID>`.
 - Event → use `event:<exact default-dispatcher key>`.
 - Messenger message → use `message:<exact case-sensitive key>`.
+- Twig template → use `template:<loader name>` or `template:./<path from the project directory>`, only with `references`.
 
 | Question | Command | Evidence |
 | --- | --- | --- |
@@ -45,6 +47,7 @@ description: >-
 | Which handlers and senders are configured for this Messenger message? | `symgraph dependencies 'message:<key>'` | `handled_by` registrations and `routed_to` sender routes |
 | Which messages is this Messenger handler registered for? | `symgraph references '<handler-callable>'` | Message identities in the sources of `handled_by` registrations |
 | Where are messages for this handler dispatched on its registered buses? | `symgraph origins '<handler-callable>'` | Indexed dispatch sites joined to matching registrations |
+| Which code and routes lead to this Twig template? | `symgraph references 'template:<name>'` | Places outside project templates, through any chain of templates, and the direct uses in templates |
 
 ### How do I read the output?
 
@@ -59,6 +62,7 @@ description: >-
 - Declaration of the subject, when the answer knows it → read it in the first line.
 - `service:`, `event:` and `message:` names in the output → valid subjects for the next query, except an event with `on dispatcher`.
 - Script needs a field such as a byte range → add `--json`, which prints one JSON object with every field.
+- Line that starts with `hint:` → run the command at its end as it stands to go one step further, continue with the hint of the next answer, and stop when a subject repeats.
 - Output cut with `head` → keep at least the lines before the first empty line.
 
 ### How do I trace an event from a listener?
@@ -87,6 +91,18 @@ description: >-
 - Match a known received transport to a registration's `from_transport` when that option is present.
 - Verify runtime delivery separately.
 - Inspect code and configuration separately for deeper wrapper paths, unresolved envelopes or stamps, and middleware.
+
+### How do I find what renders a template?
+
+- Run `symgraph references 'template:<name>'`. It always reads the current files and needs neither `rebuild` nor `--standalone`.
+- `loading_site` → every link of the chain gives the name to Symfony or Twig to load it. It does not prove that the code runs.
+- `named` → the name is written in the code, and its load is not proved. Read where the code passes it.
+- `possible` → a part of the name is unknown, or the place has a `reason` instead of a name. Read the code before claiming a use.
+- `via` → the templates between the place and the subject, the last one naming the subject.
+- `routes` → these routes can run the code of the place. They do not prove that each of them renders the template.
+- Place without `routes` → do not claim that no route reaches it.
+- Lines under `in project templates:` → every template that names the subject directly.
+- `0 places` → do not claim that the template is unused. Search for its file name and for its path without the extension.
 
 ### Which class declares the method I asked about?
 
@@ -127,7 +143,7 @@ description: >-
 - The certain error check uses the `autoload-dev` paths only to remove findings.
 - The template check covers project templates and follows their names from PHP, configuration and Console exports through the templates that these names reach.
 - The template check counts a template that only the `autoload-dev` paths name as used.
-- The other checks and all queries skip the `autoload-dev` paths.
+- The other checks and all queries except `references 'template:<name>'` skip the `autoload-dev` paths.
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
 - Another target PHP version → add `--php-version X.Y`.
 - Other PHP type errors, missing templates and other Twig errors → use the project's own tools.
@@ -148,6 +164,7 @@ description: >-
 - `getter_rejects_null` → the mapping and the named property allow null and the native return type of the getter after `in` rejects it.
 - `property_rejects_null` or `getter_rejects_null` → find out whether the column can hold null, then correct either the mapping or the PHP type.
 - `template_not_used` or `template_used_only_by_unused` → before acting on the finding, search for the file name of the template and for its path below the template root without the extension.
+- Report or answer with a `hint:` line is passed on → remove a private `--console` value from its command first.
 - `template_used_only_by_unused` → `subject` is another unused template that names or can name this one. Follow it to the finding of that template until the reason is `template_not_used` or a template repeats.
 - Template repeats while you follow `subject` → the shown chain is a cycle, and other unused templates can name its members too.
 - `template possibly unused` → decide whether the template is used before fixing the finding.

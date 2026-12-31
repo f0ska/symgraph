@@ -1,7 +1,7 @@
 use super::Project;
 use std::collections::BTreeSet;
 use std::fs;
-use symgraph_graph::{Evidence, Locator, NamePart, Template, TemplateName};
+use symgraph_graph::{Evidence, Identity, Locator, NameOrigin, NamePart, Template, TemplateName};
 use symgraph_php::{configuration_paths, extract, extract_for_analysis};
 
 const STOCK: &str = r#"<?php
@@ -1126,4 +1126,93 @@ fn configuration_is_read_with_the_php_files_that_it_names() {
         paths,
         ["config", "src/Shop/Resources/config"].map(std::path::PathBuf::from)
     );
+}
+
+#[test]
+fn a_name_keeps_its_symbol_and_the_calls_that_gave_it() {
+    let project = Project::new(
+        r#"<?php
+namespace Demo;
+use Symfony\Bridge\Twig\Attribute\Template;
+return 'file.html.twig';
+#[Template('class.html.twig')]
+class Page extends \Symfony\Bundle\FrameworkBundle\Controller\AbstractController {
+    private string $property = 'constant.html.twig';
+    #[Template('attribute.html.twig')]
+    function attribute() {}
+    function closure() { return function () { return 'closure.html.twig'; }; }
+    function first() { return $this->show('first'); }
+    function second() { return array_map(fn () => $this->show('second'), [1]); }
+    function show(string $page) { return $this->render('pages/' . $page . '.html.twig'); }
+    function given() { return $this->outer('given.html.twig'); }
+    function outer(string $name) { return $this->inner($name); }
+    function inner(string $name) { return $this->render($name); }
+    function omits() { return $this->defaulted(); }
+    function passes() { return $this->defaulted('passed'); }
+    function defaulted(string $page = 'default') { return $this->render("d/$page.twig"); }
+    function name() { return 'got'; }
+    function getter() { return $this->render('g/' . $this->name() . '.twig'); }
+    function through(Drawer $drawer) { $drawer->draw('interface'); }
+    function relayed() { $this->relay(new Pen(), 'relayed'); }
+    function relay(Drawer $drawer, string $name) { $drawer->draw($name); }
+    function direct(Pen $pen) { $pen->draw('direct'); }
+}
+interface Drawer { function draw(string $name); }
+class Pen extends \Symfony\Bundle\FrameworkBundle\Controller\AbstractController implements Drawer {
+    function draw(string $name) { return $this->render("w/$name.twig"); }
+}
+class Quill extends Pen {
+    function draw(string $name) { return $this->render("q/$name.twig"); }
+}
+"#,
+    );
+    fs::write(project.0.join("src/stock.php"), STOCK).unwrap();
+    let evidence = analyze(&project);
+    let short = |identity: &Identity| identity.name.replace("Demo\\", "");
+    let all = |identities: &BTreeSet<Identity>| {
+        let names: Vec<_> = identities.iter().map(short).collect();
+        names.join(" ")
+    };
+    let names: BTreeSet<_> = evidence
+        .template_names
+        .iter()
+        .map(|name| match &name.origin {
+            NameOrigin::Place => pattern(name),
+            NameOrigin::Symbol { source, callers } => format!(
+                "{} in {}: called {}; run {}",
+                pattern(name),
+                short(source),
+                all(&callers.called),
+                all(&callers.run)
+            ),
+            NameOrigin::Route(_) => panic!("unexpected route"),
+        })
+        .collect();
+    let expected = [
+        "attribute.html.twig in Page::attribute: called Page::attribute; run ",
+        "class.html.twig in Page: called Page; run ",
+        "closure.html.twig in Page::closure: called Page::closure; run ",
+        "constant.html.twig in Page: called Page; run ",
+        "d/?.twig in Page::defaulted: called ; run Page::defaulted",
+        "d/default.twig in Page::defaulted: called Page::omits; run ",
+        "d/passed.twig in Page::defaulted: called Page::passes; run ",
+        "file.html.twig",
+        "g/?.twig in Page::getter: called ; run Page::getter",
+        "g/got.twig in Page::getter: called ; run Page::getter",
+        "given.html.twig in Page::given: called Page::given; run ",
+        "given.html.twig in Page::inner: called Page::given; run ",
+        "pages/?.html.twig in Page::show: called ; run Page::show",
+        "q/?.twig in Quill::draw: called ; run Quill::draw",
+        // Mago resolves none of these calls to the override.
+        "q/direct.twig in Quill::draw: called ; run ",
+        "q/interface.twig in Quill::draw: called ; run ",
+        "q/relayed.twig in Quill::draw: called ; run ",
+        "w/?.twig in Pen::draw: called ; run Pen::draw",
+        "w/direct.twig in Pen::draw: called Page::direct; run ",
+        "w/interface.twig in Pen::draw: called ; run ",
+        "w/relayed.twig in Pen::draw: called ; run ",
+        "pages/first.html.twig in Page::show: called Page::first; run ",
+        "pages/second.html.twig in Page::show: called Page::second; run ",
+    ];
+    assert_eq!(names, expected.map(str::to_owned).into());
 }

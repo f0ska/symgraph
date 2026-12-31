@@ -180,6 +180,29 @@ The entries `template_name_unknown` changed from 41 to 43 in application A, from
 
 On application A, a run took 12.7–13.9 seconds and 1.56–1.60 GB of peak memory, compared with 12.1–12.4 seconds and 1.50 GB before the change. The other applications took 4.3–7.7 seconds.
 
+### Uses of one template
+
+On 2026-12-31, the query `references 'template:<name>'` was compared with a text search in the same five applications. The search looked for the file name and the path below the template root in application PHP, Twig, YAML and XML. The table covers all 1,940 templates and counts pairs of a template and a line.
+
+| Application | Found by both | Only the search | Only the query, direct | Only the query, through a chain |
+| --- | ---: | ---: | ---: | ---: |
+| A | 2,183 | 29,480 | 192 | 3,353 |
+| B | 988 | 7,591 | 95 | 1,015 |
+| C | 103 | 188 | 33 | 101 |
+| D | 94 | 95 | 25 | 138 |
+| E | 248 | 1,463 | 190 | 250 |
+
+- Of the 38,817 lines that only the search found, 38,251 name another template with the same file name. 93 lie in the template itself, 102 are comments, and the other 371 come from 17 lines of code. Reading these 17 lines showed a partial or composed name of another template, a comment or a log message. None is a missed use.
+- The lines that only the query found compose the name, take it from a constant, a property or a getter, or lie in vendor PHP and vendor templates, which the search did not read. Three lie in template directories named `public`, which the search skipped.
+- 1,831 templates have a place outside project templates, and 1,692 of them have at most five. A base layout has 507. 1,269 answers name a route.
+- For every template, the groups agree with the report of `analyze` about used, undecided and unused templates.
+
+A closer look took 58 templates: base layouts, templates that only templates name, templates with a common file name, templates with only `named` places, undecided templates and reported ones. The 33 suggestions of their answers have 22 different commands. Each command ran unchanged and showed at least one place that the answer did not have. The three suggestions in the reports of `analyze` also gave answers with places.
+
+No unknown name matched more than 20 templates, and no place had more than 21 routes. That place is one method that composes the names of several pages from what its callers pass. One mail service builds its names in several steps, so each of 20 templates lists every step as a `possible` place.
+
+The query takes as long as `analyze`, because it reads the same inputs. Three runs of each took 13.3–14.5 and 13.7–14.1 seconds on application A, and 8.0–8.7 and 8.2–8.9 seconds on B. Finding the answer itself took 0.3 and 0.1 seconds. The findings, counts and undecided entries of `analyze` stayed identical in all five applications.
+
 ## Agent trials
 
 These exploratory runs used fresh `gpt-6-luna` contexts at low reasoning effort and one small Symfony fixture. In first-choice trials, the agent saw a skill catalog and could read the skill before choosing a command. Each first-choice task allowed one inspection without a retry. The agent trials were separate from the automated acceptance suite.

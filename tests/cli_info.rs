@@ -37,8 +37,9 @@ fn every_command_explains_its_arguments_and_options() {
         ("--offset", "(default 0)"),
         ("--standalone", ""),
     ];
+    const PHP: OptionDefault = ("--php-version", "(default the newest that Mago knows)");
     let commands: &[(&[&str], &str, &[OptionDefault])] = &[
-        (&["references"], SUBJECT, &PAGE),
+        (&["references"], SUBJECT, &[PAGE[0], PAGE[1], PAGE[2], PHP]),
         (&["dependencies"], SUBJECT, &PAGE),
         (&["origins"], CALLABLE, &PAGE),
         (
@@ -46,11 +47,7 @@ fn every_command_explains_its_arguments_and_options() {
             CALLABLE,
             &[("--arg", ""), PAGE[0], PAGE[1], PAGE[2]],
         ),
-        (
-            &["analyze"],
-            NONE,
-            &[("--php-version", "(default the newest that Mago knows)")],
-        ),
+        (&["analyze"], NONE, &[PHP]),
         (&["rebuild"], NONE, &[]),
         (&["daemon", "stop"], NONE, &[]),
     ];
