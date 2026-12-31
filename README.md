@@ -13,11 +13,15 @@ sha256sum -c symgraph-x86_64-unknown-linux-gnu.sha256 &&
   install -D -m 755 symgraph-x86_64-unknown-linux-gnu ~/.local/bin/symgraph
 ~~~
 
+This executable tells you about new releases and installs them with `symgraph update`. See [Updates](#updates).
+
 For another architecture, an older glibc or a musl system, build in a checkout with the [pinned Rust toolchain](rust-toolchain.toml).
 
 ~~~sh
 cargo build --release --locked
 ~~~
+
+A build from source does not include updates: it has no update check and no `update` command.
 
 Put `symgraph` from the release or from `target/release` on the development container's PATH. Run it from the root of a trusted Symfony application with Composer dependencies installed, PHP CLI available and a writable dev cache. Indexing runs the application's Console commands.
 
