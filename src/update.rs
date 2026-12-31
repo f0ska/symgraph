@@ -26,11 +26,37 @@ pub(crate) fn run() -> Result<(), String> {
     let running = Version::running();
     let message = match install_newer(&Releases::github(DOWNLOAD_TIMEOUT), &installed, running)? {
         Some(version) => format!("symgraph updated from {running} to {version}"),
-        None => format!("symgraph {running} is up to date"),
+        None => up_to_date(running),
     };
     // The outcome stands even when nobody reads the message.
     let _ = writeln!(io::stdout(), "{message}");
     Ok(())
+}
+
+/// Asks for the latest release now and names it if it is newer. Changes nothing, not even the
+/// record of the daily check.
+pub(crate) fn run_requested_check() -> Result<(), String> {
+    let message = compare(&Releases::github(check::TIMEOUT), Version::running())?;
+    crate::print_information(&format!("{message}\n"))
+}
+
+fn compare(releases: &Releases, running: Version) -> Result<String, String> {
+    Ok(match newer(releases, running)? {
+        Some(version) => available(version),
+        None => up_to_date(running),
+    })
+}
+
+fn available(version: Version) -> String {
+    format!("symgraph {version} is available, run symgraph update to install it")
+}
+
+fn up_to_date(running: Version) -> String {
+    format!("symgraph {running} is up to date")
+}
+
+fn newer(releases: &Releases, running: Version) -> Result<Option<Version>, String> {
+    Ok(releases.latest()?.filter(|version| *version > running))
 }
 
 fn install_newer(
@@ -38,7 +64,7 @@ fn install_newer(
     installed: &Path,
     running: Version,
 ) -> Result<Option<Version>, String> {
-    let Some(version) = releases.latest()?.filter(|version| *version > running) else {
+    let Some(version) = newer(releases, running)? else {
         return Ok(None);
     };
     // The executable stays in memory until it is verified, so an interrupted

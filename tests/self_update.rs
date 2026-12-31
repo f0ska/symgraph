@@ -271,7 +271,11 @@ esac
             (&["analyze", "--unknown"][..], "unknown option\n"),
             (
                 &["update", "--diagnostics"],
-                "update does not accept options or operands\n",
+                "update accepts only --check\n",
+            ),
+            (
+                &["update", "--check", "0.1.0"],
+                "update accepts only --check\n",
             ),
         ] {
             let output = sandbox.run(arguments);
@@ -291,26 +295,32 @@ esac
     }
 
     #[test]
-    fn a_failed_update_reports_the_reason() {
+    fn a_failed_update_or_requested_check_reports_the_reason() {
         let sandbox = Sandbox::new("failed");
-        let output = thread::scope(|scope| {
-            let update = scope.spawn(|| {
-                sandbox
-                    .command(&["update"])
-                    .env("SYMGRAPH_NO_UPDATE_CHECK", "1")
-                    .output()
-                    .unwrap()
+        // The daily check is not due, and neither command depends on it.
+        sandbox.write_record(now());
+        let record = sandbox.record();
+        for arguments in [&["update"][..], &["update", "--check"]] {
+            let output = thread::scope(|scope| {
+                let update = scope.spawn(|| {
+                    sandbox
+                        .command(arguments)
+                        .env("SYMGRAPH_NO_UPDATE_CHECK", "1")
+                        .output()
+                        .unwrap()
+                });
+                drop(sandbox.request());
+                update.join().unwrap()
             });
-            drop(sandbox.request());
-            update.join().unwrap()
-        });
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            error.starts_with("cannot find the latest release: "),
-            "{error}"
-        );
-        assert_eq!(error.lines().count(), 1);
+            assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+            assert!(output.stdout.is_empty(), "{arguments:?}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                error.starts_with("cannot find the latest release: "),
+                "{error}"
+            );
+            assert_eq!(error.lines().count(), 1);
+        }
+        assert_eq!(sandbox.record(), record);
     }
 }

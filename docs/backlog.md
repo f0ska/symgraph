@@ -88,7 +88,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
-- [x] **Self-update** — Check daily for a newer GitHub release in the background, name it on stderr and install it with `symgraph update` after a trial run on the system, only in builds with the [`self-update` feature](daemon.md#update-check-and-self-update).
+- [x] **Self-update** — Check daily for a newer GitHub release in the background, name it on stderr and install it with `symgraph update` after a trial run on the system. Ask for a newer release at once with `symgraph update --check`. All of this is only in builds with the [`self-update` feature](daemon.md#update-check-and-self-update).
 - [x] **CI and releases** — Run the lint, Rust and acceptance checks of both builds on every push and pull request, and publish the tested `self-update` executable for x86-64 Linux with its checksum for each version tag.
 
 ## Maintained without further development

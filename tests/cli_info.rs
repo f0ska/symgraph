@@ -102,11 +102,17 @@ fn help_wins_over_the_other_arguments() {
 
 #[cfg(feature = "self-update")]
 #[test]
-fn update_help_states_that_it_takes_nothing() {
+fn update_help_explains_its_only_option() {
     let help = read_info(&["update", "--help"]);
     assert_eq!(help, read_info(&["update", "-h"]));
     let help = String::from_utf8(help).unwrap();
-    assert!(help.starts_with("Usage: symgraph update\n"), "{help}");
-    assert!(help.contains("Arguments: none\nOptions: none\n"), "{help}");
+    assert!(
+        help.starts_with("Usage: symgraph update [--check]\n"),
+        "{help}"
+    );
+    assert!(
+        help.contains("Arguments: none\n\nOptions\n  --check "),
+        "{help}"
+    );
     assert!(help.contains("exit status"), "{help}");
 }

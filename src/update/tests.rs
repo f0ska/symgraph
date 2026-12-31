@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use super::check::{Record, refresh};
-use super::install_newer;
 use super::release::{Releases, Version};
+use super::{compare, install_newer};
 
 const ASSET: &str = concat!("symgraph-", env!("SYMGRAPH_TARGET"));
 
@@ -151,4 +151,21 @@ fn a_check_records_the_latest_release() {
     refresh(&state, &releases("/tag/v1.10.0", &[])).unwrap();
     assert_eq!(Record::read(&state).latest, "1.10.0".parse().ok());
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_requested_check_names_only_a_newer_release() {
+    let running: Version = "1.9.0".parse().unwrap();
+    for (latest, answer) in [
+        ("", "symgraph 1.9.0 is up to date"),
+        ("/tag/v1.9.0", "symgraph 1.9.0 is up to date"),
+        ("/tag/v1.8.10", "symgraph 1.9.0 is up to date"),
+        (
+            "/tag/v1.10.0",
+            "symgraph 1.10.0 is available, run symgraph update to install it",
+        ),
+    ] {
+        let result = compare(&releases(latest, &[]), running);
+        assert_eq!(result.as_deref(), Ok(answer), "{latest}");
+    }
 }

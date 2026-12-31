@@ -89,7 +89,8 @@ For coding agents, run symgraph --skill to print the embedded SKILL.md.
 #[cfg(feature = "self-update")]
 const UPDATES: &str = r#"
 Updates
-  symgraph update        Install the latest release over this executable
+  symgraph update          Install the latest release over this executable
+  symgraph update --check  Ask GitHub now whether a newer release exists, without installing it
 
 At most once a day, a command starts a background check for a newer release on GitHub.
 While one is known, each command names it in one line on stderr.
@@ -164,15 +165,18 @@ Arguments: none
 "#;
 
 #[cfg(feature = "self-update")]
-const UPDATE: &str = r#"Usage: symgraph update
+const UPDATE: &str = r#"Usage: symgraph update [--check]
 
 Install the latest release over this executable.
 Changes nothing when the program is up to date or the update fails.
 
 Arguments: none
-Options: none
+
+Options
+  --check         Only print whether a newer release exists, and install nothing
 
 The exit status is zero when the latest release is installed, and nonzero when the update fails.
+With --check it is zero when GitHub answers, also when a newer release exists.
 "#;
 
 const OPTIONS: &str = "\nOptions\n";

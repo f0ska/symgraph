@@ -310,8 +310,11 @@ fn run(start: Instant) -> Result<(), String> {
             return Ok(());
         }
         [command] if command == "update" => return update::run(),
+        [command, option] if command == "update" && option == "--check" => {
+            return update::run_requested_check();
+        }
         [command, ..] if command == "update" => {
-            return Err("update does not accept options or operands".into());
+            return Err("update accepts only --check".into());
         }
         _ => {}
     }

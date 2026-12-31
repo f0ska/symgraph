@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::available;
 use super::release::{Releases, Version};
 
 pub(crate) const INVOCATION: &str = "--internal-update-check";
@@ -21,7 +22,7 @@ pub(crate) const INVOCATION: &str = "--internal-update-check";
 const DISABLE: &str = "SYMGRAPH_NO_UPDATE_CHECK";
 const RECORD: &str = "update.json";
 const INTERVAL: u64 = 24 * 60 * 60;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Record {
@@ -80,10 +81,7 @@ pub(crate) fn on_launch() {
     };
     let record = Record::read(&directory);
     if let Some(version) = record.latest.filter(|latest| *latest > Version::running()) {
-        let _ = writeln!(
-            io::stderr(),
-            "symgraph {version} is available, run symgraph update to install it"
-        );
+        let _ = writeln!(io::stderr(), "{}", available(version));
     }
     if record.is_due() {
         let _ = Command::new("/proc/self/exe")
