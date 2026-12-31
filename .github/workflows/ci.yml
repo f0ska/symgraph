@@ -78,7 +78,7 @@ jobs:
         shard: [1/4, 2/4, 3/4, 4/4]
     steps:
       - uses: actions/checkout@v7
-      - run: apt-get update && apt-get install -y --no-install-recommends python3
+      - run: apt-get update && apt-get install -y --no-install-recommends git python3
       - uses: actions/download-artifact@v8
         with:
           name: symgraph-${{ matrix.build }}
