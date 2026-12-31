@@ -130,6 +130,7 @@ description: >-
 - Finding whose place is a Console command → the listener has no usable PHP name.
 - A `confirmed` finding contradicts other evidence → check it against the assumptions below.
 - `possible` → read `doubt=` and search the code before acting on the finding.
+- `route_not_loaded` with `doubt=route_method_may_be_overridden` → read the overriding `generate()`, `generateUrl()` or `redirectToRoute()` in the own router or in a descendant of the receiver's class, and find out whether it accepts the name.
 - `event_class_not_constructed` → search for the named class, its descendants and dynamic `new` expressions, including in configuration, deserialization and vendor code.
 - `event_class_not_constructed` and the search finds no construction → report the listener as probably unused.
 - `property_rejects_null` or `getter_rejects_null` → the mapping allows a null that the native type of the property or getter rejects. Find out whether the column can hold null, then correct either the mapping or the PHP type.
@@ -162,7 +163,7 @@ description: >-
 ### What does analyze assume?
 
 - Console reads the same working copy as the local PHP files, in the dev environment.
-- `debug:router` describes the router that every checked call uses.
+- `debug:router` describes the router that every checked call uses. An own router can accept other names, and then the finding is `possible`.
 - The route listing names every alias. Known exception: Symfony omits an alias of an alias.
 - The string that Mago infers for a route name is the name used at runtime.
 - Twig `path` and `url` are the stock functions.
