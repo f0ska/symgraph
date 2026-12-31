@@ -15,12 +15,13 @@ No known defect is open.
 1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
 2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
 3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
-4. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
+4. [ ] **Undecided templates in the report** — Name every undecided template in the text of `analyze`. It now gives their number for each reason and a hint for the first one. In a trial on 2026-12-31, five of six agents that had to clean up templates ran `analyze --diagnostics` and filtered it to see the others.
+5. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
    - A property of an entity that a PHP method passes to a mail template name, 20 templates
    - A route parameter in PHP, 4 templates
    - A parameter of a public PHP method, 3 templates. The calls of a method are never taken as complete. No call that names one of the three templates was found, so they are probably unused.
-5. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
+6. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
 ### Maintain the checks
 
@@ -119,7 +120,7 @@ In trials on a representative application, agents without SymGraph answered 12 o
 
 ### Agent evaluation
 
-- [ ] Extend the [fixture trials](experiment.md#agent-trials) to matched investigations with and without SymGraph on a representative application. Compare answer completeness, unsupported conclusions, tool calls, token use and elapsed time.
+- [ ] Extend the [fixture trials](experiment.md#agent-trials) to matched investigations with and without SymGraph on a representative application. Compare answer completeness, unsupported conclusions, tool calls, token use and elapsed time. The fixture is too small for this: in a trial on 2026-12-31, the agents that used only a text search answered correctly too.
 - [ ] Find out why agents skip the graph queries. In the reviewed sessions, 21 of 74 ran `analyze`, one ran `callers`, and none ran `references`, `dependencies` or `origins`. The applications included large ones with many routes, events and workflows. About 44 assignments to search agents concerned calls or listeners, and none mentioned SymGraph. Check first whether those agents know about the skill.
 
 ### Performance

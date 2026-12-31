@@ -51,7 +51,7 @@ description: >-
 - The first line has the total and the count of each relation. The lines before the first empty line name the next page and the incomplete sources.
 - Occurrence line → `place: source relation target (declaration) [marks]; details; via wrapper at place`. The lines are grouped by relation, calls and registrations first.
 - Finding line → `place: level check/reason in source: subject or message; doubt=…; registration=…`.
-- A place is `path:line`, or a Console command with a JSON pointer into its output.
+- A place is `path:line`, with the line counted from the start of that file, or a Console command with a JSON pointer into its output.
 - Each record is one line that starts with its place → filter the lines with `grep` by path, name, relation or level.
 - `service:`, `event:` and `message:` names in the output → valid subjects for the next query, except an event with `on dispatcher`.
 - Target without a mark → the relationship is established within its source.
