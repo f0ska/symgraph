@@ -5,6 +5,7 @@ use serde::Serialize;
 mod analysis;
 mod query;
 mod route_callers;
+mod service_classes;
 mod template_links;
 mod template_names;
 mod template_uses;
@@ -370,6 +371,7 @@ pub struct Evidence {
     pub occurrences: Vec<Occurrence>,
     pub coverage: Vec<Coverage>,
     pub route_references: Vec<RouteReference>,
+    pub routers: Routers,
     /// The subset of PHP gaps that leave application code unread.
     pub application_gaps: Vec<Gap>,
     /// Inputs outside application PHP that can hide a route reference.

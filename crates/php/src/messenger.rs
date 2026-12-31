@@ -35,7 +35,7 @@ use crate::{
         discarded_arguments_are_safe, metadata_signature, visit_array_values,
     },
     method_references::MethodReferences,
-    resolution::method_overrides,
+    resolution::{exact_construction, method_overrides, possible_descendants},
     syntax::{assignment_statement, instance_call, ordinary_local, statement_value, variable},
     value_origins::parameter_slot,
 };
@@ -142,6 +142,11 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
     }
 
     fn typed(&self, ty: Option<&TUnion>, span: (u32, u32)) -> MessageArgument {
+        self.instances(ty, span, false)
+    }
+
+    /// With `exact`, the value is an instance of a class in `ty` and never of a descendant.
+    fn instances(&self, ty: Option<&TUnion>, span: (u32, u32), exact: bool) -> MessageArgument {
         let mut result = MessageArgument {
             alternatives: Vec::new(),
             uncertain: ty.is_none_or(TUnion::possibly_undefined),
@@ -160,7 +165,12 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                     continue;
                 };
                 result.uncertain |= classes.uncertain;
-                for class in classes.classes {
+                let descendants = (!exact)
+                    .then(|| possible_descendants(self.metadata(), &union))
+                    .into_iter()
+                    .flatten()
+                    .map(|class| class.original_name);
+                for class in classes.classes.into_iter().chain(descendants) {
                     let actual = message_identity(self.metadata(), class.as_ref());
                     let payload = if class.as_ref().eq_ignore_ascii_case(MESSENGER_ENVELOPE) {
                         let parameter = match atomic {
@@ -321,9 +331,10 @@ impl<'a, 'arena> PayloadResolver<'a, 'arena> {
                 stamp_argument: None,
             };
         }
-        let mut value = self.typed(
+        let mut value = self.instances(
             self.types.get(expression),
             expression.span().to_offset_tuple(),
+            exact_construction(expression),
         );
         value.fixed = matches!(expression.unparenthesized(), Expression::Instantiation(_));
         value

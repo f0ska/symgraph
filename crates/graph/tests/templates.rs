@@ -311,6 +311,7 @@ fn report_marks_other_findings_in_a_reported_template() {
         name: Ok("gone".into()),
         source: Identity::new(Kind::File, path),
         locator: twig(path, 3),
+        routers: Default::default(),
     };
     let report = report(Evidence {
         templates: ["used.twig", "unused.twig"].map(template).into(),

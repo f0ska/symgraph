@@ -179,7 +179,7 @@ impl<'a, 'arena> Changes<'a, 'arena> {
     }
 
     /// The methods that a call can reach, or None when Mago does not resolve it.
-    /// An override must keep the reference parameters of its parent.
+    /// An override keeps the reference parameters of its parent, but it can add an optional one.
     fn called_methods(&self, span: Span) -> Option<Vec<&'a FunctionLikeMetadata>> {
         let references = self.methods.at(span.to_offset_tuple());
         if references.is_empty() {
@@ -187,11 +187,22 @@ impl<'a, 'arena> Changes<'a, 'arena> {
         }
         references
             .iter()
-            .map(|reference| {
+            .flat_map(|reference| {
                 let resolved = !reference.uncertain && !reference.magic;
-                resolved
+                let declared = resolved
                     .then(|| self.metadata.get_method_by_id(&reference.method))
-                    .flatten()
+                    .flatten();
+                let name = reference.method.get_method_name();
+                let overrides = self
+                    .metadata
+                    .get_all_descendants(reference.receiver_class.as_ref())
+                    .into_iter()
+                    .filter_map(move |class| {
+                        self.metadata
+                            .get_declaring_method(class.as_ref(), name.as_ref())
+                    })
+                    .map(Some);
+                std::iter::once(declared).chain(overrides)
             })
             .collect()
     }

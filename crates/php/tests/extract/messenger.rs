@@ -723,3 +723,74 @@ namespace Demo {
     sources.sort_unstable();
     assert_eq!(sources, ["Demo\\possible", "Demo\\valid"]);
 }
+
+#[test]
+fn a_message_can_be_an_instance_of_a_concrete_descendant() {
+    let project = Project::new(
+        r#"<?php
+namespace Symfony\Component\Messenger {
+    /** @template-covariant TMessage of object = object */
+    final class Envelope {
+        public function __construct(object $message) {}
+        public static function wrap(object $message): self { return new self($message); }
+    }
+    interface MessageBusInterface {
+        public function dispatch(object $message, array $stamps = []): Envelope;
+    }
+}
+namespace Demo {
+    use Symfony\Component\Messenger\{Envelope, MessageBusInterface};
+    class Job {}
+    abstract class Reviewed extends Job {}
+    final class Paid extends Reviewed {}
+    final class Sender {
+        public function __construct(private readonly MessageBusInterface $bus) {}
+        public function direct(bool $paid, Job|Paid $union, Job $job): void {
+            $message = $paid ? new Paid() : new Job();
+            $this->bus->dispatch($message);
+            $this->bus->dispatch($union);
+            $this->bus->dispatch($job);
+            $this->bus->dispatch(new Envelope($job));
+            $this->bus->dispatch(new Job());
+            $this->bus->dispatch(Envelope::wrap(new Job()));
+        }
+        private function send(object $message): void { $this->bus->dispatch($message); }
+        public function wrapped(Job $job): void {
+            $this->send($job);
+            $this->send(new Job());
+        }
+    }
+}
+"#,
+    );
+    let evidence = extract(&project.0).unwrap();
+    let messages = |source: &str| -> Vec<Vec<_>> {
+        evidence
+            .occurrences
+            .iter()
+            .filter(|item| {
+                item.relation == Relation::DispatchesMessage && item.source.name == source
+            })
+            .map(|item| {
+                item.targets
+                    .iter()
+                    .map(|target| target.identity.name.clone())
+                    .collect()
+            })
+            .collect()
+    };
+    let both = ["Demo\\Job", "Demo\\Paid"].map(String::from).to_vec();
+    let one = vec!["Demo\\Job".to_owned()];
+    assert_eq!(
+        messages("Demo\\Sender::direct"),
+        [
+            both.clone(),
+            both.clone(),
+            both.clone(),
+            both.clone(),
+            one.clone(),
+            one.clone(),
+        ]
+    );
+    assert_eq!(messages("Demo\\Sender::wrapped"), [both, one]);
+}

@@ -141,6 +141,7 @@ pub fn extract(
             .iter()
             .map(|file| locations[&file.id].path.clone())
             .collect(),
+        routers: routes::routers(&metadata),
         ..Evidence::default()
     };
     let scopes = facts::declarations(&metadata, &locations, &mut evidence);

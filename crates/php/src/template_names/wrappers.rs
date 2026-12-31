@@ -28,7 +28,8 @@ use super::{
 };
 use crate::{
     arguments::{CallShape, known_strings, metadata_signature},
-    resolution::{is_private_method, method_overrides},
+    facts::enclosing_class,
+    resolution::{descendant_methods, is_private_method, method_overrides},
 };
 
 /// More calls than this on the way to the values of one name are not followed.
@@ -96,16 +97,23 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
     }
 
     pub(super) fn method_call(&mut self, call: &Call<'arena>) {
-        let object = match call {
+        let (object, selector) = match call {
             Call::Function(_) => return,
-            Call::Method(call) => call.object,
-            Call::NullSafeMethod(call) => call.object,
-            Call::StaticMethod(call) => call.class,
+            Call::Method(call) => (call.object, &call.method),
+            Call::NullSafeMethod(call) => (call.object, &call.method),
+            Call::StaticMethod(call) => (call.class, &call.method),
         };
         let Some(analysis) = self.source.analysis else {
             return;
         };
         let references = analysis.methods.at(call.span().to_offset_tuple());
+        let descendants = descendant_methods(
+            analysis.metadata,
+            analysis.artifacts,
+            (object, selector),
+            enclosing_class(analysis.scopes, call.span()),
+            matches!(call, Call::StaticMethod(_)),
+        );
         // The rule for the calls of the graph.
         let resolved = match references {
             [reference] if !reference.uncertain => Some(reference.method),
@@ -116,6 +124,7 @@ impl<'x, 'arena> Sites<'x, '_, 'arena> {
             // `__call` gets other arguments than those written here.
             .filter(|reference| !reference.magic)
             .flat_map(|reference| targets(analysis.metadata, reference, object))
+            .chain(descendants)
             .filter(|method| is_application(analysis.metadata, method))
             .collect();
         if !targets.is_empty() {

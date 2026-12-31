@@ -21,7 +21,7 @@ use crate::{
         empty_arguments, exact_string, literal, metadata_signature, visit_array_values,
     },
     method_references::MethodReferences,
-    resolution::{function_candidates, method_overrides},
+    resolution::{exact_construction, function_candidates, method_overrides, possible_descendants},
     syntax::{
         assignment_statement, instance_call, ordinary_local, statement_value, this_property,
         variable,
@@ -212,7 +212,7 @@ pub(super) fn dispatch_targets(
     });
     let names = match binding {
         Some((event, name)) if name.as_ref().is_none_or(|name| name.is_null(artifacts)) => event
-            .map(|event| event_classes(&event, editor))
+            .map(|event| event_classes(&event, editor, artifacts, metadata))
             .unwrap_or_default(),
         Some((_, Some(name))) => name.string(artifacts).into_iter().collect(),
         _ => Vec::new(),
@@ -230,8 +230,13 @@ pub(super) fn dispatch_targets(
     )
 }
 
-fn event_classes(value: &ArgumentValue<'_>, editor: &EditorFileData) -> Vec<String> {
-    match value {
+fn event_classes(
+    value: &ArgumentValue<'_>,
+    editor: &EditorFileData,
+    artifacts: &AnalysisArtifacts,
+    metadata: &CodebaseMetadata,
+) -> Vec<String> {
+    let mut classes: Vec<_> = match value {
         ArgumentValue::Syntax(expression) => editor
             .expression_classes
             .iter()
@@ -247,7 +252,17 @@ fn event_classes(value: &ArgumentValue<'_>, editor: &EditorFileData) -> Vec<Stri
             .flat_map(|row| row.classes.into_vec())
             .map(|class| class.to_string())
             .collect(),
+    };
+    if !value.expression().is_some_and(exact_construction)
+        && let Some(ty) = value.ty_when_defined(artifacts)
+    {
+        classes.extend(
+            possible_descendants(metadata, ty)
+                .into_iter()
+                .map(|class| class.original_name.to_string()),
+        );
     }
+    classes
 }
 
 fn dispatch_signature(

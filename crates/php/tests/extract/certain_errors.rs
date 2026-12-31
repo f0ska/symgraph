@@ -342,6 +342,9 @@ namespace Demo;
 class Item { public ?Item $next = null; public function name(): string { return ''; } public function count(): int { return 0; } }
 function find(): ?Item { return null; }
 function change(?Item &$item): void {}
+class Filter { public function run(int $id): void {} }
+class Finder extends Filter { public function run(int $id, ?Item &$found = null): void { $found = new Item(); } }
+class Reader { public function run(int $id): void {} }
 class Api {
     private ?Item $item = null;
     public function after(): void {
@@ -379,6 +382,8 @@ class Api {
     }
     public function referenced(?Item $x): void { $y = &$x; if (!$x) { $x->name(); } }
     public function changed(?Item $x): void { if (!$x) { change($x); $x = null; if (!$x) { $x->name(); } } }
+    public function filled(Filter|Finder $filter, ?Item $x): void { if (!$x) { $filter->run(1, $x); $x->name(); } }
+    public function kept(Reader $reader, ?Item $x): void { if (!$x) { $reader->run(1, $x); $x->name(); } } // throws
     public function captured(?Item $x): void { $run = function () use (&$x) { if (!$x) { $x->name(); } }; }
     public function shared(): void { static $x; if (!$x) { $x->name(); } }
     public function globally(): void { global $x; if ($x === null) { $x->name(); } }
@@ -591,4 +596,26 @@ fn development_php_and_dependency_helpers_only_remove_candidates() {
     assert!(evidence.development_gaps.is_empty());
     assert_eq!(evidence.development_files, 2);
     assert_eq!(evidence.certain_errors.len(), every.len());
+}
+
+#[test]
+fn a_union_of_a_class_and_its_descendant_is_one_receiver() {
+    let source = r"<?php
+namespace Demo;
+class Api { final public function run(string $value): void {} }
+class Middle extends Api {}
+class Special extends Middle {}
+interface Marked {}
+class Other { final public function run(string $value): void {} }
+class Between extends Other {}
+if (rand()) { class Twice extends Between {} } else { class Twice { public function run(): void {} } }
+function merged(Api|Special $api): void { $api->run(); } // throws
+function intersection(Api|(Special&Marked) $api): void { $api->run(); } // throws
+function repeated(Other|Twice $api): void { $api->run(); }
+class Open { public function run(string $value): void {} }
+if (rand()) { trait Compat {} } else { trait Compat { public function run(string $value = ''): void {} } }
+class Composed extends Open { use Compat; }
+function composed(Open|Composed $api): void { $api->run(); }
+";
+    assert_marked(source, &analyzed(&project(source)));
 }

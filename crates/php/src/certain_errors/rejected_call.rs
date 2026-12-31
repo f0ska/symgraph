@@ -27,6 +27,8 @@ use super::{Sites, Verdict};
 pub(super) struct RejectedCall {
     /// The native classes of the receiver. The value is an instance of one of them.
     receivers: Vec<Vec<u8>>,
+    /// Classes of the native type that a receiver covers as its descendants.
+    merged: Vec<Vec<u8>>,
     /// The call runs the method of the named class, never an override.
     exact: bool,
     method: Vec<u8>,
@@ -105,9 +107,22 @@ impl<'arena> Sites<'_, '_, 'arena> {
         }) {
             return None;
         }
-        let receivers: Vec<_> = receiver
-            .classes
-            .iter()
+        // Mago reduces a union of a class and its descendant to the class. The verdict on the
+        // class then covers the descendant.
+        let is_referenced = |class: &[u8]| {
+            references
+                .iter()
+                .any(|reference| is_receiver(class, reference.receiver_class.as_ref()))
+        };
+        let (merged, receivers): (Vec<_>, Vec<_>) = receiver.classes.iter().partition(|parts| {
+            !parts.iter().any(|class| is_referenced(class))
+                && receiver.classes.iter().any(|other| {
+                    matches!(other.as_slice(), [other] if is_referenced(other)
+                        && parts.iter().any(|class| self.metadata.is_instance_of(class, other)))
+                })
+        });
+        let receivers: Vec<_> = receivers
+            .into_iter()
             .map(|parts| {
                 parts.iter().find(|class| {
                     let declaring = self
@@ -141,6 +156,7 @@ impl<'arena> Sites<'_, '_, 'arena> {
         Some(RejectedCall {
             exact: receiver.exact || receivers.iter().all(is_private),
             receivers,
+            merged: merged.into_iter().flatten().cloned().collect(),
             method: method.value.to_vec(),
             positional: arguments.len() - named.len(),
             named,
@@ -338,6 +354,21 @@ impl RejectedCall {
         metadata: &CodebaseMetadata,
         limits: &DeclarationLimits,
     ) -> Verdict {
+        // Another declaration of such a class can have no relation to the receiver.
+        let merged = self
+            .merged
+            .iter()
+            .filter_map(|class| metadata.get_class_like(class))
+            .flat_map(|class| {
+                std::iter::once(&class.name)
+                    .chain(&class.all_parent_classes)
+                    .chain(&class.used_traits)
+            })
+            .map(|class| class.as_ref().to_vec())
+            .collect();
+        if limits.is_repeated(&merged) {
+            return Verdict::Dismissed;
+        }
         let mut unread = false;
         for receiver in &self.receivers {
             match self.receiver_verdict(receiver, metadata, limits) {

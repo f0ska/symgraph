@@ -4,7 +4,7 @@ The CLI links PHP uses, configured service dependencies, event listeners and Mes
 
 ## Execution contract
 
-Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. The [PHP adapter](../crates/php/Cargo.toml) pins Mago 1.68.0. The acceptance fixture uses Symfony 8.2.2. Verify the Console JSON schema against the installed version.
+Run from the application root with installed Composer dependencies, working PHP CLI, a bootable dev kernel and a writable Symfony cache. Use a trusted project with stable inputs for the duration of a run. Record the tested PHP, Symfony, Mago and binary versions. The [PHP adapter](../crates/php/Cargo.toml) pins Mago 1.74.1. The acceptance fixture uses Symfony 8.2.2. Verify the Console JSON schema against the installed version.
 
 The original cold experiment built an in-memory graph for each invocation and discarded it on exit. The [daemon and CLI specification](daemon.md) defines the default daemon execution and the standalone mode for reproducing the original behavior. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
 
@@ -103,6 +103,10 @@ Preserve each edge's producer, resolution and locator. PHP locators contain the 
 
 Use `resolved` for an unambiguous fact within its source, `possible` for justified candidates and `unresolved` for an observed dependency with no target. Retain unresolved observations on their source. Keep candidates grouped by occurrence. A configured listener can be resolved as a registration even when actual delivery is unknown.
 
+The value of a PHP type can be an instance of a descendant. A dispatch therefore also has the concrete named descendants of the inferred event or message class as possible targets, except when its argument is `new` with a written class name, `self` or `parent`. A dispatch of a local variable that holds `new Order()` can still name the descendants of `Order`, although it never sends one. When the class of a receiver does not declare the called method in PHP, the non-private methods of its concrete descendants are candidates. This includes a method that the class only documents with `@method` or handles in `__call`. The same holds for a callable such as `$order->pay(...)`, for a static call on an object, on a `class-string<Order>` or on `static`, and for a method name with a known string value. A static call also has the methods that concrete descendants redeclare as candidates. A call on `static` in a trait does not get these candidates. For an intersection type, a descendant counts only when it is an instance of every part.
+
+Whether a call dispatches an event or a message, or generates a URL, depends on the type of the object that it is called on. Mago reduces a union of a class or interface and its own descendant to the ancestor. When only the descendant is a dispatcher, a bus or a URL generator, as in a union of the PSR and the Symfony `EventDispatcherInterface`, SymGraph does not recognize the dispatch and reports no gap for it. A URL is lost in this way only when the ancestor declares an unrelated method of the same name. Otherwise the call is undecided. An object typed only as the ancestor has the same limit.
+
 A possible PHP call target can carry optional `di_supported: true` when visible dev container constructor wiring supports that candidate. Support applies to private readonly interface properties, including those in readonly classes. A promoted property uses its own parameter slot.
 
 For an explicitly declared property, SymGraph follows a by-value constructor argument through direct assignments such as `$this->dispatcher = $bus;` and copies through locals or already bound plain properties. It scans the initial sequence of known copies and literal assignments to locals and locally declared plain instance properties. Each assignment replaces the previous source of a variable. Plain blocks preserve the sequence. For simple `if` and `else` branches with variable tests, strict comparisons or logical combinations, a source slot must agree across all branches that continue past the condition. Supported parameter defaults include type-compatible literals, magic constants, simple arrays and type-compatible literal constants declared on the same class via `self::`. For integer, string, their nullable forms and unions, each supplied argument across all visible bindings of the class and its configured descendants must have a compatible exported scalar type. This includes every supplied variadic argument. SymGraph accepts exact scalar types (including union arms), null when explicitly allowed, and integers for float. Boolean evidence does not establish a literal true or false type. Unknown positions, service references and conversions that depend on the value prevent explicit property inference for these parameters. Console wiring retains scalar kinds only. Symfony can export integral floats as JSON integers, and reduced PHP serialization precision can round fractional values to integer tokens. Strings shaped like exported enum cases or containing environment placeholders supply unknown evidence because their runtime types may differ from the export. Promoted setter hooks and overridable promoted properties on configured descendants also prevent explicit property inference. Writes with possible setter hooks or potentially effectful scalar conversions end the scan. A conditional throw can use a tracked variable or construct a recognized built-in exception with correctly typed literal positional arguments. Calls to rejection helpers and loose comparisons can run application code and end the scan. It stops at other control flow, calls, overwritten parameters, replacement of previously assigned property values, writes to PHP superglobals, and unsupported statements.
@@ -176,7 +180,7 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The queries after `analyze` answer from its snapshot and so from its target. Every other build, including `rebuild` and `--standalone`, has the default target, and no other command accepts the option. Without a readable Git tree or a usable daemon, `analyze` leaves no snapshot, so a query that it suggests uses the default target.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.74.1, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The queries after `analyze` answer from its snapshot and so from its target. Every other build, including `rebuild` and `--standalone`, has the default target, and no other command accepts the option. Without a readable Git tree or a usable daemon, `analyze` leaves no snapshot, so a query that it suggests uses the default target.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
@@ -235,6 +239,8 @@ The name is the argument bound to the first declared parameter. `route_not_loade
 | `receiver_ambiguous` | The receiver can also be a class with an unrelated method. |
 | `route_method_overridden` | The declared target overrides one of these methods. |
 
+An own router can accept names that `debug:router` does not list. A finding is therefore `possible` with the doubt `route_method_may_be_overridden` when such a router can run. Otherwise it is `confirmed`. The container decides which router runs: for an interface, the class of its service, for a controller helper, the services `router` and `RouterInterface`, and for Twig, the service `router`. An own router that no such service uses changes nothing. If the container does not show the class, any own router in the PHP that was read makes the finding `possible`. When the type of the receiver is a class, a descendant that overrides the method makes it `possible`. A call that gets its router from elsewhere is judged by the same service.
+
 #### Twig templates
 
 Template roots are the `loader_paths` of one more export. It runs only when the container has the service `twig.command.debug`. Without that service there are no Twig references.
@@ -287,7 +293,7 @@ The event class of a listener is the native class type of the first parameter of
 
 The check covers registrations on the default and every exported additional dispatcher whose callable has a usable name and is declared in application PHP, directly or through inheritance. The event class must be declared in application PHP too, so listeners of vendor event classes are skipped.
 
-`event_class_not_constructed` reports an event class when application PHP constructs neither the class nor a descendant. A constructed class is one that Mago infers for a `new` expression. An anonymous class counts through its parents and interfaces. Every finding is `possible` with the doubt `construction_not_visible`, because construction can happen where the check does not look.
+`event_class_not_constructed` reports an event class when application PHP constructs neither the class nor a descendant. A constructed class is one that Mago infers for a `new` expression. When the class name is an expression without a known value, as in `new $class()` with a `class-string<Order>`, the concrete descendants of the inferred class count too. An anonymous class counts through its parents and interfaces. Every finding is `possible` with the doubt `construction_not_visible`, because construction can happen where the check does not look.
 
 - `new` with a class name that Mago cannot infer
 - `new static` that creates a subclass
@@ -426,7 +432,7 @@ Parameters, getters and properties in PHP are followed to the code that gives th
 
 | Part | Known values |
 |---|---|
-| Parameter of a method or constructor | The arguments of the calls that Mago resolves to the method or to one that it overrides, and of `new` with a written class name, `self`, `static` or `parent`. A call that omits the argument gives the default value. A call that runs `__call` or `__callStatic` instead gives no value. |
+| Parameter of a method or constructor | The arguments of the calls that have the method as a declared or [possible](#joining-facts) target, and of `new` with a written class name, `self`, `static` or `parent`. A call that omits the argument gives the default value. A call that runs `__call` or `__callStatic` instead gives no value. |
 | `$object->getter()` without parameters | The `return` values of the method that the class of the object runs |
 | `$object->property` | The default value, the promoted constructor parameter and every value that a plain `=` writes. A static property and a property with a hook have none. |
 
@@ -516,7 +522,7 @@ These assumptions apply to every check.
 
 The route check also relies on the following assumptions.
 
-- `debug:router` describes the router that every checked call uses.
+- `debug:router` describes the router that every checked call uses, unless an [own router](#routes) can run.
 - The route listing names every alias. Symfony omits an alias whose target is another alias.
 - The string that Mago infers for a route name argument is the name used at runtime.
 - Twig `path` and `url` are the stock functions.

@@ -156,14 +156,22 @@ impl<'arena> ArgumentValue<'arena> {
         }
     }
 
+    /// The type of the value, unless the variable that holds it can be undefined.
     pub(super) fn ty<'a>(&'a self, artifacts: &'a AnalysisArtifacts) -> Option<&'a TUnion> {
+        self.ty_when_defined(artifacts)
+            .filter(|ty| !ty.possibly_undefined())
+    }
+
+    pub(super) fn ty_when_defined<'a>(
+        &'a self,
+        artifacts: &'a AnalysisArtifacts,
+    ) -> Option<&'a TUnion> {
         match self {
             Self::Syntax(expression) => artifacts
                 .get_expression_type(*expression)
                 .or_else(|| artifacts.get_expression_type(expression.unparenthesized())),
             Self::Inferred(_, ty) => Some(ty),
         }
-        .filter(|ty| !ty.possibly_undefined())
     }
 
     pub(super) fn string(&self, artifacts: &AnalysisArtifacts) -> Option<String> {

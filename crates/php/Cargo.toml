@@ -7,19 +7,19 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 serde_json = "1"
 symgraph-graph = { path = "../graph" }
-mago-allocator = "=1.68.0"
-mago-analyzer = "=1.68.0"
-mago-codex = "=1.68.0"
-mago-database = "=1.68.0"
-mago-linter = "=1.68.0"
-mago-names = "=1.68.0"
-mago-php-version = "=1.68.0"
-mago-span = "=1.68.0"
-mago-syntax = "=1.68.0"
-mago-prelude = { version = "=1.68.0", features = ["serde"] }
+mago-allocator = "=1.74.1"
+mago-analyzer = "=1.74.1"
+mago-codex = "=1.74.1"
+mago-database = "=1.74.1"
+mago-linter = "=1.74.1"
+mago-names = "=1.74.1"
+mago-php-version = "=1.74.1"
+mago-span = "=1.74.1"
+mago-syntax = "=1.74.1"
+mago-prelude = { version = "=1.74.1", features = ["serde"] }
 
 [build-dependencies]
-mago-prelude = { version = "=1.68.0", features = ["build"] }
+mago-prelude = { version = "=1.74.1", features = ["build"] }
 
 [lib]
 path = "src/lib.rs"

@@ -68,10 +68,11 @@ class ParentRunner implements Runner {
 }
 class ChildRunner extends ParentRunner {}
 class GrandchildRunner extends ChildRunner {}
+class SiblingRunner extends ParentRunner {}
 class OverrideRunner extends ParentRunner { public function run(?string $value = null, ?string $detail = null): void {} }
 class OtherRunner implements Runner { public function run(?string $value = null, ?string $detail = null): void {} }
 function helper(string $value, ?string $detail = null): void {}
-function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open, ChildRunner|GrandchildRunner $shared): void {
+function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selector, ParentRunner $open, ChildRunner|SiblingRunner $shared, ChildRunner|GrandchildRunner $merged): void {
     $runner->run($selector, "first\n");
     $runner->run(value: "named");
     $runner->run(...);
@@ -85,6 +86,7 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     (new ParentRunner())?->run("");
     $open->run();
     $shared->run();
+    $merged->run();
 }
 "#;
     let project = Project::new(source);
@@ -127,6 +129,15 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
             ),
             (
                 "Demo\\OverrideRunner::staticRun",
+                "Demo\\ParentRunner::staticRun"
+            ),
+            (
+                "Demo\\SiblingRunner::__invoke",
+                "Demo\\ParentRunner::__invoke"
+            ),
+            ("Demo\\SiblingRunner::run", "Demo\\ParentRunner::run"),
+            (
+                "Demo\\SiblingRunner::staticRun",
                 "Demo\\ParentRunner::staticRun"
             ),
         ]
@@ -172,7 +183,8 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
             "(new ParentRunner())->run()",
             r#"(new ParentRunner())?->run("")"#,
             "$open->run()",
-            "$shared->run()"
+            "$shared->run()",
+            "$merged->run()"
         ]
     );
     for (index, expected) in [
@@ -220,6 +232,10 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
     assert_eq!(shared_declaration.identity.name, "Demo\\ParentRunner::run");
     assert_eq!(shared_declaration.role, Some(Role::Declared));
     assert_eq!(shared_declaration.resolution, Resolution::Possible);
+    // A union of a class and its child is the class.
+    assert_eq!(calls[11].targets.len(), 1);
+    assert_eq!(calls[11].targets[0].identity, shared_declaration.identity);
+    assert_eq!(calls[11].targets[0].resolution, Resolution::Resolved);
     assert_eq!(
         calls[3].targets[0].identity.name,
         "Demo\\ParentRunner::staticRun"
@@ -239,6 +255,141 @@ function useRunner(Runner $runner, ChildRunner|OtherRunner $union, string $selec
             .any(|target| target.identity.name == "Demo\\OverrideRunner::run"
                 && target.role == Some(Role::Candidate)
                 && target.resolution == Resolution::Possible)
+    );
+}
+
+#[test]
+fn calls_reach_methods_that_only_descendants_declare() {
+    let source = r#"<?php
+namespace Demo;
+interface User { public function name(): string; }
+abstract class Base implements User {
+    public function name(): string { return ''; }
+    abstract public function plan(): void;
+    public function run(): void { $this->own(); }
+}
+class Real extends Base {
+    public function plan(): void {}
+    public function id(): int { return 1; }
+    private function secret(): void {}
+    protected function own(): void {}
+}
+final class Heir extends Real {}
+class Magic { public function __call(string $name, array $arguments): mixed { return null; } }
+class Known extends Magic { public function id(): int { return 1; } }
+class Plain {}
+class Rich extends Plain { public function id(): int { return 1; } public static function make(): void {} }
+/** @method int id() */
+interface Documented {}
+class Implemented implements Documented { public function id(): int { return 1; } }
+/** @method int documented() */
+class Undeclared extends Plain {}
+function calls(User $user, User|Real $union, Magic $magic, Plain|Real $mixed, Documented $documented, Plain $plain): void {
+    $user->id();
+    $user->ID();
+    $union->id();
+    $mixed->id();
+    $user->secret();
+    $user->missing();
+    $magic->id();
+    (new Plain())->id();
+    $documented->id();
+    $plain->documented();
+    $plain::make();
+    Plain::make();
+    $plain->id(...);
+    $plain::make(...);
+}
+class Order {
+    public function run(): void {}
+    public static function make(): void {}
+    public static function create(): void { static::build(); static::make(); self::make(); }
+}
+class Paid extends Order {
+    public function run(): void {}
+    public static function make(): void {}
+    protected static function build(): void {}
+}
+interface Member {}
+interface HasId { public function id(): int; }
+class Other implements Member { public function id(): int { return 2; } public function code(): int { return 2; } }
+class Both implements Member, HasId { public function id(): int { return 3; } public function code(): int { return 3; } }
+/** @param class-string<Order> $name */
+function forms(Order|Paid $order, Member&HasId $both, Plain|Rich $rich, string $name): void {
+    $order->run();
+    $order->run(...);
+    $order::make();
+    $order::make(...);
+    $name::make();
+    $both->id();
+    $both->code();
+    $method = 'id';
+    $rich->$method();
+    $rich->{'id'}();
+}
+"#;
+    let project = Project::new(source);
+    let evidence = extract(&project.0).unwrap();
+    let calls: Vec<Vec<_>> = evidence
+        .occurrences
+        .iter()
+        .filter(|item| {
+            let Locator::Php { start, end, .. } = item.locator else {
+                panic!("PHP locator required")
+            };
+            item.relation == Relation::Calls
+                || source[start as usize..end as usize].ends_with("(...)")
+        })
+        .map(|item| {
+            item.targets
+                .iter()
+                .map(|target| {
+                    (
+                        target.identity.name.as_str(),
+                        target.resolution,
+                        target.role.unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let candidate = |name| (name, Resolution::Possible, Role::Candidate);
+    let resolved = |name| (name, Resolution::Resolved, Role::Declared);
+    let make = vec![resolved("Demo\\Order::make"), candidate("Demo\\Paid::make")];
+    assert_eq!(
+        calls,
+        [
+            vec![candidate("Demo\\Real::own")],
+            vec![candidate("Demo\\Real::id")],
+            vec![candidate("Demo\\Real::id")],
+            vec![candidate("Demo\\Real::id")],
+            vec![
+                ("Demo\\Real::id", Resolution::Possible, Role::Declared),
+                candidate("Demo\\Rich::id"),
+            ],
+            vec![],
+            vec![],
+            vec![candidate("Demo\\Known::id")],
+            vec![],
+            vec![candidate("Demo\\Implemented::id")],
+            vec![],
+            vec![candidate("Demo\\Rich::make")],
+            vec![],
+            vec![candidate("Demo\\Rich::id")],
+            vec![candidate("Demo\\Rich::make")],
+            vec![candidate("Demo\\Paid::build")],
+            make.clone(),
+            vec![resolved("Demo\\Order::make")],
+            vec![resolved("Demo\\Order::run"), candidate("Demo\\Paid::run")],
+            vec![resolved("Demo\\Order::run"), candidate("Demo\\Paid::run")],
+            make.clone(),
+            make.clone(),
+            make,
+            vec![candidate("Demo\\Both::id"), resolved("Demo\\HasId::id")],
+            vec![candidate("Demo\\Both::code")],
+            vec![candidate("Demo\\Rich::id")],
+            vec![candidate("Demo\\Rich::id")],
+        ]
     );
 }
 

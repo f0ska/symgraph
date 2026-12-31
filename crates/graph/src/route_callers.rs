@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     Evidence, Identity, Kind, LoadedRoute, NameCallers, Relation, Resolution,
     query::{Key, key},
+    service_classes::ServiceClasses,
 };
 
 pub(crate) struct RouteCallers<'a> {
@@ -103,10 +104,7 @@ struct Controllers<'a> {
     methods: BTreeMap<Key, &'a Identity>,
     /// The declaration of each inherited method.
     inherited: BTreeMap<Key, Key>,
-    /// The target of each alias.
-    aliases: BTreeMap<&'a str, &'a str>,
-    /// The class of each other service, when the container shows it.
-    services: BTreeMap<&'a str, Option<&'a str>>,
+    services: ServiceClasses<'a>,
 }
 
 impl<'a> Controllers<'a> {
@@ -114,8 +112,7 @@ impl<'a> Controllers<'a> {
         let mut found = Self {
             methods: BTreeMap::new(),
             inherited: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            services: BTreeMap::new(),
+            services: ServiceClasses::of(evidence),
         };
         for source in evidence {
             for declaration in &source.declarations {
@@ -128,20 +125,6 @@ impl<'a> Controllers<'a> {
                 let receiver = key(&method.receiver);
                 found.inherited.insert(receiver, key(&method.declaration));
             }
-            for occurrence in &source.occurrences {
-                let service = occurrence.source.name.as_str();
-                let target = occurrence.targets.first();
-                let target = target.map(|target| target.identity.name.as_str());
-                match (occurrence.relation, target) {
-                    (Relation::Aliases, Some(target)) => {
-                        found.aliases.insert(service, target);
-                    }
-                    (Relation::InstanceOf, class) => {
-                        found.services.insert(service, class);
-                    }
-                    _ => {}
-                }
-            }
         }
         found
     }
@@ -152,15 +135,9 @@ impl<'a> Controllers<'a> {
         let (owner, method) = controller
             .split_once("::")
             .unwrap_or((controller, "__invoke"));
-        let mut service = owner;
-        let mut followed = BTreeSet::new();
-        while let Some(target) = self.aliases.get(service)
-            && followed.insert(service)
-        {
-            service = target;
-        }
-        let class = match self.services.get(service) {
-            Some(class) => (*class)?,
+        let service = self.services.target(owner);
+        let class = match self.services.class(service) {
+            Some(class) => class?,
             None => service,
         };
         let method = key(&Identity::new(Kind::Method, format!("{class}::{method}")));

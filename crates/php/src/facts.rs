@@ -23,7 +23,10 @@ use crate::{
     event_origins::{self, EventOrigins},
     messenger::MessengerOrigins,
     method_references::MethodReferences,
-    resolution::{function_candidates, is_private_method, method_overrides},
+    resolution::{
+        descendant_methods, function_candidates, is_private_method, method_overrides,
+        possible_descendants,
+    },
     routes::route_name,
 };
 
@@ -260,6 +263,22 @@ pub(crate) fn enclosing(
         )
 }
 
+/// The class whose code is at `span`.
+pub(crate) fn enclosing_class(scopes: &[(Span, Span, Identity)], span: Span) -> Option<&str> {
+    scopes
+        .iter()
+        .filter(|(scope, _, _)| {
+            scope.start.offset <= span.start.offset && span.end.offset <= scope.end.offset
+        })
+        .filter_map(|(scope, _, identity)| match identity.kind {
+            Kind::Class => Some((scope, identity.name.as_str())),
+            Kind::Method => Some((scope, identity.name.rsplit_once("::")?.0)),
+            _ => None,
+        })
+        .min_by_key(|(scope, _)| scope.length())
+        .map(|(_, class)| class)
+}
+
 pub(crate) fn mago_issue(
     location: &SourceLocation,
     scopes: &[(Span, Span, Identity)],
@@ -314,11 +333,24 @@ impl FileFacts<'_, '_> {
         });
     }
 
-    /// Records the classes that Mago infers for a `new` expression.
-    fn construction(&mut self, expression: &impl HasSpan, artifacts: &AnalysisArtifacts) {
+    /// Records the classes that Mago infers for a `new` expression. With a `dynamic` class name,
+    /// the object can also be an instance of a descendant.
+    fn construction(
+        &mut self,
+        expression: &impl HasSpan,
+        dynamic: bool,
+        artifacts: &AnalysisArtifacts,
+    ) {
         let classes = artifacts
             .get_expression_type(expression)
             .and_then(|ty| ExpressionClasses::from_union(expression.span().to_offset_tuple(), ty));
+        if dynamic && let Some(ty) = artifacts.get_expression_type(expression) {
+            self.evidence.constructed_classes.extend(
+                possible_descendants(self.metadata, ty)
+                    .into_iter()
+                    .map(|class| Identity::new(Kind::Class, class.original_name.to_string())),
+            );
+        }
         for class in classes.iter().flat_map(|row| &row.classes) {
             self.evidence.constructed_classes.insert(
                 class_identity(self.metadata, class.as_ref())
@@ -385,12 +417,14 @@ impl FileFacts<'_, '_> {
         &mut self,
         span: Span,
         relation: Relation,
-        instance_call: Option<(&Expression<'_>, &ArgumentList<'_>, &AnalysisArtifacts)>,
+        (object, selector, is_static): (&Expression<'_>, &ClassLikeMemberSelector<'_>, bool),
+        instance_call: Option<&ArgumentList<'_>>,
+        artifacts: &AnalysisArtifacts,
     ) -> BTreeSet<Identity> {
         let references = self.methods.at(span.to_offset_tuple());
         let ambiguity = references.len() > 1;
         let mut targets = Vec::new();
-        let has_private_binding = instance_call.is_some()
+        let has_private_binding = !is_static
             && references
                 .iter()
                 .any(|reference| is_private_method(self.metadata, &reference.method));
@@ -409,7 +443,7 @@ impl FileFacts<'_, '_> {
                 role: Some(Role::Declared),
                 di_supported: false,
             });
-            if let Some((object, _, _)) = instance_call {
+            if !is_static {
                 let private_binding =
                     has_private_binding && is_private_method(self.metadata, &reference.method);
                 for method in method_overrides(self.metadata, reference, object) {
@@ -428,6 +462,21 @@ impl FileFacts<'_, '_> {
                 }
             }
         }
+        let descendants = descendant_methods(
+            self.metadata,
+            artifacts,
+            (object, selector),
+            enclosing_class(self.scopes, span),
+            is_static,
+        );
+        for method in descendants {
+            targets.push(Target {
+                identity: method_identity(self.metadata, method),
+                resolution: Resolution::Possible,
+                role: Some(Role::Candidate),
+                di_supported: false,
+            });
+        }
         self.record(
             relation,
             span.to_offset_tuple(),
@@ -435,7 +484,7 @@ impl FileFacts<'_, '_> {
             Some(Kind::Method),
             None,
         );
-        if let Some((object, args, artifacts)) = instance_call {
+        if let Some(args) = instance_call {
             if let Some(targets) = event_origins::dispatch_targets(
                 args,
                 self.version,
@@ -514,14 +563,24 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             Call::Method(inner) => self.method(
                 call.span(),
                 Relation::Calls,
-                Some((inner.object, &inner.argument_list, artifacts)),
+                (inner.object, &inner.method, false),
+                Some(&inner.argument_list),
+                artifacts,
             ),
             Call::NullSafeMethod(inner) => self.method(
                 call.span(),
                 Relation::Calls,
-                Some((inner.object, &inner.argument_list, artifacts)),
+                (inner.object, &inner.method, false),
+                Some(&inner.argument_list),
+                artifacts,
             ),
-            Call::StaticMethod(_) => self.method(call.span(), Relation::Calls, None),
+            Call::StaticMethod(inner) => self.method(
+                call.span(),
+                Relation::Calls,
+                (inner.class, &inner.method, true),
+                None,
+                artifacts,
+            ),
         };
         self.messenger.record_call(
             self.location,
@@ -530,7 +589,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
             (artifacts, self.names, self.metadata, self.methods),
             excluded_overrides,
         );
-        if let Some(name) = route_name(
+        if let Some((name, routers)) = route_name(
             call,
             self.version,
             (artifacts, self.names, self.metadata, self.methods),
@@ -540,6 +599,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
                 name,
                 source: self.enclosing(span.start.offset, span.end.offset),
                 locator: self.location.span_locator(span),
+                routers,
             });
         }
         let (positional, shape) = call_strings(call, self.version, artifacts);
@@ -594,16 +654,23 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
     fn walk_in_partial_application(
         &mut self,
         expression: &'ast PartialApplication<'arena>,
-        _: &mut &AnalysisArtifacts,
+        artifacts: &mut &AnalysisArtifacts,
     ) {
-        match expression {
+        let receiver = match expression {
             PartialApplication::Function(function) => {
-                self.function(function.function, function.span(), Relation::References)
+                self.function(function.function, function.span(), Relation::References);
+                return;
             }
-            _ => {
-                self.method(expression.span(), Relation::References, None);
-            }
-        }
+            PartialApplication::Method(method) => (method.object, &method.method, false),
+            PartialApplication::StaticMethod(method) => (method.class, &method.method, true),
+        };
+        self.method(
+            expression.span(),
+            Relation::References,
+            receiver,
+            None,
+            artifacts,
+        );
     }
 
     fn walk_in_extends(&mut self, extends: &'ast Extends<'arena>, _: &mut &AnalysisArtifacts) {
@@ -633,7 +700,28 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
         instantiation: &'ast Instantiation<'arena>,
         artifacts: &mut &AnalysisArtifacts,
     ) {
-        self.construction(instantiation, artifacts);
+        // Literal class names tell the constructed classes exactly.
+        let names = artifacts.get_expression_type(instantiation.class.unparenthesized());
+        let literals: Option<Vec<_>> = names.and_then(|ty| {
+            ty.types
+                .iter()
+                .map(|atomic| {
+                    let class = atomic.get_class_string_value();
+                    class
+                        .map(|class| class.as_ref().to_vec())
+                        .or_else(|| atomic.get_literal_string_value().map(<[u8]>::to_vec))
+                })
+                .collect()
+        });
+        self.construction(
+            instantiation,
+            names.is_some() && literals.is_none(),
+            artifacts,
+        );
+        let literals = literals.into_iter().flatten();
+        self.evidence
+            .constructed_classes
+            .extend(literals.filter_map(|name| class_identity(self.metadata, &name)));
         if let Expression::Identifier(name) = instantiation.class {
             self.named_class(name, Relation::References);
         }
@@ -644,6 +732,6 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, &AnalysisArtifacts> for FileFacts<'_,
         class: &'ast AnonymousClass<'arena>,
         artifacts: &mut &AnalysisArtifacts,
     ) {
-        self.construction(class, artifacts);
+        self.construction(class, false, artifacts);
     }
 }

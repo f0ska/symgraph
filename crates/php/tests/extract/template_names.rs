@@ -429,6 +429,13 @@ fn wrapper_methods_take_the_values_of_their_calls() {
              function run(Page $page): void { $page->missing('x', []); $page->__call('one', []); }".into(),
             one_name,
         ),
+        // A method that only a descendant of the receiver's class declares.
+        (
+            "class Page {}
+             class Shop extends Page { public function page(string $x): string { return 'p/' . $x . '.html.twig'; } }
+             function run(Page|Shop $page): void { $page->page('one'); }".into(),
+            one_name,
+        ),
         // A call that uses the parameter of its own method again.
         (
             "class Page {

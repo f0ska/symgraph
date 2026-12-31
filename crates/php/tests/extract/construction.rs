@@ -10,6 +10,12 @@ use Acme\VendorEvent;
 interface Shipped {}
 class Created {}
 class Cancelled {}
+class CancelledLate extends Cancelled {}
+class ArchivedLate extends Archived {}
+abstract class ArchivedPartly extends Archived {}
+class Refunded {}
+class RefundedLate extends Refunded {}
+class RefundedLater extends Refunded {}
 class Archived {}
 class Imported {}
 class Renamed {
@@ -40,6 +46,8 @@ function build(string $dynamic, string $known, bool $flag): void {
     $name = Cancelled::class;
     new $name();
     new $known();
+    $either = $flag ? Refunded::class : RefundedLate::class;
+    new $either();
     new $dynamic();
     Imported::class;
     new class($flag) implements Shipped { public function __construct(bool $flag) {} };
@@ -82,8 +90,11 @@ class VendorListener { public function on(VendorEvent $event): void { new \\Demo
         [
             "Acme\\VendorEvent",
             "Demo\\Archived",
+            "Demo\\ArchivedLate",
             "Demo\\Cancelled",
             "Demo\\Moved",
+            "Demo\\Refunded",
+            "Demo\\RefundedLate",
             "Demo\\Renamed",
         ]
         .map(|name| Identity::new(Kind::Class, name))

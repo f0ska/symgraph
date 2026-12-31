@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure, Suggestion};
+use crate::{
+    ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure, Suggestion, query::key,
+    service_classes::ServiceClasses,
+};
 
 pub use entities::{MappedProperty, NullRejection};
 pub use workflows::Workflow;
@@ -27,6 +30,25 @@ pub struct RouteReference {
     pub name: Result<String, &'static str>,
     pub source: Identity,
     pub locator: Locator,
+    /// Where the call gets its router. Empty when only a method of Symfony can run.
+    pub routers: BTreeSet<RouterSource>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RouterSource {
+    /// The service with this ID.
+    Service(String),
+    /// An object whose class can override the called method.
+    Descendant,
+}
+
+/// The classes that generate URLs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Routers {
+    /// The classes that run the method of Symfony.
+    pub stock: BTreeSet<Identity>,
+    /// Whether another class has its own method.
+    pub has_own: bool,
 }
 
 /// One issue that Mago reports. Equal issues are one finding, so the order of the fields is the
@@ -240,6 +262,22 @@ fn check_routes(
             .flat_map(|source| &source.route_gaps)
             .map(unread_input),
     );
+    let services = ServiceClasses::of(evidence);
+    let has_own = evidence.iter().any(|source| source.routers.has_own);
+    let stock: BTreeSet<_> = evidence
+        .iter()
+        .flat_map(|source| &source.routers.stock)
+        .map(key)
+        .collect();
+    let is_stock = |router: &RouterSource| match router {
+        RouterSource::Descendant => false,
+        RouterSource::Service(service) => match services.class(services.target(service)) {
+            Some(Some(class)) => {
+                stock.is_empty() || stock.contains(&key(&Identity::new(Kind::Class, class)))
+            }
+            _ => !has_own,
+        },
+    };
     let mut examined = 0;
     let mut findings = Vec::new();
     for reference in evidence.iter().flat_map(|source| &source.route_references) {
@@ -253,11 +291,16 @@ fn check_routes(
             (Ok(name), Some(routes)) => {
                 examined += 1;
                 if !routes.contains(name) {
+                    let (level, doubt) = if reference.routers.iter().all(is_stock) {
+                        (Level::Confirmed, None)
+                    } else {
+                        (Level::Possible, Some("route_method_may_be_overridden"))
+                    };
                     findings.push(Finding {
                         check: CHECK,
                         reason: "route_not_loaded",
-                        level: Level::Confirmed,
-                        doubt: None,
+                        level,
+                        doubt,
                         message: None,
                         subject: Some(Identity::new(Kind::Route, name)),
                         source: Some(reference.source.clone()),

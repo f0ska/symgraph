@@ -15,6 +15,7 @@ fn reference(line: u32, name: Result<&str, &'static str>) -> RouteReference {
         name: name.map(str::to_owned),
         source: Identity::new(Kind::Method, "Example::run"),
         locator: site(line),
+        routers: Default::default(),
     }
 }
 
@@ -54,6 +55,7 @@ fn evidence() -> [Evidence; 2] {
                 path: "templates/a.html.twig".into(),
                 line: 1,
             },
+            routers: Default::default(),
         }],
         route_gaps: vec![Gap {
             reason: "twig_export_unavailable",
@@ -247,6 +249,82 @@ fn report_separates_findings_from_undecided_entries() {
             "undecided_templates": [],
         })
     );
+}
+
+#[test]
+fn the_router_of_the_container_decides_whether_a_missing_route_is_certain() {
+    let class = |name: &str| Identity::new(Kind::Class, name);
+    let service = |name: &str| Identity::new(Kind::Service, name);
+    let link = |source: Identity, relation: Relation, target: Option<Identity>| Occurrence {
+        relation,
+        targets: target
+            .into_iter()
+            .map(|identity| Target {
+                identity,
+                resolution: Resolution::Resolved,
+                role: None,
+                di_supported: false,
+            })
+            .collect(),
+        source,
+        locator: console("/router"),
+        producer: Producer::Container,
+        details: Details::default(),
+        call_arguments: Vec::new(),
+    };
+    let certain = (Level::Confirmed, None);
+    let possible = (Level::Possible, Some("route_method_may_be_overridden"));
+    let service_of = |name: &str| RouterSource::Service(name.to_owned());
+    let stock = Some(Some("Stock\\Router"));
+    let own = Some(Some("App\\Prefixed"));
+    for (source, router, has_own, expected) in [
+        (service_of("RouterInterface"), stock, true, certain),
+        (service_of("RouterInterface"), own, true, possible),
+        (service_of("router"), own, true, possible),
+        (service_of("router"), Some(None), true, possible),
+        (service_of("router"), None, true, possible),
+        (service_of("router"), None, false, certain),
+        (RouterSource::Descendant, stock, true, possible),
+    ] {
+        let evidence = Evidence {
+            route_references: vec![RouteReference {
+                routers: [source].into(),
+                ..reference(1, Ok("missing"))
+            }],
+            routers: Routers {
+                stock: [class("Stock\\Router")].into(),
+                has_own,
+            },
+            occurrences: router
+                .into_iter()
+                .flat_map(|name| {
+                    [
+                        link(
+                            service("RouterInterface"),
+                            Relation::Aliases,
+                            Some(service("router")),
+                        ),
+                        link(
+                            service("router"),
+                            Relation::Aliases,
+                            Some(service("router.default")),
+                        ),
+                        link(
+                            service("router.default"),
+                            Relation::InstanceOf,
+                            name.map(class),
+                        ),
+                    ]
+                })
+                .collect(),
+            ..Evidence::default()
+        };
+        let report = analyze(&[evidence], Ok(["home".to_owned()].into()), "8.6.0".into());
+        let [finding] = report.findings.as_slice() else {
+            panic!("one finding expected")
+        };
+        assert_eq!((finding.level, finding.doubt), expected, "{router:?}");
+    }
 }
 
 #[test]

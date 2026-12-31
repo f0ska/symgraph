@@ -1,6 +1,6 @@
 use super::{Project, extract};
 use std::fs;
-use symgraph_graph::Locator;
+use symgraph_graph::{Locator, RouterSource};
 
 const STOCK: &str = r#"<?php
 namespace Symfony\Component\Routing\Generator {
@@ -26,6 +26,45 @@ namespace Symfony\Bundle\FrameworkBundle\Controller {
 }
 "#;
 
+fn with_stock(source: &str) -> Project {
+    let project = Project::new(source);
+    fs::write(project.0.join("src/stock.php"), STOCK).unwrap();
+    project
+}
+
+/// The code of each route reference with its name and the callable around it.
+fn references<'a>(
+    source: &'a str,
+    project: &Project,
+) -> Vec<(&'a str, Result<String, &'static str>, String)> {
+    let evidence = extract(&project.0).unwrap();
+    let mut references: Vec<_> = evidence
+        .route_references
+        .iter()
+        .filter_map(|reference| {
+            let Locator::Php {
+                path, start, end, ..
+            } = &reference.locator
+            else {
+                panic!("PHP locator required")
+            };
+            (path == "src/app.php").then(|| {
+                (
+                    *start,
+                    &source[*start as usize..*end as usize],
+                    reference.name.clone(),
+                    reference.source.name.clone(),
+                )
+            })
+        })
+        .collect();
+    references.sort();
+    references
+        .into_iter()
+        .map(|(_, text, name, source)| (text, name, source))
+        .collect()
+}
+
 #[test]
 fn route_references_need_a_stock_target_and_one_known_name() {
     let source = r#"<?php
@@ -36,9 +75,6 @@ use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
 const GLOBAL_ROUTE = 'global';
 final class Routes { const SHOW = 'const'; }
 class Report { public function generate(string $name): string { return $name; } }
-class Prefixed extends Router {
-    public function generate(string $name, array $parameters = [], int $referenceType = 1): string { return parent::generate('parent', $parameters); }
-}
 trait Links { public function generateUrl(string $route, array $parameters = [], int $referenceType = 1): string { return $route; } }
 class WithLinks extends AbstractController { use Links; }
 class Plain extends AbstractController {
@@ -59,7 +95,7 @@ class Plain extends AbstractController {
 }
 function drive(
     UrlGeneratorInterface $generator, RouterInterface $router, ?RouterInterface $nullable, ControllerHelper $helper,
-    Report $report, Prefixed $prefixed, WithLinks $links, Report|Router $either, RouterInterface|ControllerHelper $both,
+    Report $report, WithLinks $links, Report|Router $either, RouterInterface|ControllerHelper $both,
     $unknown, array $arguments, object $object,
 ): void {
     $generator->generate('interface');
@@ -71,7 +107,6 @@ function drive(
     $router->generate(...['name' => 'unpacked']);
     $router->generate(...$arguments);
     $report->generate('unrelated');
-    $prefixed->generate('overridden');
     $links->generateUrl('trait_override');
     $either->generate('either');
     $unknown->generate('unknown_receiver');
@@ -81,44 +116,20 @@ function drive(
     generate('function');
 }
 "#;
-    let project = Project::new(source);
-    fs::write(project.0.join("src/stock.php"), STOCK).unwrap();
-    let evidence = extract(&project.0).unwrap();
-    let mut references: Vec<_> = evidence
-        .route_references
-        .iter()
-        .filter_map(|reference| {
-            let Locator::Php {
-                path, start, end, ..
-            } = &reference.locator
-            else {
-                panic!("PHP locator required")
-            };
-            (path == "src/app.php").then(|| {
-                (
-                    *start,
-                    &source[*start as usize..*end as usize],
-                    reference.name.as_deref().map_err(|reason| *reason),
-                    reference.source.name.as_str(),
-                )
-            })
-        })
-        .collect();
-    references.sort();
+    let project = with_stock(source);
+    let references = references(source, &project);
     let actual: Vec<_> = references
-        .into_iter()
-        .map(|(_, text, name, source)| (text, name, source))
+        .iter()
+        .map(|(text, name, source)| {
+            let name = name.as_deref().map_err(|reason| *reason);
+            (*text, name, source.as_str())
+        })
         .collect();
     let run = "Demo\\Plain::run";
     let drive = "Demo\\drive";
     assert_eq!(
         actual,
         [
-            (
-                "parent::generate('parent', $parameters)",
-                Ok("parent"),
-                "Demo\\Prefixed::generate"
-            ),
             ("$this->generateUrl('literal')", Ok("literal"), run),
             ("$this->redirectToRoute(self::OWN)", Ok("own"), run),
             ("$this->generateUrl(Routes::SHOW)", Ok("const"), run),
@@ -174,11 +185,6 @@ function drive(
                 drive
             ),
             (
-                "$prefixed->generate('overridden')",
-                Err("route_method_overridden"),
-                drive
-            ),
-            (
                 "$links->generateUrl('trait_override')",
                 Err("route_method_overridden"),
                 drive
@@ -200,6 +206,67 @@ function drive(
             ),
         ]
     );
+}
+
+#[test]
+fn a_reference_names_the_service_of_its_router() {
+    let source = |body: &str| {
+        format!(
+            r#"<?php
+namespace Demo;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\Routing\{{Router, RouterInterface}};
+final class Plain extends Router {{}}
+abstract class Page extends AbstractController {{ public function show(): void {{ $this->generateUrl('helper'); }} }}
+{body}
+"#
+        )
+    };
+    let own = source(
+        r#"class Prefixed extends Router {
+    public function generate(string $name, array $parameters = [], int $referenceType = 1): string { return parent::generate('parent', $parameters); }
+}
+function drive(Prefixed $prefixed, Router|Prefixed $merged, RouterInterface $router, Plain $plain): void {
+    $prefixed->generate('overridden');
+    $merged->generate('merged');
+    $router->generate('interface');
+    $plain->generate('plain');
+}"#,
+    );
+    let evidence = extract(&with_stock(&own).0).unwrap();
+    let actual: Vec<_> = evidence
+        .route_references
+        .iter()
+        .map(|reference| {
+            let name = reference.name.as_deref().map_err(|reason| *reason);
+            (name, reference.routers.iter().cloned().collect::<Vec<_>>())
+        })
+        .collect();
+    let service = |name: &str| RouterSource::Service(name.to_owned());
+    let interface = service("Symfony\\Component\\Routing\\RouterInterface");
+    assert_eq!(
+        actual,
+        [
+            (Ok("helper"), vec![interface.clone(), service("router")]),
+            (Ok("parent"), vec![]),
+            (Err("route_method_overridden"), vec![]),
+            (Ok("merged"), vec![RouterSource::Descendant]),
+            (Ok("interface"), vec![interface]),
+            (Ok("plain"), vec![]),
+        ]
+    );
+    let stock: Vec<_> = evidence
+        .routers
+        .stock
+        .iter()
+        .map(|class| class.name.as_str())
+        .collect();
+    assert_eq!(
+        stock,
+        ["Demo\\Plain", "Symfony\\Component\\Routing\\Router"]
+    );
+    assert!(evidence.routers.has_own);
+    assert!(!extract(&with_stock(&source("")).0).unwrap().routers.has_own);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use symgraph_graph::{
     ComponentTemplates, Evidence, Gap, Identity, Kind, Locator, NameOrigin, RouteReference,
-    Template, TemplateName, TemplateRoot, Undecided,
+    RouterSource, Template, TemplateName, TemplateRoot, Undecided,
 };
 
 pub use configuration::{Configuration, extract_configuration};
@@ -75,6 +75,7 @@ pub fn extract(
                             name,
                             source: Identity::new(Kind::File, path.clone()),
                             locator: locator(line),
+                            routers: [RouterSource::Service("router".to_owned())].into(),
                         }),
                     );
                 add_names(&tokens, &path, false, &mut evidence);

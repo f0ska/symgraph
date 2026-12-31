@@ -334,7 +334,7 @@ fn run(start: Instant) -> Result<(), String> {
             "--version" => Some(concat!(
                 "symgraph ",
                 env!("CARGO_PKG_VERSION"),
-                " (Mago 1.68.0)\n"
+                " (Mago 1.74.1)\n"
             )),
             _ => None,
         };

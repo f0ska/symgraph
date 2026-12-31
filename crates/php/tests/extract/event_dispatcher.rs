@@ -1914,3 +1914,74 @@ final class Publisher {
         ]
     );
 }
+
+#[test]
+fn an_event_can_be_an_instance_of_a_concrete_descendant() {
+    let project = Project::new(
+        r#"<?php
+namespace Symfony\Contracts\EventDispatcher;
+interface EventDispatcherInterface {
+    public function dispatch(object $event, ?string $eventName = null): object;
+}
+namespace Demo;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+interface Placed {}
+class Order implements Placed {}
+abstract class Reviewed extends Order {}
+final class Paid extends Reviewed {}
+final class Other {}
+interface Flagged {}
+class Sale {}
+final class PlainSale extends Sale {}
+final class FlaggedSale extends Sale implements Flagged {}
+function flagged(EventDispatcherInterface $dispatcher, Sale&Flagged $sale): void { $dispatcher->dispatch($sale); }
+function emit(EventDispatcherInterface $dispatcher, bool $paid, Order|Paid $union, Order $order, Placed $placed, Other $other): void {
+    $event = $paid ? new Paid() : new Order();
+    $dispatcher->dispatch($event);
+    $dispatcher->dispatch($union);
+    $dispatcher->dispatch($order);
+    $dispatcher->dispatch(...[$order]);
+    $dispatcher->dispatch($placed);
+    $dispatcher->dispatch($other);
+    $dispatcher->dispatch(new Order());
+    $dispatcher->dispatch($order, 'named');
+    new class extends Order {};
+    if ($paid) { $late = new Paid(); } elseif ($order === $union) { $late = new Order(); }
+    $dispatcher->dispatch($late);
+}
+"#,
+    );
+    let evidence = extract(&project.0).unwrap();
+    let events: Vec<Vec<_>> = evidence
+        .occurrences
+        .iter()
+        .filter(|item| item.relation == Relation::Dispatches)
+        .map(|item| {
+            assert!(
+                item.targets
+                    .iter()
+                    .all(|target| target.resolution == Resolution::Possible)
+            );
+            item.targets
+                .iter()
+                .map(|target| target.identity.name.as_str())
+                .collect()
+        })
+        .collect();
+    let both = vec!["Demo\\Order", "Demo\\Paid"];
+    assert_eq!(
+        events,
+        [
+            vec!["Demo\\Flagged", "Demo\\FlaggedSale", "Demo\\Sale"],
+            both.clone(),
+            both.clone(),
+            both.clone(),
+            both.clone(),
+            vec!["Demo\\Order", "Demo\\Paid", "Demo\\Placed"],
+            vec!["Demo\\Other"],
+            vec!["Demo\\Order"],
+            vec!["named"],
+            both,
+        ]
+    );
+}
