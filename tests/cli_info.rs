@@ -30,7 +30,6 @@ type OptionDefault = (&'static str, &'static str);
 #[test]
 fn every_command_explains_its_arguments_and_options() {
     const SUBJECT: &str = "  <subject> ";
-    const CALLABLE: &str = "  <callable> ";
     const NONE: &str = "Arguments: none\n";
     const PAGE: [OptionDefault; 3] = [
         ("--limit", "(default 50)"),
@@ -39,14 +38,12 @@ fn every_command_explains_its_arguments_and_options() {
     ];
     const PHP: OptionDefault = ("--php-version", "(default the newest that Mago knows)");
     let commands: &[(&[&str], &str, &[OptionDefault])] = &[
-        (&["references"], SUBJECT, &PAGE),
-        (&["dependencies"], SUBJECT, &PAGE),
-        (&["origins"], CALLABLE, &PAGE),
         (
-            &["callers"],
-            CALLABLE,
+            &["usages"],
+            SUBJECT,
             &[("--arg", ""), PAGE[0], PAGE[1], PAGE[2]],
         ),
+        (&["dependencies"], SUBJECT, &PAGE),
         (&["analyze"], NONE, &[PHP]),
         (&["rebuild"], NONE, &[]),
         (&["daemon", "stop"], NONE, &[]),
@@ -81,19 +78,13 @@ fn every_command_explains_its_arguments_and_options() {
 
 #[test]
 fn help_wins_over_the_other_arguments() {
-    let callers = read_info(&["callers", "--help"]);
+    let usages = read_info(&["usages", "--help"]);
     for arguments in [
-        &["callers", "App\\Service::run", "--limit", "-h"][..],
-        &[
-            "--project",
-            "/nonexistent",
-            "callers",
-            "--unknown",
-            "--help",
-        ],
-        &["--help", "callers"],
+        &["usages", "App\\Service::run", "--limit", "-h"][..],
+        &["--project", "/nonexistent", "usages", "--unknown", "--help"],
+        &["--help", "usages"],
     ] {
-        assert_eq!(callers, read_info(arguments), "{arguments:?}");
+        assert_eq!(usages, read_info(arguments), "{arguments:?}");
     }
 }
 

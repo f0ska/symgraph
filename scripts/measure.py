@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Sample one Linux SymGraph invocation and print anonymous aggregate JSON."""
 import argparse
-from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -69,9 +68,9 @@ def measure(binary, operation, subject):
             result["total"] = answer["total"]
             result["unresolved"] = answer["unresolved_count"]
             result["truncated"] = answer["truncated"]
-            result["relations"] = dict(Counter(
-                fact["relation"] for fact in answer["occurrences"]
-            ))
+            result["relations"] = {
+                group["relation"]: group["count"] for group in answer["relations"]
+            }
             report = json.loads(next(
                 line.removeprefix("diagnostics ") for line in diagnostics.splitlines()
                 if line.startswith("diagnostics ")
@@ -92,7 +91,7 @@ def measure(binary, operation, subject):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda value: str(Path(value).resolve()))
-    parser.add_argument("operation", choices=("references", "dependencies", "callers"))
+    parser.add_argument("operation", choices=("usages", "dependencies"))
     parser.add_argument("subject")
     args = parser.parse_args()
     print(json.dumps(measure(args.binary, args.operation, args.subject), sort_keys=True))

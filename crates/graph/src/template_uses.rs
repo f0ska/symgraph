@@ -23,9 +23,7 @@ pub struct Suggestion {
     pub reason: &'static str,
     /// The number of templates, methods and functions that such a query helps with.
     pub count: usize,
-    #[serde(skip)]
-    pub query: Query,
-    /// The first one of them.
+    /// The first one of them, whose usages the query finds.
     #[serde(skip)]
     pub subject: Identity,
 }
@@ -153,7 +151,7 @@ pub fn template_uses<'a>(
     let templates = templates.collect();
     let (undecided, diagnostics) = decisions.general_doubts();
     Ok(TemplateAnswer {
-        query: Query::References,
+        query: Query::Usages,
         subject: Identity::new(Kind::Template, &links.templates[position].path),
         places,
         total,
@@ -489,25 +487,19 @@ impl<'l, 'a> TemplateUses<'l, 'a> {
                 !known.contains(link.locator) && twig_path(link.locator) != Some(subject)
             })
         });
-        let suggestion = |reason, count, query, subject| Suggestion {
+        let suggestion = |reason, count, subject| Suggestion {
             check: None,
             reason,
             count,
-            query,
             subject,
         };
         let vendor = vendor.first().map(|&template| {
             let subject = Identity::new(Kind::Template, &self.links.templates[template].path);
-            suggestion("vendor_template", vendor.len(), Query::References, subject)
+            suggestion("vendor_template", vendor.len(), subject)
         });
         let callable = callables.first().map(|&callable| {
             let count = callables.len();
-            suggestion(
-                "method_without_route",
-                count,
-                Query::Callers,
-                callable.clone(),
-            )
+            suggestion("method_without_route", count, callable.clone())
         });
         vendor.into_iter().chain(callable).collect()
     }

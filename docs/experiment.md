@@ -17,13 +17,13 @@ On Linux, make the release binary and [measurement script](../scripts/measure.py
 
 ```sh
 symgraph --version
-symgraph references 'Symfony\Component\HttpKernel\EventListener\RouterListener::onKernelRequest'
-symgraph dependencies 'event:kernel.request'
-symgraph callers 'Symfony\Component\HttpKernel\EventListener\RouterListener::onKernelRequest'
-python3 /path/to/measure.py /path/to/symgraph dependencies 'event:kernel.request'
+symgraph usages 'Symfony\Component\HttpKernel\EventListener\RouterListener::onKernelRequest'
+symgraph usages 'event:kernel.request'
+symgraph dependencies 'Symfony\Component\HttpKernel\EventListener\RouterListener::onKernelRequest'
+python3 /path/to/measure.py /path/to/symgraph usages 'event:kernel.request'
 ```
 
-Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script invokes SymGraph with `--standalone` and `--diagnostics` and prints phase timings, stdout answer size, occurrence counts and source coverage aggregates.
+The measurements below used the queries of the versions named there. Later versions [replaced](prototype.md#example-invocations) three of them with `usages`. Repeat the measurement command for each query with fixed inputs. The script samples the sum of resident memory reported for the parent and its current descendants through Linux procfs. Samples are about 10 ms apart plus traversal and scheduling time. Brief peaks can fall between samples, and shared pages may be counted for multiple processes. The reported value is a sampled maximum of this sum. The script invokes SymGraph with `--standalone` and `--diagnostics` and prints phase timings, stdout answer size, occurrence counts and source coverage aggregates.
 
 ## Controlled fixture
 

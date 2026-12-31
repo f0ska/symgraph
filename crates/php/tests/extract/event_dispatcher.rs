@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::fs;
-use symgraph_graph::{ConstructorSlot, Kind, Locator, Relation, Resolution};
+use symgraph_graph::{
+    ConstructorSlot, IncompleteSource, Kind, Locator, Producer, Relation, Resolution,
+};
 use symgraph_php::TargetVersion;
 
 use super::{Project, constructor_target, extract, extract_with_wiring};
@@ -384,10 +386,10 @@ final class DefaultNotice {
     let graph = Graph::new([&extract_with_wiring(&project.0, &wiring).unwrap()]);
     let limit = NonZeroUsize::new(50).unwrap();
     let mixed_total = graph
-        .answer(Query::References, "event:Item:removed", limit, 0, &[])
+        .answer(Query::Usages, "event:Item:removed", limit, 0, &[])
         .map_or(0, |answer| answer.total);
     let exact_total = graph
-        .answer(Query::References, "event:demo:Item:added", limit, 0, &[])
+        .answer(Query::Usages, "event:demo:Item:added", limit, 0, &[])
         .map_or(0, |answer| answer.total);
     assert_eq!((exact_total, mixed_total), (4, 0));
     let publisher = fs::read_to_string(project.0.join("src/publisher.php")).unwrap();
@@ -411,7 +413,7 @@ final class DefaultNotice {
         ),
     ] {
         let answer = graph
-            .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+            .answer(Query::Usages, &format!("event:{event}"), limit, 0, &[])
             .unwrap();
         let locator = |path: &str, source: &str, from: usize, call: &str| {
             let start = from + source[from..].find(call).unwrap();
@@ -465,7 +467,7 @@ final class DefaultNotice {
         for event in ["demo:Item:added", "Item:added", "Item:override"] {
             assert_eq!(
                 changed_graph
-                    .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+                    .answer(Query::Usages, &format!("event:{event}"), limit, 0, &[])
                     .map_or(0, |answer| answer.total),
                 0,
                 "{event}",
@@ -508,9 +510,16 @@ final class DefaultNotice {
         dispatch.details.dispatcher.as_deref(),
         Some("Demo\\ConcreteDispatcher")
     );
-    assert_eq!(unknown.incomplete_sources, [symgraph_graph::Producer::Php]);
+    assert_eq!(
+        unknown.incomplete_sources,
+        [IncompleteSource {
+            source: Producer::Php,
+            relations: vec![],
+            any_relation: true,
+        }]
+    );
     let answer = graph
-        .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+        .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
     let indirect: Vec<_> = answer
         .occurrences
@@ -568,10 +577,10 @@ final class DefaultNotice {
         );
     }
     assert_eq!(answer.total, 4);
-    assert_eq!(answer.incomplete_sources, [symgraph_graph::Producer::Php]);
+    assert_eq!(answer.incomplete_sources, unknown.incomplete_sources);
     let page = graph
         .answer(
-            Query::References,
+            Query::Usages,
             "event:demo:Item:changed",
             NonZeroUsize::MIN,
             1,
@@ -594,14 +603,7 @@ final class DefaultNotice {
     );
     assert_eq!(
         graph
-            .answer(Query::Callers, wrapper, limit, 0, &[])
-            .unwrap()
-            .total,
-        7
-    );
-    assert_eq!(
-        graph
-            .answer(Query::References, wrapper, limit, 0, &[])
+            .answer(Query::Usages, wrapper, limit, 0, &[])
             .unwrap()
             .total,
         7
@@ -618,7 +620,7 @@ final class DefaultNotice {
     };
     let origin_total = || {
         current_graph()
-            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
             .unwrap()
             .total
     };
@@ -733,7 +735,7 @@ final class DefaultNotice {
         fs::write(&publisher_path, &modified).unwrap();
         let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
-            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
         let origins: Vec<_> = answer
             .occurrences
@@ -806,7 +808,7 @@ final class DefaultNotice {
         fs::write(&publisher_path, modified).unwrap();
         let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
-            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
         path_counts.push(
             answer.occurrences.iter()
@@ -987,7 +989,7 @@ final class DefaultNotice {
             .replace("$this->dispatcher->dispatch($event, 'demo:Item:changed');", &format!("$this->dispatcher->dispatch($event, 'demo:Item:changed'); $this->dispatcher->dispatch({direct_args});")),
         ).unwrap();
         let direct = Graph::new([&extract(&project.0).unwrap()])
-            .answer(Query::References, "event:extended", limit, 0, &[])
+            .answer(Query::Usages, "event:extended", limit, 0, &[])
             .map_or(0, |answer| answer.total);
         (origin_total(), direct)
     });
@@ -1086,7 +1088,7 @@ final class DefaultNotice {
         fs::write(&event_path, source).unwrap();
         let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
-            .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
+            .answer(Query::Usages, &format!("event:{event}"), limit, 0, &[])
             .unwrap();
         assert_eq!(answer.total, 3, "{key}");
         for occurrence in answer.occurrences {
@@ -1112,7 +1114,7 @@ final class DefaultNotice {
     .unwrap();
     let graph = Graph::new([&extract(&project.0).unwrap()]);
     let fixed = graph
-        .answer(Query::References, "event:whole:array", limit, 0, &[])
+        .answer(Query::Usages, "event:whole:array", limit, 0, &[])
         .unwrap();
     assert_eq!(
         fixed
@@ -1142,7 +1144,7 @@ final class DefaultNotice {
     assert_eq!(
         current_graph()
             .answer(
-                Query::References,
+                Query::Usages,
                 "event:demo:%Item:changed:Item:changed",
                 limit,
                 0,
@@ -1293,7 +1295,7 @@ final class DefaultNotice {
     )
     .unwrap();
     let numeric_getter = current_graph()
-        .answer(Query::References, "event:demo:42:changed", limit, 0, &[])
+        .answer(Query::Usages, "event:demo:42:changed", limit, 0, &[])
         .map(|answer| answer.total);
     fs::write(&caller_path, callers).unwrap();
     assert_eq!(numeric_getter.unwrap(), 3);
@@ -1362,13 +1364,7 @@ final class DefaultNotice {
     let versioned_totals = ["8.0.0", "8.1.0"].map(|version| {
         set_target(version);
         current_graph()
-            .answer(
-                Query::References,
-                "event:Item:versioned:added",
-                limit,
-                0,
-                &[],
-            )
+            .answer(Query::Usages, "event:Item:versioned:added", limit, 0, &[])
             .map_or(0, |answer| answer.total)
     });
     assert_eq!(versioned_totals, [1, 0]);
@@ -1527,7 +1523,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     let event_sites = |source: &str| {
         let graph = current_graph();
         let answer = graph
-            .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+            .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
         let lines: Vec<_> = answer
             .occurrences
@@ -1770,7 +1766,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     };
     let graph = Graph::new([&extract_with_wiring(&project.0, &wiring).unwrap()]);
     let answer = graph
-        .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
+        .answer(Query::Usages, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();
     assert_eq!(answer.total, 1);
 }

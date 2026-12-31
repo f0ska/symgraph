@@ -3,14 +3,15 @@ use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use symgraph_graph::{
-    Evidence, Gap, Graph, Identity, Kind, LookupError, Producer, Query, SourceFailure,
-};
+use symgraph_graph::{Evidence, Gap, Graph, Identity, Kind, LookupError, Producer, SourceFailure};
 use symgraph_php::TargetVersion;
 
 use crate::hints::Hint;
 use crate::project::Selection;
 use crate::protocol::{Operation, Output};
+
+/// The error for `--arg` with a subject that nothing can call.
+pub(crate) const FILTER_NEEDS_CALLABLE: &str = "--arg requires a PHP method or function";
 
 pub(crate) type Timings = Vec<(&'static str, Duration)>;
 
@@ -137,18 +138,16 @@ impl Snapshot {
                 offset,
                 argument_filters,
                 diagnostics,
-            } => {
+            } => phase(timings, "query", || {
                 let query = (*query).into();
-                phase(timings, "query", || {
-                    self.graph
-                        .answer(query, subject, *limit, *offset, argument_filters)
-                })
-                .map_err(|error| lookup_failure(error, query, changed_files))
-                .and_then(|answer| {
-                    let diagnostics = diagnostics.then(|| self.graph.diagnostics());
-                    output(&answer, Vec::new(), changed_files, diagnostics)
-                })
-            }
+                self.graph
+                    .answer(query, subject, *limit, *offset, argument_filters)
+            })
+            .map_err(|error| lookup_failure(error, changed_files))
+            .and_then(|answer| {
+                let diagnostics = diagnostics.then(|| self.graph.diagnostics());
+                output(&answer, Vec::new(), changed_files, diagnostics)
+            }),
             Operation::TemplateUses {
                 template,
                 limit,
@@ -167,7 +166,7 @@ impl Snapshot {
                             *offset,
                         )
                     })
-                    .map_err(|error| lookup_failure(error, Query::References, changed_files))
+                    .map_err(|error| lookup_failure(error, changed_files))
                 })
                 .and_then(|answer| {
                     let hints = command.hints(&answer.suggestions);
@@ -251,17 +250,10 @@ pub(crate) fn template_subject(template: &Identity) -> String {
     format!("template:./{}", template.name)
 }
 
-fn lookup_failure(error: LookupError, query: Query, changed_files: u64) -> String {
+fn lookup_failure(error: LookupError, changed_files: u64) -> String {
     let mut message = match error {
         LookupError::Unknown => "unknown subject".to_owned(),
-        LookupError::NotCallable => {
-            let query = if query == Query::Origins {
-                "origins"
-            } else {
-                "callers"
-            };
-            format!("{query} requires a PHP method or function")
-        }
+        LookupError::NotCallable => FILTER_NEEDS_CALLABLE.to_owned(),
         LookupError::Ambiguous(candidates) => {
             let candidates: Vec<_> = candidates
                 .iter()

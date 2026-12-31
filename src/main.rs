@@ -28,6 +28,16 @@ const SKILL: &str = include_str!("../skills/symgraph/SKILL.md");
 /// The start of a subject that is a Twig template.
 const TEMPLATE: &str = "template:";
 
+/// Returns the error for a command that this version replaces with another one.
+fn replacement(command: &str) -> Option<&'static str> {
+    match command {
+        "references" => Some("references is now: symgraph usages <subject>"),
+        "callers" => Some("callers is now: symgraph usages <callable>"),
+        "origins" => Some("origins is now part of: symgraph usages <callable>"),
+        _ => None,
+    }
+}
+
 enum Command {
     Run {
         operation: Operation,
@@ -226,29 +236,33 @@ fn arguments(
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph <references|dependencies|callers|origins> <subject> [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
+            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph usages <subject> [--arg INDEX=VALUE]... | symgraph dependencies <subject>, both with [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
         );
     };
     let query = match query.as_str() {
-        "references" => Query::References,
+        "usages" => Query::Usages,
         "dependencies" => Query::Dependencies,
-        "callers" => Query::Callers,
-        "origins" => Query::Origins,
         _ => return Err("unknown query"),
     };
-    if !matches!(query, Query::Callers) && !argument_filters.is_empty() {
-        return Err("--arg is only accepted by callers");
+    let is_filtered = !argument_filters.is_empty();
+    if is_filtered && !matches!(query, Query::Usages) {
+        return Err("--arg is only accepted by usages");
     }
     if subject.is_empty() || subject.starts_with("--") {
         return Err("invalid subject");
     }
+    let has_prefix = |prefixes: &[&str]| prefixes.iter().any(|prefix| subject.starts_with(prefix));
+    if matches!(query, Query::Dependencies) && has_prefix(&["event:", "message:", TEMPLATE]) {
+        return Err(
+            "dependencies does not accept event:, message: or template:. Run symgraph usages <subject> for the listeners and dispatches of an event, the handlers, routes and dispatches of a message, or the code that renders a template",
+        );
+    }
+    if is_filtered && has_prefix(&["service:", "event:", "message:", TEMPLATE]) {
+        return Err(application::FILTER_NEEDS_CALLABLE);
+    }
     let limit = limit.unwrap_or(NonZeroUsize::new(50).unwrap());
-    let is_filtered = !argument_filters.is_empty();
     let offset = presentation.offset;
     let operation = if let Some(template) = subject.strip_prefix(TEMPLATE) {
-        if !matches!(query, Query::References) {
-            return Err("only references accepts template:<name>");
-        }
         Operation::TemplateUses {
             template: template.to_owned(),
             limit,
@@ -337,6 +351,9 @@ fn run(start: Instant) -> Result<(), String> {
             console: std::iter::once(program).chain(rest).cloned().collect(),
         };
         return daemon::run(&selection, ticket).map_err(|_| "daemon runtime failed".into());
+    }
+    if let Some(error) = help::command(&args).and_then(replacement) {
+        return Err(error.into());
     }
     if let Some(text) = help::requested(&args)? {
         return print_information(&text);

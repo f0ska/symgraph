@@ -570,7 +570,7 @@ fn composer_mapped_directory_follows_bounded_descendant_links() {
 #[test]
 fn unresolved_named_php_uses_scope_incoming_gaps() {
     use std::num::NonZeroUsize;
-    use symgraph_graph::{Graph, Producer, Query};
+    use symgraph_graph::{Graph, Query};
 
     let project = Project::new(
         r#"<?php
@@ -588,18 +588,11 @@ function run(): void {
     fs::create_dir_all(&composer).unwrap();
     fs::write(composer.join("installed.json"), "[]").unwrap();
     let graph = Graph::new([&extract(&project.0).unwrap()]);
-    for (query, subject) in [
-        (Query::Callers, "Demo\\present"),
-        (Query::References, "Demo\\present"),
-        (Query::References, "Demo\\PresentType"),
-    ] {
+    for subject in ["Demo\\present", "Demo\\PresentType"] {
         let answer = graph
-            .answer(query, subject, NonZeroUsize::MIN, 0, &[])
+            .answer(Query::Usages, subject, NonZeroUsize::MIN, 0, &[])
             .unwrap();
-        assert!(
-            !answer.incomplete_sources.contains(&Producer::Php),
-            "{query:?} {subject}"
-        );
+        assert_eq!(answer.incomplete_sources, [], "{subject}");
     }
 }
 

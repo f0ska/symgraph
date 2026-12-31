@@ -68,22 +68,27 @@ class Acceptance(unittest.TestCase):
         return run.stdout.decode()
 
     def test_text_is_the_default_output(self):
-        self.assertEqual(self.text("--standalone", "origins", HANDLER, "--limit", "2"), r"""
-origins Fixture\Listener::onEvent (src/Listener.php:9): 6 total
-showing 1-2, next page: --offset 2
-incomplete sources, matches can be missing: php
+        self.assertEqual(self.text("--standalone", "usages", HANDLER, "--limit", "3"), r"""
+usages Fixture\Listener::onEvent (src/Listener.php:9): 8 total (2 listened_by, 6 dispatches)
+showing 1-3, next page: --offset 3
+incomplete sources, matches can be missing: php (calls, dispatches)
 
-src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named [possible]
-src/Processor.php:27: Fixture\Processor::processThroughWrapper dispatches event:fixture.named [possible]; via Fixture\Processor::dispatchNamed at src/Processor.php:35
-
-registrations:
+listened_by:
 debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture\Listener::onEvent; priority=11, position=0
+debug:event-dispatcher --dispatcher=fixture.separate_dispatcher /fixture.named/0: event:fixture.named on dispatcher fixture.separate_dispatcher listened_by Fixture\Listener::onEvent; priority=37, position=0
+
+dispatches:
+src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named [possible]
 """[1:])
-        listeners = self.text("--standalone", "dependencies", EVENT).splitlines()
-        self.assertEqual(listeners[0], "dependencies event:fixture.named: 2 total, 1 unresolved")
+        self.assertIn(
+            "\n\ndispatches:\nsrc/Processor.php:27: Fixture\\Processor::processThroughWrapper dispatches "
+            "event:fixture.named [possible]; via Fixture\\Processor::dispatchNamed at src/Processor.php:35\n",
+            self.text("--standalone", "usages", HANDLER, "--limit", "1", "--offset", "3"))
+        event = self.text("--standalone", "usages", EVENT).splitlines()
+        self.assertEqual(event[0], "usages event:fixture.named: 6 total (2 listened_by, 4 dispatches), 1 unresolved")
         self.assertIn(
             "debug:event-dispatcher /fixture.named/1: event:fixture.named listened_by [unresolved]; "
-            "priority=-3, position=1, callable_type=closure", listeners)
+            "priority=-3, position=1, callable_type=closure", event)
         report = self.text("analyze").splitlines()
         self.assertEqual(report[:2], [
             "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
@@ -91,9 +96,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         ])
         self.assertEqual(report[8:12], [
             "hint: templates/vendor_template_overridden, more about 1 template, run: "
-            f"{self.binary} references template:./templates/email/default/notification/body.txt.twig",
+            f"{self.binary} usages template:./templates/email/default/notification/body.txt.twig",
             "hint: templates/template_name_dynamic, more about 2 templates, run for the first: "
-            f"{self.binary} references template:./templates/mail/order.html.twig",
+            f"{self.binary} usages template:./templates/mail/order.html.twig",
             "", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing",
         ])
         self.assertIn(
@@ -101,7 +106,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             "template possibly unused", report)
         self.assertEqual(len(report), 31)
         # The query leaves out the possible implementations, and the call to the interface is certain.
-        interface = self.text("--standalone", "callers", r"Fixture\Operation::run")
+        interface = self.text("--standalone", "usages", r"Fixture\Operation::run")
         self.assertIn(r" calls Fixture\Operation::run [other targets possible]", interface)
         self.assertNotIn("[possible]", interface)
 
@@ -117,11 +122,11 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
 
     def test_linked_messenger_queries(self):
         message = r"message:Fixture\Job"
-        incoming = self.facts("references", message, "dispatches_message")
+        incoming = self.facts("usages", message, "dispatches_message")
         self.assertCountEqual(
             [fact["details"]["bus"] for fact in incoming], ["command.bus", "command.bus", "query.bus"],
         )
-        self.assertEqual(self.facts("references", r"message:Fixture\JobMessage", "dispatches_message"), incoming)
+        self.assertEqual(self.facts("usages", r"message:Fixture\JobMessage", "dispatches_message"), incoming)
         dispatches = {fact["details"]["bus"]: fact for fact in incoming
                       if "dispatch_path" not in fact["details"]}
         wrapper, = [fact for fact in incoming if "dispatch_path" in fact["details"]]
@@ -145,15 +150,15 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             self.facts("dependencies", r"Fixture\Publisher::throughCommand", "dispatches_message"),
             [],
         )
-        route, = self.facts("dependencies", message, "routed_to")
+        route, = self.facts("usages", message, "routed_to")
         self.assertEqual(names(route), {"messenger.transport.async"})
         self.assertEqual(route["details"]["transport"], "async")
         self.assertEqual(
-            self.facts("references", "service:messenger.transport.async", "routed_to"),
+            self.facts("usages", "service:messenger.transport.async", "routed_to"),
             [route],
         )
 
-        registrations = self.facts("dependencies", message, "handled_by")
+        registrations = self.facts("usages", message, "handled_by")
         self.assertEqual(len(registrations), 2)
         for bus, action, expression, handler, file, options in (
             (
@@ -184,20 +189,20 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                     rf"/definitions/console.command.messenger_debug/arguments/0/{bus}/Fixture\Job/0",
                 )
                 self.assertEqual(registration["targets"][0]["declaration"]["path"], file)
-                self.assertEqual(self.facts("references", handler, "handled_by"), [registration])
+                self.assertEqual(self.facts("usages", handler, "handled_by"), [registration])
 
-                origins = self.query("origins", handler)
+                usages = self.query("usages", handler)
                 matched_wrapper = dict(wrapper, details=dict(wrapper["details"], dispatch_path=[path]))
                 expected = [dispatch, matched_wrapper] if bus == "command.bus" else [dispatch]
-                self.assertEqual(origins["total"], len(expected))
-                self.assertCountEqual(origins["occurrences"], expected)
-                self.assertEqual(origins["registrations"], [registration])
+                self.assertEqual(usages["relations"], [
+                    {"relation": "handled_by", "count": 1},
+                    {"relation": "dispatches_message", "count": len(expected)},
+                ])
+                self.assertEqual(usages["occurrences"][0], registration)
+                self.assertCountEqual(usages["occurrences"][1:], expected)
                 if bus == "command.bus":
-                    page = self.query("origins", handler, "--limit", "1", "--offset", "1")
-                    self.assertEqual(page["total"], 2)
-                    self.assertEqual(page["occurrences"], origins["occurrences"][1:])
-                    self.assertEqual(page["registrations"], [registration])
-                self.assertEqual(self.query("callers", handler)["total"], 0)
+                    page = self.query("usages", handler, "--limit", "1", "--offset", "2")
+                    self.assertEqual(page, dict(usages, occurrences=usages["occurrences"][2:]))
 
     def test_linked_event_queries(self):
         dispatch, = self.facts("dependencies", PROCESS, "dispatches")
@@ -206,7 +211,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(dispatch["producer"], "php")
 
         listener, closure = sorted(
-            self.facts("dependencies", EVENT, "listened_by"),
+            self.facts("usages", EVENT, "listened_by"),
             key=lambda fact: -fact["details"]["priority"],
         )
         self.assertEqual(names(listener), {HANDLER})
@@ -223,7 +228,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(closure["locator"]["path"], "/fixture.named/1")
         self.assertEqual(closure["resolution"], "unresolved")
         self.assertEqual(names(closure), set())
-        registrations = self.facts("references", HANDLER, "listened_by")
+        registrations = self.facts("usages", HANDLER, "listened_by")
         default_listener, separate_listener = registrations
         self.assertEqual(default_listener, listener)
         separate_id = {"kind": "event", "name": "fixture.named", "dispatcher": "fixture.separate_dispatcher"}
@@ -231,7 +236,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(separate_listener["details"]["priority"], 37)
         self.assertEqual(separate_listener["locator"]["command"],
                          "debug:event-dispatcher --dispatcher=fixture.separate_dispatcher")
-        dispatches = self.facts("references", "event:" + listener["source"]["name"], "dispatches")
+        dispatches = self.facts("usages", "event:" + listener["source"]["name"], "dispatches")
         direct, indirect = [fact for fact in dispatches if fact["source"]["name"].startswith(r"Fixture\Processor::")]
         self.assertEqual(self.source_text(direct), "$dispatcher->dispatch(new Event(), 'fixture.named')")
         self.assertEqual(self.source_text(indirect), "$this->dispatchNamed('named', $dispatcher)")
@@ -255,27 +260,27 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                          "$this->default->dispatch($event, $event->key())")
         self.assertCountEqual(dispatches, [direct, indirect, default, wrapped])
         self.assertEqual(self.facts("dependencies", r"Fixture\WiredDispatch::throughWrapper", "dispatches"), [])
-        self.expect_failure(self.run_cli("references", "event:fixture.separate"), "unknown")
+        self.expect_failure(self.run_cli("usages", "event:fixture.separate"), "unknown")
         conflict, = self.facts("dependencies", r"Fixture\ConflictingDispatch::dispatch", "dispatches")
         self.assertNotIn("dispatcher", conflict.get("details", {}))
         declaring_method = r"Fixture\BaseListener::onEvent"
-        self.assertEqual(self.facts("references", declaring_method, "listened_by"), registrations)
+        self.assertEqual(self.facts("usages", declaring_method, "listened_by"), registrations)
         for callable_name in (HANDLER, declaring_method):
             with self.subTest(callable_name=callable_name):
-                result = self.query("origins", callable_name)
+                result = self.query("usages", callable_name)
                 self.assertEqual(result["subject"]["name"], callable_name)
-                separate = [fact for fact in result["occurrences"]
-                            if fact["targets"][0]["identity"] == separate_id]
+                self.assertEqual(result["relations"], [
+                    {"relation": "listened_by", "count": 2}, {"relation": "dispatches", "count": 6},
+                ])
+                self.assertEqual(result["occurrences"][:2], registrations)
+                joined = result["occurrences"][2:]
+                separate = [fact for fact in joined if fact["targets"][0]["identity"] == separate_id]
                 separate_direct, separate_wrapper = separate
                 self.assertEqual(separate_direct["source"]["name"], r"Fixture\WiredDispatch::direct")
                 self.assertEqual(separate_wrapper["source"]["name"], r"Fixture\WiredDispatch::throughWrapper")
                 path, = separate_wrapper["details"]["dispatch_path"]
                 self.assertEqual(path["dispatcher"], separate_id["dispatcher"])
-                self.assertCountEqual(result["occurrences"], [*dispatches, *separate])
-                self.assertEqual(result["registrations"], registrations)
-                self.assertEqual(result["total"], 6)
-        self.assertEqual(self.query("callers", declaring_method)["total"], 0)
-        self.assertEqual(self.query("callers", HANDLER)["total"], 0)
+                self.assertCountEqual(joined, [*dispatches, *separate])
 
     def test_explicit_default_dispatcher_selection(self):
         environment = dict(os.environ, FIXTURE_OVERRIDE_DISPATCHER="1")
@@ -286,7 +291,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         )
         self.assertEqual([row["priority"] for row in json.loads(implicit.stdout)["fixture.named"]], [37])
         result = subprocess.run(
-            [self.binary, "--standalone", "--json", "dependencies", EVENT],
+            [self.binary, "--standalone", "--json", "usages", EVENT],
             cwd=FIXTURE, env=environment, check=True, capture_output=True,
         )
         listeners = [fact for fact in json.loads(result.stdout)["occurrences"]
@@ -300,19 +305,19 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(names(dispatch), {r"Fixture\Event"})
 
     def test_output_modes(self):
-        default = self.run_cli("callers", HANDLER)
+        default = self.run_cli("usages", HANDLER)
         self.assertEqual(default.returncode, 0, default.stderr)
         self.assertEqual(default.stderr, b"")
         answer = json.loads(default.stdout)
-        self.assertEqual(answer["total"], 0)
+        self.assertEqual(answer["total"], 8)
         self.assertEqual(answer["unresolved_count"], 0)
         self.assertLessEqual(
             set(answer),
-            {"query", "subject", "occurrences", "incomplete_sources",
+            {"query", "subject", "relations", "occurrences", "incomplete_sources",
              "total", "unresolved_count", "truncated"},
         )
 
-        opted_in = self.run_cli("--diagnostics", "callers", HANDLER)
+        opted_in = self.run_cli("--diagnostics", "usages", HANDLER)
         self.assertEqual(opted_in.returncode, 0, opted_in.stderr)
         self.assertEqual(opted_in.stdout, default.stdout)
         lines = opted_in.stderr.decode().splitlines()
@@ -330,7 +335,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                          {"console", "routes", "twig", "php", "graph", "query", "total"})
 
     def test_unresolved_method_does_not_limit_named_function_callers(self):
-        result = self.run_cli("callers", r"Fixture\helper")
+        result = self.run_cli("usages", r"Fixture\helper")
         self.assertEqual(result.returncode, 0, result.stderr)
         answer = json.loads(result.stdout)
         self.assertEqual(answer["total"], 1)
@@ -341,16 +346,16 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             (("--diagnostics=true",), "unknown option"),
             (("--diagnostics", "--diagnostics"), "duplicate --diagnostics"),
         ]:
-            self.expect_failure(self.run_cli("callers", HANDLER, *flags), diagnostic)
+            self.expect_failure(self.run_cli("usages", HANDLER, *flags), diagnostic)
 
     def test_invalid_offset_flags(self):
         for arguments, diagnostic in [
-            (("references", HANDLER, "--offset"), "missing --offset value"),
-            (("references", HANDLER, "--offset="), "nonnegative integer"),
-            (("dependencies", EVENT, "--offset", "-1"), "nonnegative integer"),
-            (("callers", SAVE, "--offset=text"), "nonnegative integer"),
-            (("callers", SAVE, "--offset=" + "9" * 100), "nonnegative integer"),
-            (("callers", SAVE, "--offset=0", "--offset", "1"), "duplicate --offset"),
+            (("usages", HANDLER, "--offset"), "missing --offset value"),
+            (("usages", HANDLER, "--offset="), "nonnegative integer"),
+            (("usages", EVENT, "--offset", "-1"), "nonnegative integer"),
+            (("usages", SAVE, "--offset=text"), "nonnegative integer"),
+            (("usages", SAVE, "--offset=" + "9" * 100), "nonnegative integer"),
+            (("usages", SAVE, "--offset=0", "--offset", "1"), "duplicate --offset"),
             (("rebuild", "--offset=0"), "control commands do not accept query options"),
             (("daemon", "stop", "--offset", "0"), "control commands do not accept query options"),
         ]:
@@ -359,28 +364,29 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 self.expect_failure(run, diagnostic)
 
     def test_calls_and_pagination(self):
-        callers = self.query("callers", SAVE)
-        self.assertEqual(callers["total"], 2)
-        first, second = callers["occurrences"]
+        usages = self.query("usages", SAVE)
+        self.assertEqual(usages["relations"], [
+            {"relation": "calls", "count": 2}, {"relation": "references", "count": 1},
+        ])
+        self.assertEqual(usages["total"], 3)
+        first, second, reference = usages["occurrences"]
         self.assertEqual(
-            [(call["locator"]["path"], call["locator"]["line"]) for call in (first, second)],
-            [("src/Processor.php", 13), ("src/Processor.php", 14)],
+            [(usage["locator"]["path"], usage["locator"]["line"]) for usage in (first, second, reference)],
+            [("src/Processor.php", 13), ("src/Processor.php", 14), ("src/Processor.php", 15)],
         )
         for call in (first, second):
             self.assertEqual(call["relation"], "calls")
             self.assertEqual(call["source"]["name"], PROCESS)
             self.assertIn("save", self.source_text(call))
             self.assertNotIn("details", call)
-        limited = self.query("callers", SAVE, "--limit", "1")
-        self.assertEqual(limited["total"], 2)
-        self.assertEqual(limited["occurrences"], [first])
-        self.assertTrue(limited["truncated"])
-        self.assertEqual(self.query("callers", SAVE, "--offset=0"), callers)
-        next_page = self.query("callers", SAVE, "--limit=1", "--offset=1")
-        self.assertEqual(next_page, dict(callers, occurrences=[second]))
-        self.assertEqual(limited["occurrences"] + next_page["occurrences"], callers["occurrences"])
+        self.assertEqual(self.query("usages", SAVE, "--offset=0"), usages)
+        for offset, usage in enumerate(usages["occurrences"]):
+            self.assertEqual(
+                self.query("usages", SAVE, "--limit=1", f"--offset={offset}"),
+                dict(usages, occurrences=[usage], truncated=offset < 2),
+            )
         self.assertEqual(
-            self.query("callers", SAVE, "--offset", "2"), dict(callers, occurrences=[])
+            self.query("usages", SAVE, "--offset", "3"), dict(usages, occurrences=[])
         )
 
     def test_type_resolution(self):
@@ -435,14 +441,13 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                   target.get("di_supported")) for target in call["targets"]},
             )
 
-        for operation in ("callers", "references"):
-            for name in (declaration, wired, alternate):
-                results = self.facts(operation, name, "calls")
-                matched = [call for call in results if call["source"]["name"] == owner]
-                self.assertEqual(len(matched), 2)
-                for call in matched:
-                    target, = call["targets"]
-                    self.assertEqual(target.get("di_supported"), True if name == wired else None)
+        for name in (declaration, wired, alternate):
+            results = self.facts("usages", name, "calls")
+            matched = [call for call in results if call["source"]["name"] == owner]
+            self.assertEqual(len(matched), 2)
+            for call in matched:
+                target, = call["targets"]
+                self.assertEqual(target.get("di_supported"), True if name == wired else None)
 
         for owner in (r"Fixture\ConflictingOperation::invoke",
                       r"Fixture\ConfiguredOperation::invoke",
@@ -470,6 +475,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             injection["locator"]["path"],
             "/definitions/.fixture.processor/arguments/0/nested/store",
         )
+        self.assertIn(injection, self.facts("usages", "service:.fixture.store", "injects"))
 
         creation, = self.facts("dependencies", "service:fixture.factory_product", "created_by")
         self.assertEqual(names(creation), {".fixture.store"})
@@ -479,7 +485,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(creation["details"], {"factory_method": "create"})
         self.assertEqual(creation["locator"]["command"], "debug:container")
         self.assertEqual(creation["locator"]["path"], "/definitions/fixture.factory_product/factory_service")
-        self.assertEqual(self.facts("references", "service:.fixture.store", "created_by"), [creation])
+        self.assertEqual(self.facts("usages", "service:.fixture.store", "created_by"), [creation])
 
         configured = (
             ("cache.system", "created_by", "factory_class", "method",
@@ -505,9 +511,8 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                     else "debug:container",
                     "path": f"/definitions/{service}/{path}",
                 })
-                self.assertIn(fact, self.facts("references", target, relation))
-                self.assertTrue(all(row["producer"] == "php" for row in
-                                    self.query("callers", target)["occurrences"]))
+                self.assertIn(fact, self.facts("usages", target, relation))
+                self.assertTrue(all(row["producer"] == "php" for row in self.facts("usages", target, "calls")))
 
     def expect_failure(self, run, diagnostic):
         self.assertNotEqual(run.returncode, 0)
@@ -517,7 +522,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
 
     def test_unknown_subject(self):
         for mode in ((), ("--diagnostics",)):
-            self.expect_failure(self.run_cli(*mode, "references", r"Fixture\MissingSubject"), "unknown")
+            self.expect_failure(self.run_cli(*mode, "usages", r"Fixture\MissingSubject"), "unknown")
 
     def write_failing_source(self, root, command, condition, status, payload):
         shutil.copytree(FIXTURE / "src", root / "src")
@@ -731,7 +736,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(report["checks"][-1]["examined"] + listed, templates)
 
     def uses(self, subject, *args, cwd=FIXTURE):
-        run = subprocess.run([self.binary, "references", f"template:{subject}", "--json", *args],
+        run = subprocess.run([self.binary, "usages", f"template:{subject}", "--json", *args],
                              cwd=cwd, capture_output=True)
         self.assertEqual((run.returncode, run.stderr), (0, b""))
         return json.loads(run.stdout)
@@ -781,9 +786,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(places(menu), [
             ("loading_site", pages, show, home, ["templates/pages/home.html.twig"])])
 
-        diagnosed = subprocess.run([self.binary, "references", "template:pages/home.html.twig", "--diagnostics"],
+        diagnosed = subprocess.run([self.binary, "usages", "template:pages/home.html.twig", "--diagnostics"],
                                    cwd=FIXTURE, capture_output=True, text=True)
-        self.assertEqual(diagnosed.stdout, self.text("references", "template:pages/home.html.twig"))
+        self.assertEqual(diagnosed.stdout, self.text("usages", "template:pages/home.html.twig"))
         self.assertEqual(diagnosed.stdout.splitlines()[-1],
                          r"src/Pages.php:23: loading_site in Fixture\Pages::show; "
                          r"routes fixture.pages.home (Fixture\Pages::home)")
@@ -799,9 +804,9 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 root = Path(directory)
                 self.write_failing_source(root, command, "", status, payload)
                 shutil.copytree(FIXTURE / "templates", root / "templates")
-                callers = self.run_cli("callers", SAVE, cwd=root)
-                self.assertEqual(callers.stdout, self.run_cli("callers", SAVE).stdout)
-                run = subprocess.run([self.binary, "references", "template:pages/home.html.twig", "--json"],
+                usages = json.loads(self.run_cli("usages", SAVE, cwd=root).stdout)
+                self.assertEqual(usages["occurrences"], self.query("usages", SAVE)["occurrences"])
+                run = subprocess.run([self.binary, "usages", "template:pages/home.html.twig", "--json"],
                                      cwd=root, capture_output=True)
                 if command == "debug:twig":
                     self.expect_failure(run, command)
@@ -812,17 +817,29 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 self.assertEqual((place["source"]["name"], place.get("routes")), (r"Fixture\Pages::show", None))
                 self.assertIn({"reason": "router_export_unavailable", "count": 1}, answer["undecided"])
 
-    def test_template_subject_is_only_for_references(self):
+    def test_rejected_commands_and_subjects(self):
+        moved = "symgraph usages <subject>"
+        callable_only = "--arg requires a php method or function"
         with TemporaryDirectory() as directory:
             for arguments, diagnostic in (
-                *(((query, "template:pages/home.html.twig"), "only references")
-                  for query in ("dependencies", "callers", "origins")),
-                (("references", SAVE, "--php-version", "8.5"), "--php-version is only accepted by"),
-                (("references", "template:a", "--arg", "0=value"), "only accepted by callers"),
+                *((("references", SAVE, *options), moved)
+                  for options in ((), ("--help",), ("--arg", "0=value"), ("--project", MARKER))),
+                *((("callers", SAVE, *options), "symgraph usages <callable>")
+                  for options in ((), ("--help",), ("--arg", "0=value"), ("--console", MARKER))),
+                *((("origins", HANDLER, *options), "symgraph usages <callable>") for options in ((), ("-h",))),
+                *((("dependencies", subject), moved)
+                  for subject in (EVENT, r"message:Fixture\Job", "template:pages/home.html.twig")),
+                *((("usages", subject, "--arg", "0=value"), callable_only)
+                  for subject in ("service:a", EVENT, r"message:Fixture\Job", "template:pages/home.html.twig")),
+                (("dependencies", SAVE, "--arg", "0=value"), "--arg is only accepted by usages"),
+                (("usages", SAVE, "--calls"), "unknown option"),
+                (("usages", SAVE, "--php-version", "8.5"), "--php-version is only accepted by"),
             ):
                 with self.subTest(arguments=arguments):
-                    self.expect_failure(self.run_cli(*arguments, cwd=directory), diagnostic)
-        self.expect_failure(self.run_cli("references", "template:missing.html.twig"), "unknown subject")
+                    run = subprocess.run([self.binary, *arguments], cwd=directory, capture_output=True)
+                    self.expect_failure(run, diagnostic)
+        self.expect_failure(self.run_cli("usages", r"Fixture\Store", "--arg", "0=value"), callable_only)
+        self.expect_failure(self.run_cli("usages", "template:missing.html.twig"), "unknown subject")
 
     def test_analyze_without_route_export(self):
         for status, payload in ((7, MARKER), (0, MARKER), (0, json.dumps([MARKER]))):
@@ -992,7 +1009,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
         self.assertEqual(self.success(self.cli("daemon", "stop", root=root)), b"")
 
     def callers(self, *args, **kwargs):
-        return self.cli(*args, "callers", SAVE, **kwargs)
+        return self.cli(*args, "usages", SAVE, **kwargs)
 
     def count(self, result):
         return json.loads(self.success(result))["total"]
@@ -1078,6 +1095,8 @@ echo json_encode(['definitions' => ['fixture.service' => [
         filtered = self.callers(*filters, "--offset", "1", "--limit", "2", "--diagnostics")
         self.assertEqual(self.diagnostics(filtered)["cache_outcome"], "hit")
         page = json.loads(filtered.stdout)
+        self.assertIs(page["filtered"], True)
+        self.assertNotIn("filtered", full)
         self.assertEqual(page["total"], 6)
         self.assertEqual(page["occurrences"], expected[1:3])
         self.assertTrue(page["truncated"])
@@ -1106,13 +1125,11 @@ echo json_encode(['definitions' => ['fixture.service' => [
         )), filtered.stdout)
 
         for args in (
-            ("callers", SAVE, "--arg"),
-            ("callers", SAVE, "--arg", "SYNTHETIC_FILTER_VALUE"),
-            ("callers", SAVE, "--arg=+0=SYNTHETIC_FILTER_VALUE"),
-            ("callers", SAVE, "--arg=999999999999999999999999=SYNTHETIC_FILTER_VALUE"),
-            ("references", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
+            ("usages", SAVE, "--arg"),
+            ("usages", SAVE, "--arg", "SYNTHETIC_FILTER_VALUE"),
+            ("usages", SAVE, "--arg=+0=SYNTHETIC_FILTER_VALUE"),
+            ("usages", SAVE, "--arg=999999999999999999999999=SYNTHETIC_FILTER_VALUE"),
             ("dependencies", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
-            ("origins", SAVE, "--arg=0=SYNTHETIC_FILTER_VALUE"),
             ("rebuild", "--arg=0=SYNTHETIC_FILTER_VALUE"),
             ("daemon", "stop", "--arg=0=SYNTHETIC_FILTER_VALUE"),
         ):
@@ -1122,7 +1139,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
                 self.assertEqual(result.stdout, b"")
                 self.assertNotIn(b"SYNTHETIC_FILTER_VALUE", result.stderr)
 
-    def test_origins_parity(self):
+    def test_listener_usages_parity(self):
         for name in ("src", "vendor"):
             shutil.copytree(FIXTURE / name, self.root / name, dirs_exist_ok=True)
         shutil.copyfile(FIXTURE / "composer.json", self.root / "composer.json")
@@ -1133,30 +1150,32 @@ echo json_encode(['definitions' => ['fixture.service' => [
     'type' => 'closure', 'class' => 'Fixture\Listener', 'name' => 'onEvent', 'priority' => 11
 ]]]);""",
         ))
-        result = self.cli("origins", HANDLER, "--diagnostics")
+        result = self.cli("usages", HANDLER, "--diagnostics")
         self.assertEqual(self.diagnostics(result)["execution_mode"], "daemon")
-        self.assertEqual(result.stdout, self.success(self.cli("origins", HANDLER, "--standalone")))
+        self.assertEqual(result.stdout, self.success(self.cli("usages", HANDLER, "--standalone")))
         answer = json.loads(result.stdout)
-        self.assertEqual(answer["total"], 5)
-        self.assertEqual(len(answer["registrations"]), 1)
+        self.assertEqual(answer["relations"], [
+            {"relation": "listened_by", "count": 1}, {"relation": "dispatches", "count": 5},
+        ])
+        dispatches = answer["occurrences"][1:]
         def location(fact):
             locator = fact["locator"]
             return locator["path"], locator["line"]
 
         self.assertCountEqual(
-            [location(fact) for fact in answer["occurrences"]],
+            [location(fact) for fact in dispatches],
             [("src/Processor.php", 16), ("src/Processor.php", 27),
              ("src/WiredDispatch.php", 22), ("src/WiredDispatch.php", 24),
              ("src/WiredDispatch.php", 30)],
         )
-        wrapped, = [fact for fact in answer["occurrences"]
+        wrapped, = [fact for fact in dispatches
                     if fact["source"]["name"] == r"Fixture\WiredDispatch::throughWrapper"]
         self.assertCountEqual(
             [(path["dispatch"]["path"], path["dispatch"]["line"])
              for path in wrapped["details"]["dispatch_path"]],
             [("src/WiredDispatch.php", 36), ("src/WiredDispatch.php", 37)],
         )
-        for fact in answer["occurrences"]:
+        for fact in dispatches:
             self.assertEqual(fact["resolution"], "possible")
             self.assertEqual(names(fact), {"fixture.named"})
             details = fact.get("details", {})
@@ -1164,9 +1183,9 @@ echo json_encode(['definitions' => ['fixture.service' => [
             for path in details.get("dispatch_path", []):
                 self.assertNotIn("dispatcher", path)
         for mode in ((), ("--standalone",)):
-            error = self.cli("origins", r"Fixture\Listener", *mode)
+            error = self.cli("usages", r"Fixture\Listener", "--arg", "0=value", *mode)
             self.assertNotEqual(error.returncode, 0)
-            self.assertEqual(error.stderr, b"origins requires a PHP method or function\n")
+            self.assertEqual(error.stderr, b"--arg requires a PHP method or function\n")
 
     def test_cache_and_output(self):
         cold = self.callers("--diagnostics")
@@ -1190,7 +1209,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
         slow_git.unlink()
 
         self.stop(self.root)
-        errors = [self.cli(*flags, "references", r"Fixture\Missing")
+        errors = [self.cli(*flags, "usages", r"Fixture\Missing")
                   for flags in ((), (), ("--standalone",))]
         for error in errors:
             self.assertNotEqual(error.returncode, 0)
@@ -1250,7 +1269,7 @@ if ($argv[1] === 'debug:router') {
         links.write_text("\n" + source % "gone")
         finding, = report()["findings"]
         self.assertEqual((finding["subject"]["name"], finding["locator"]["line"]), ("gone", 3))
-        cached = self.cli("callers", callers, "--diagnostics")
+        cached = self.cli("usages", callers, "--diagnostics")
         self.assertEqual(self.diagnostics(cached)["cache_outcome"], "hit")
         self.assertEqual([call["locator"]["line"] for call in json.loads(cached.stdout)["occurrences"]], [3])
 
@@ -1297,7 +1316,7 @@ if ($argv[1] === 'debug:router') {
                     self.assertEqual(run.stdout, report, run.stderr)
                     self.assertLessEqual({"execution_mode": "standalone", "reason": "daemon_unavailable"}.items(),
                                          self.diagnostics(run).items())
-                    for command in (("rebuild",), ("callers", SAVE), ("references", "template:a.html.twig")):
+                    for command in (("rebuild",), ("usages", SAVE), ("usages", "template:a.html.twig")):
                         failed = self.cli(*command)
                         self.assertEqual((failed.returncode, failed.stdout, failed.stderr), (1, b"", error))
                 finally:
@@ -1347,7 +1366,7 @@ if ($argv[1] === 'debug:router') {
                          "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "--no-gpg-sign", "-m", "Fixture")):
             subprocess.run(["git", *command], cwd=root, env=environment, check=True)
         self.addCleanup(self.stop, root)
-        query = ("references", "template:pages/contact.html.twig")
+        query = ("usages", "template:pages/contact.html.twig")
 
         def answer(*options):
             return json.loads(self.success(self.cli(*query, *options, root=root, env=environment)))
@@ -1371,7 +1390,7 @@ if ($argv[1] === 'debug:router') {
             "function versioned(EventDispatcherInterface $dispatcher): void"
             " { $dispatcher->dispatch(...[new \\stdClass()], eventName: 'fixture.versioned'); }\n"
         )
-        query = ("references", "event:fixture.versioned", "--diagnostics")
+        query = ("usages", "event:fixture.versioned", "--diagnostics")
         self.success(self.cli("analyze", "--php-version=8.0"))
         self.assertIn(b"unknown subject", self.cli(*query).stderr)
         self.assertEqual(self.success(self.cli("rebuild")), b"")
@@ -1405,8 +1424,8 @@ if ($argv[1] === 'debug:router') {
 
         built = {"execution_mode": "daemon", "cache_outcome": "built"}
         hit = {"execution_mode": "daemon", "cache_outcome": "hit"}
-        cli("callers", SAVE, reason="started", **built)
-        home = cli("references", "template:pages/home.html.twig", **hit)
+        cli("usages", SAVE, reason="started", **built)
+        home = cli("usages", "template:pages/home.html.twig", **hit)
         self.assertEqual(home["total"], 1)
 
         report = cli("analyze", "--php-version", "8.5", reason="restarted", **built)
@@ -1430,13 +1449,13 @@ if ($argv[1] === 'debug:router') {
             "function name(): string { return 'pages/contact.html.twig'; }\n"
             "function send(): string { return $this->name(); } }\n"
         )
-        self.assertNotEqual(self.cli("callers", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
+        self.assertNotEqual(self.cli("usages", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
         edited = cli("analyze", reason="restarted", **built)
         self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 1)
-        self.assertEqual(cli("callers", r"Fixture\Report::name", **hit)["total"], 1)
+        self.assertEqual(cli("usages", r"Fixture\Report::name", **hit)["total"], 1)
         for options, mode in (((), hit), (("--standalone",), {"execution_mode": "standalone"})):
             with self.subTest(options=options):
-                markdown = cli("references", f"template:{content}", *options, **mode)
+                markdown = cli("usages", f"template:{content}", *options, **mode)
                 body = "vendor/symfony/twig-bridge/Resources/views/Email/zurb_2/notification/body.html.twig"
                 self.assertIn(("loading_site", body),
                               [(place["group"], place["locator"]["path"]) for place in markdown["places"]])
@@ -1445,7 +1464,7 @@ if ($argv[1] === 'debug:router') {
                 self.assertIn("vendor/symfony/twig-bridge/Mime/NotificationEmail.php",
                               [place["locator"]["path"] for place in above["places"]])
 
-                contact = cli("references", "template:pages/contact.html.twig", *options, **mode)
+                contact = cli("usages", "template:pages/contact.html.twig", *options, **mode)
                 self.assertIn(("named", r"Fixture\Report::name"),
                               [(place["group"], place["source"]["name"]) for place in contact["places"]])
                 callers = suggested(contact, **mode)["method_without_route"]
@@ -1453,11 +1472,11 @@ if ($argv[1] === 'debug:router') {
                                  [r"Fixture\Report::send"])
 
         # The process without a daemon gives the same output, suggested commands included.
-        contact = cli("references", "template:pages/contact.html.twig", **hit)
+        contact = cli("usages", "template:pages/contact.html.twig", **hit)
         endpoint = self.daemon_endpoint(root)
         (root / "tree-id").unlink()
         fallback = {"execution_mode": "standalone", "reason": "git_tree_unavailable"}
-        self.assertEqual(cli("references", "template:pages/contact.html.twig", **fallback), contact)
+        self.assertEqual(cli("usages", "template:pages/contact.html.twig", **fallback), contact)
         self.assertEqual(cli("analyze", **fallback), edited)
 
         # Without a usable daemon, the suggested commands do not need one either.
@@ -1587,7 +1606,7 @@ require 'bin/console';
         self.assertEqual(self.diagnostics(daemon)["reason"], "started")
         self.assertEqual(fallback.stdout, recheck_fallback.stdout)
         self.assertEqual(fallback.stdout, daemon.stdout)
-        products = self.cli("references", "service:fixture.factory", *prefix, root=self.directory)
+        products = self.cli("usages", "service:fixture.factory", *prefix, root=self.directory)
         creation, = json.loads(self.success(products))["occurrences"]
         self.assertEqual(creation["relation"], "created_by")
         self.assertEqual(creation["source"]["name"], "fixture.service")
@@ -1632,13 +1651,13 @@ require 'bin/console';
             (("--project=missing", "--console='"), b"invalid --console"),
         ):
             with self.subTest(options=options):
-                result = self.cli("callers", SAVE, *options)
+                result = self.cli("usages", SAVE, *options)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(error, result.stderr)
         result = self.cli("daemon", "stop", "--standalone", "--project=missing")
         self.assertIn(b"query options", result.stderr)
-        for command in (("callers", SAVE), ("rebuild",), ("daemon", "stop")):
+        for command in (("usages", SAVE), ("rebuild",), ("daemon", "stop")):
             result = self.cli(*command, "--php-version=8.5", "--project=missing")
             self.assertIn(b"only accepted by analyze", result.stderr)
 

@@ -31,17 +31,18 @@ Substitute your project's fully qualified PHP names and exact Symfony keys. Appl
 
 | Question | Command |
 | --- | --- |
-| Where does PHP directly call this method? | `symgraph callers 'App\Repository\OrderRepository::save'` |
-| Which services use this service? | `symgraph references 'service:app.order_repository'` |
+| Where is this method called or used? | `symgraph usages 'App\Repository\OrderRepository::save'` |
+| Which calls pass this string as the first argument? | `symgraph usages 'App\Repository\OrderRepository::save' --arg 0=paid` |
+| Which services use this service? | `symgraph usages 'service:app.order_repository'` |
 | Which factory creates this service and which methods are configured? | `symgraph dependencies 'service:app.order_repository'` |
-| Which listeners are registered for an event? | `symgraph dependencies 'event:kernel.request'` |
-| Where is the event dispatched? | `symgraph references 'event:kernel.request'` |
-| Which events is a listener registered for? | `symgraph references 'App\EventListener\OrderListener::onOrderCreated'` |
-| Which dispatches could reach that listener? | `symgraph origins 'App\EventListener\OrderListener::onOrderCreated'` |
-| Which handlers and transports are configured for a message? | `symgraph dependencies 'message:App\Message\ShipOrder'` |
-| Where is the message dispatched? | `symgraph references 'message:App\Message\ShipOrder'` |
-| Which dispatches could reach a handler on its bus? | `symgraph origins 'App\MessageHandler\ShipOrderHandler::__invoke'` |
-| Which code and routes lead to a Twig template? | `symgraph references 'template:emails/order.html.twig'` |
+| What does this method call and dispatch? | `symgraph dependencies 'App\Service\Checkout::confirm'` |
+| Which listeners react to an event, and where is it dispatched? | `symgraph usages 'event:kernel.request'` |
+| Which events does a listener receive, and which dispatches could reach it? | `symgraph usages 'App\EventListener\OrderListener::onPaid'` |
+| Which handlers and transports does a message have, and where is it dispatched? | `symgraph usages 'message:App\Message\ShipOrder'` |
+| Which dispatches could reach a handler on its bus? | `symgraph usages 'App\MessageHandler\ShipOrderHandler::__invoke'` |
+| Which code and routes lead to a Twig template? | `symgraph usages 'template:emails/order.html.twig'` |
+
+`usages` finds everything that uses the subject, and `dependencies` everything that the subject uses. An event, a message or a template has only usages.
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
@@ -54,7 +55,7 @@ If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`
 The output is text for people and coding agents. The first line has the totals, and each occurrence is one line that starts with its place, so `grep` works on paths and names.
 
 ~~~text
-callers App\Repository\OrderRepository::save (src/Repository/OrderRepository.php:24): 2 total
+usages App\Repository\OrderRepository::save (src/Repository/OrderRepository.php:24): 2 total (2 calls)
 
 src/Service/Checkout.php:41: App\Service\Checkout::confirm calls App\Repository\OrderRepository::save
 src/Service/Refund.php:18: App\Service\Refund::run calls App\Repository\OrderRepository::save [possible]
@@ -64,24 +65,37 @@ A place is a PHP `path:line`, or a Console export command and a JSON Pointer int
 
 Add `--json` to any command to get one JSON object with every field, such as byte offsets. Scripts should use it, because the text can change between versions.
 
-For service dependencies, `created_by` identifies a factory service, static method or function. Each `configured_call` records a position in the service’s method list. Use `references` on the factory service ID or PHP callable to find its consumers. Only direct PHP invocations appear in `callers`.
+For service dependencies, `created_by` identifies a factory service, static method or function. Each `configured_call` records a position in the service’s method list. Use `usages` on the factory service ID or PHP callable to find its consumers. The group `calls` has only direct PHP invocations.
 
 Read a target without a mark as resolved within the scope of its source. A `[possible]` target is a candidate. An `[unresolved]` occurrence can still carry useful details. For example, an anonymous event listener can have `callable_type=closure` and a known priority even when it has no named PHP target.
 
-Queries default to `--offset 0` and `--limit 50`. The total counts all matching occurrences, and the second line names the offset of the next page when one remains. When `incomplete sources` lists a source, use the reported matches and check that source before claiming an exhaustive list or absence of uses.
+Queries default to `--offset 0` and `--limit 50`. The total counts all matching occurrences, and the second line names the offset of the next page when one remains. `incomplete sources` names each source that can miss matches, with the relations concerned. Check that source before you rely on a complete list or on the absence of one of these relations.
 
 ### Events and Messenger
 
-Use `origins` to find indexed PHP dispatch sites for a listener. Match each dispatch target to a Console registration under `registrations:` by exact dispatcher scope and event key. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible origin describes a static call path. Runtime delivery requires separate evidence.
+The usages of an event or a listener have the registrations first and then the dispatches.
 
-Use `message:<key>` with the exact, case-sensitive Messenger key. `references` finds direct PHP dispatches and possible paths through one PHP method wrapper across buses, including dispatches of types that match a configured parent, interface or wildcard key. `dependencies` shows configured handlers and sender routes. Use `origins` on a handler to find dispatches that match the registered message key on the confirmed bus. `callers` still shows only direct PHP calls. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
+~~~text
+usages App\EventListener\OrderListener::onPaid (src/EventListener/OrderListener.php:9): 3 total (1 listened_by, 2 dispatches)
+
+listened_by:
+debug:event-dispatcher /order.paid/0: event:order.paid listened_by App\EventListener\OrderListener::onPaid; priority=11, position=0
+
+dispatches:
+src/Service/Checkout.php:42: App\Service\Checkout::confirm dispatches event:order.paid [possible]
+src/Service/Import.php:18: App\Service\Import::run dispatches event:order.paid [possible]
+~~~
+
+Each dispatch names its event, and a registration of the listener has the same event and dispatcher. Queries using `event:<key>` select the default dispatcher. Indexing runs one extra Console listener export for each confirmed additional dispatcher available through the stock command locator. A possible dispatch describes a static call path. Runtime delivery requires separate evidence.
+
+Use `message:<key>` with the exact, case-sensitive Messenger key. Its usages are the configured handlers and sender routes, and the direct PHP dispatches and possible paths through one PHP method wrapper across buses. They include dispatches of types that match a configured parent, interface or wildcard key. The usages of a handler have its registrations and the dispatches that match the registered message key on the confirmed bus. Messenger routes and registrations describe configuration. Runtime delivery requires separate evidence.
 
 ### Twig templates
 
 Use `template:<name>` with a loader name or a project path. The answer follows the template through the templates that include, extend or embed it to the code outside project templates, and names the routes that can run this code.
 
 ~~~text
-references template:./templates/shop/_price.html.twig: 2 places (1 loading_site, 1 named, 0 possible), 1 place in project templates
+usages template:./templates/shop/_price.html.twig: 2 places (1 loading_site, 1 named, 0 possible), 1 place in project templates
 
 src/Controller/CartController.php:31: loading_site in App\Controller\CartController::show; routes cart_show; via templates/cart/show.html.twig:12
 src/Grid/ProductGrid.php:18: named in App\Grid\ProductGrid::columns
@@ -92,7 +106,7 @@ templates/cart/show.html.twig:12: loading_site
 
 At a `loading_site` the code gives the name to Symfony or Twig to load it. A `named` place only contains the name, and a `possible` place can name the template with an unknown part.
 
-A line that starts with `hint:` ends with a command that is ready to run. In this answer it leads one step up, to the code behind a vendor template or to the callers of a method without a route.
+A line that starts with `hint:` ends with a command that is ready to run. In this answer it leads one step up, to the code behind a vendor template or to the usages of a method without a route.
 
 ## Check the current files
 
@@ -123,8 +137,8 @@ The first query or `analyze` starts a local daemon over a Unix socket. It keeps 
 | Need | Command |
 | --- | --- |
 | Include local edits in subsequent queries with a readable committed `HEAD^{tree}` | `symgraph rebuild` or `symgraph analyze` |
-| Read current files once without changing the cache | `symgraph --standalone dependencies 'event:kernel.request'` |
-| Inspect coverage and timings on stderr | `symgraph --diagnostics dependencies 'event:kernel.request'` |
+| Read current files once without changing the cache | `symgraph --standalone usages 'event:kernel.request'` |
+| Inspect coverage and timings on stderr | `symgraph --diagnostics usages 'event:kernel.request'` |
 | Release the snapshot | `symgraph daemon stop` |
 
 ## Updates

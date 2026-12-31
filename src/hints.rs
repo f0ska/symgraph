@@ -1,7 +1,7 @@
 //! The command of a query that a report or an answer suggests.
 
 use serde::{Deserialize, Serialize};
-use symgraph_graph::{Query, Suggestion};
+use symgraph_graph::{Kind, Suggestion};
 
 /// What a suggested command repeats from the current one, so that it runs unchanged in the same
 /// shell and directory.
@@ -36,12 +36,11 @@ impl Command {
 
     fn of(&self, suggestion: &Suggestion) -> String {
         let subject = &suggestion.subject;
-        let (query, subject) = if suggestion.query == Query::Callers {
-            ("callers", subject.name.clone())
-        } else {
-            ("references", crate::application::template_subject(subject))
+        let subject = match subject.kind {
+            Kind::Template => crate::application::template_subject(subject),
+            _ => subject.name.clone(),
         };
-        let mut words = vec![self.program.clone(), query.to_owned(), subject];
+        let mut words = vec![self.program.clone(), "usages".into(), subject];
         if self.standalone {
             words.push("--standalone".into());
         }
@@ -72,13 +71,13 @@ fn quoted(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use symgraph_graph::{Identity, Kind};
+    use symgraph_graph::Identity;
 
     use super::*;
 
     #[test]
     fn command_repeats_the_selection_with_shell_quotes() {
-        let words = |standalone, query, subject| {
+        let words = |standalone, subject| {
             let command = Command {
                 program: "./my tools/symgraph".into(),
                 project: Some("--odd".into()),
@@ -89,17 +88,16 @@ mod tests {
                 check: None,
                 reason: "reason",
                 count: 1,
-                query,
                 subject,
             };
             shlex::split(&command.of(&suggestion)).unwrap()
         };
         let template = Identity::new(Kind::Template, "templates/it's $x.twig");
         assert_eq!(
-            words(false, Query::References, template),
+            words(false, template),
             [
                 "./my tools/symgraph",
-                "references",
+                "usages",
                 "template:./templates/it's $x.twig",
                 "--project=--odd",
                 "--console",
@@ -107,14 +105,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            words(
-                true,
-                Query::Callers,
-                Identity::new(Kind::Method, r"App\Mail::send")
-            ),
+            words(true, Identity::new(Kind::Method, r"App\Mail::send")),
             [
                 "./my tools/symgraph",
-                "callers",
+                "usages",
                 r"App\Mail::send",
                 "--standalone",
                 "--project=--odd",

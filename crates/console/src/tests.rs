@@ -787,12 +787,13 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
         ("Example\\Base::handle", true),
     ] {
         let answer = graph
-            .answer(Query::References, subject, NonZeroUsize::MIN, 0, &[])
+            .answer(Query::Usages, subject, NonZeroUsize::MIN, 0, &[])
             .unwrap();
         assert_eq!(
             answer
                 .incomplete_sources
-                .contains(&Producer::EventDispatcher),
+                .iter()
+                .any(|incomplete| incomplete.source == Producer::EventDispatcher),
             incomplete,
             "{subject}"
         );
@@ -1298,10 +1299,10 @@ fn partial_configured_methods_constrain_reference_gaps() {
                 ("Other::different", class.is_none() && method.is_none()),
             ] {
                 let result = graph
-                    .answer(Query::References, subject, NonZeroUsize::MIN, 0, &[])
+                    .answer(Query::Usages, subject, NonZeroUsize::MIN, 0, &[])
                     .unwrap();
                 assert_eq!(
-                    result.incomplete_sources.contains(&Producer::Container),
+                    !result.incomplete_sources.is_empty(),
                     incomplete,
                     "{relation:?} {class:?} {method:?} {subject}"
                 );

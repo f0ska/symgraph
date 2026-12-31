@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use crate::{
-    Evidence, Identity, Kind, Locator, Query, SourceFailure, Suggestion,
+    Evidence, Identity, Kind, Locator, SourceFailure, Suggestion,
     template_links::{Link, LinkBy, Links, twig_path},
     template_uses::TemplateUses,
 };
@@ -187,7 +187,6 @@ fn suggestions(evidence: &[Evidence], links: &Links<'_>, decisions: &Decisions) 
                 check: Some(CHECK),
                 reason,
                 count: 1,
-                query: Query::References,
                 subject: Identity::new(Kind::Template, path),
             }),
         }

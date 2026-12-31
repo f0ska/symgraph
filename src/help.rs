@@ -12,10 +12,8 @@ const SELECTION: &str = r#"  --project DIR   Symfony application directory (defa
 const COMMANDS: &str = r#"
 Use the same selection for every command.
 
-  symgraph references <subject>     Find uses, registrations and possible dispatch origins
-  symgraph dependencies <subject>   Find outgoing dependencies
-  symgraph callers <callable>       Find direct PHP calls
-  symgraph origins <callable>       Find dispatches for registered listeners and message handlers
+  symgraph usages <subject>         Find everything that uses the subject
+  symgraph dependencies <subject>   Find everything that the subject uses
 
   symgraph analyze                  Check current files for broken links, entity null mismatches,
                                     certain PHP errors, deprecated PHP and unused Twig templates
@@ -25,23 +23,33 @@ Use the same selection for every command.
 
 Run symgraph <command> --help for the arguments and options of one command.
 
-Use a fully qualified PHP name, 'service:<id>', 'event:<key>', 'message:<key>' or, with references,
-'template:<name>'.
-The 'event:<key>' subject selects the default dispatcher.
+A subject is a fully qualified PHP name, 'service:<id>' or, with usages, 'event:<key>',
+'message:<key>' or 'template:<name>'.
+
+What usages shows
+  Method or function    Its calls, registrations and references
+  Listener or handler   Also the dispatches of its events or messages
+  Class, service        The places that name, extend, inject, configure or create it
+  Event                 Its listeners and dispatches
+  Message               Its handlers, routes and dispatches
+  Twig template         The code that renders it, through other templates and with its routes
+
+  symgraph usages 'App\EventListener\OrderListener::onOrderCreated'
+  symgraph usages 'App\Repository\OrderRepository::save' --limit 10
+  symgraph usages 'event:kernel.request'
+  symgraph usages 'template:emails/order.html.twig'
+
+An event is one of the default dispatcher.
 Each indexed additional dispatcher costs one extra Console export per build.
-Message references show direct dispatches and possible origins through one PHP wrapper across buses.
-Message dependencies show configured handlers and sender routes.
-Messenger origins match registered type and wildcard keys on a confirmed bus.
+A dispatch is found at its call or through one PHP wrapper.
+Dispatches of a message match a handler by type and wildcard keys on a confirmed bus.
 Messenger facts describe dispatch sites and configuration. Runtime delivery requires separate evidence.
-Use the PHP callable name to find dispatch sites for a listener or message handler.
-  symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
-  symgraph callers 'App\Repository\OrderRepository::save' --limit 10
-  symgraph references 'template:emails/order.html.twig'
 
 Query options
 "#;
 
-const ARGUMENT_FILTER: &str = r#"  --arg INDEX=VALUE  Require an exact known string at a zero-based position (callers only, repeatable)
+const ARGUMENT_FILTER: &str = r#"  --arg INDEX=VALUE  Find only the calls of a method or function with this exact known string at a
+                  zero-based position (usages only, repeatable)
 "#;
 
 const PAGE: &str = r#"  --limit N       Return at most N occurrences (default 50)
@@ -103,55 +111,45 @@ While one is known, each command names it in one line on stderr.
 Set SYMGRAPH_NO_UPDATE_CHECK=1 to disable the check and this line.
 "#;
 
-const REFERENCES: &str = r#"Usage: symgraph references <subject> [options]
+const USAGES: &str = r#"Usage: symgraph usages <subject> [options]
 
-Find uses, registrations and possible dispatch origins of a subject.
-For a Twig template, find the code that leads to it, through other templates and with its routes.
+Find everything that uses a subject, in groups by relation.
 
 Arguments
-  <subject>       A fully qualified PHP name, 'service:<id>', 'event:<key>', 'message:<key>'
-                  or 'template:<name>' with a loader name or a path, where './' starts a path
+  <subject>       What the answer shows depends on the subject
+    'App\Service\Order::pay'  Calls, registrations and references of a method or function. For a
+                              listener or handler, also the dispatches of its events or messages.
+                              An invokable class needs '::__invoke'
+    'App\Service\Order'       The places that name, extend, inject, configure or create a class
+    'service:<id>'            The same for a service
+    'event:<key>'             The listeners and dispatches of an event
+    'message:<key>'           The handlers, routes and dispatches of a message
+    'template:<name>'         The code that renders a Twig template, through other templates and
+                              with its routes. Takes a loader name or a path, './' starts a path
 
-  symgraph references 'App\Repository\OrderRepository'
-  symgraph references 'event:kernel.request'
-  symgraph references 'template:emails/order.html.twig'
-  symgraph references 'template:./templates/emails/order.html.twig'
+  symgraph usages 'App\EventListener\OrderListener::onOrderCreated'
+  symgraph usages 'App\Repository\OrderRepository::save' --arg 0=draft
+  symgraph usages 'event:kernel.request'
+  symgraph usages 'template:./templates/emails/order.html.twig'
 
+An incomplete source names the relations that can miss matches. The other relations have no known
+gap in that source.
 In a template query, --limit and --offset apply to its places and to its places in project
 templates.
 "#;
 
 const DEPENDENCIES: &str = r#"Usage: symgraph dependencies <subject> [options]
 
-Find the outgoing dependencies of a subject. For an event, these are its listeners.
-For a message, these are its handlers and sender routes.
+Find everything that a class, a method, a function or a service uses.
 
 Arguments
-  <subject>       A fully qualified PHP name, 'service:<id>', 'event:<key>' or 'message:<key>'
+  <subject>       A fully qualified PHP name or 'service:<id>'
 
   symgraph dependencies 'App\Service\OrderService::create'
-  symgraph dependencies 'event:kernel.request'
-"#;
+  symgraph dependencies 'service:App\Service\OrderService'
 
-const CALLERS: &str = r#"Usage: symgraph callers <callable> [options]
-
-Find direct PHP calls of a function or method.
-
-Arguments
-  <callable>      A fully qualified PHP function or method name
-
-  symgraph callers 'App\Repository\OrderRepository::save' --limit 10
-"#;
-
-const ORIGINS: &str = r#"Usage: symgraph origins <callable> [options]
-
-Find the dispatch sites of the events or messages that a listener or handler is registered for.
-
-Arguments
-  <callable>      The fully qualified PHP method or function name of a listener or message handler,
-                  with '::__invoke' for an invokable class
-
-  symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
+For the listeners of an event, the handlers and routes of a message or the code that renders a
+template, run symgraph usages with 'event:<key>', 'message:<key>' or 'template:<name>'.
 "#;
 
 const ANALYZE: &str = r#"Usage: symgraph analyze [options]
@@ -226,11 +224,8 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             #[cfg(feature = "self-update")]
             UPDATES,
         ],
-        Some("references") => &query(REFERENCES),
-        Some("dependencies") => &query(DEPENDENCIES),
-        Some("origins") => &query(ORIGINS),
-        Some("callers") => &[
-            CALLERS,
+        Some("usages") => &[
+            USAGES,
             OPTIONS,
             ARGUMENT_FILTER,
             PAGE,
@@ -239,6 +234,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             FILTERED,
             EXIT_STATUS,
         ],
+        Some("dependencies") => &[DEPENDENCIES, OPTIONS, PAGE, SELECTION, OUTPUT, EXIT_STATUS],
         Some("analyze") => &[
             ANALYZE,
             OPTIONS,
@@ -257,10 +253,6 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
     Ok(Some(sections.concat()))
 }
 
-fn query(usage: &'static str) -> [&'static str; 6] {
-    [usage, OPTIONS, PAGE, SELECTION, OUTPUT, EXIT_STATUS]
-}
-
 fn control(usage: &'static str) -> [&'static str; 5] {
     [usage, OPTIONS, SELECTION, OUTPUT, CONTROL_EXIT_STATUS]
 }
@@ -270,7 +262,7 @@ fn is_help(arg: &str) -> bool {
 }
 
 /// Returns the first operand, which names the command.
-fn command(args: &[String]) -> Option<&str> {
+pub(crate) fn command(args: &[String]) -> Option<&str> {
     let mut args = args.iter().map(String::as_str).peekable();
     while let Some(arg) = args.next() {
         match arg {

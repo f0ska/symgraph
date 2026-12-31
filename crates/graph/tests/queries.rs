@@ -36,6 +36,31 @@ fn occurrence(
     }
 }
 
+/// The relations that each incomplete source can miss. None stands for any relation.
+fn incomplete(answer: &Answer<'_>) -> Vec<(Producer, Option<Vec<Relation>>)> {
+    answer
+        .incomplete_sources
+        .iter()
+        .map(|incomplete| {
+            let relations = (!incomplete.any_relation).then(|| incomplete.relations.clone());
+            (incomplete.source, relations)
+        })
+        .collect()
+}
+
+/// A filter that restricts usages to the calls with this first argument.
+fn first_argument(value: &str) -> [(usize, String); 1] {
+    [(0, value.to_owned())]
+}
+
+fn relations(answer: &Answer<'_>) -> Vec<(Relation, usize)> {
+    answer
+        .relations
+        .iter()
+        .map(|group| (group.relation, group.count))
+        .collect()
+}
+
 #[test]
 fn groups_sites_and_filters_direct_invocations_before_limiting() {
     let method = id(Kind::Method, "Example::run");
@@ -74,25 +99,25 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
         ..Evidence::default()
     }]);
 
-    let callers = graph
-        .answer(Query::Callers, r"\example::Run", limit(1), 0, &[])
+    let usages = graph
+        .answer(Query::Usages, r"\example::Run", limit(1), 0, &[])
         .unwrap();
-    assert_eq!(callers.subject, &method);
-    assert_eq!((callers.total, callers.truncated), (2, true));
-    let site_match = &callers.occurrences[0];
+    assert_eq!(usages.subject, &method);
+    assert_eq!((usages.total, usages.truncated), (3, true));
+    let site_match = &usages.occurrences[0];
     assert_eq!(site_match.locator, &site(20));
     assert_eq!(site_match.resolution, "possible");
     assert_eq!(site_match.targets.len(), 1);
     assert_eq!(site_match.targets[0].declaration, Some(&site(1)));
     assert_eq!(site_match.targets[0].target.role, Some(Role::Declared));
-    assert_eq!(callers.unresolved_count, 0);
+    assert_eq!(usages.unresolved_count, 0);
     let filtered = |pairs: &[(usize, &str)]| {
         let filters = pairs
             .iter()
             .map(|&(index, value)| (index, value.into()))
             .collect::<Vec<_>>();
         graph
-            .answer(Query::Callers, &method.name, limit(1), 0, &filters)
+            .answer(Query::Usages, &method.name, limit(1), 0, &filters)
             .unwrap()
     };
     let matched = filtered(&[(0, "Record"), (1, "after"), (1, "after")]);
@@ -108,12 +133,15 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
     ] {
         assert_eq!(filtered(pairs).total, 0);
     }
-    let references = graph
-        .answer(Query::References, "example::run", limit(10), 0, &[])
+    let usages = graph
+        .answer(Query::Usages, "example::run", limit(10), 0, &[])
         .unwrap();
-    assert_eq!(references.total, 3);
+    assert_eq!(
+        relations(&usages),
+        [(Relation::Calls, 2), (Relation::References, 1)]
+    );
     assert!(
-        references
+        usages
             .occurrences
             .iter()
             .all(|item| item.targets.len() == 1)
@@ -187,7 +215,7 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         declarations,
         ..Evidence::default()
     }]);
-    match graph.answer(Query::References, "shared", limit(1), 0, &[]) {
+    match graph.answer(Query::Usages, "shared", limit(1), 0, &[]) {
         Err(LookupError::Ambiguous(candidates)) => assert_eq!(candidates.len(), 2),
         _ => panic!("expected ambiguous name"),
     }
@@ -211,7 +239,7 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         ),
     ] {
         let answer = graph
-            .answer(Query::Dependencies, subject, limit(1), 0, &[])
+            .answer(Query::Usages, subject, limit(1), 0, &[])
             .unwrap();
         assert_eq!(answer.subject, &expected);
         assert_eq!(answer.total, 0);
@@ -236,6 +264,7 @@ fn callable_configuration_gaps_are_scoped_by_owner_and_php_target_kind() {
     })
     .collect();
 
+    let filter = first_argument("value");
     for (relation, kind, method_incomplete, function_incomplete) in [
         (Relation::CreatedBy, Kind::Method, true, false),
         (Relation::CreatedBy, Kind::Function, false, true),
@@ -259,19 +288,19 @@ fn callable_configuration_gaps_are_scoped_by_owner_and_php_target_kind() {
             }],
             ..Evidence::default()
         }]);
-        for (query, subject, incomplete) in [
-            (Query::Dependencies, "service:product", true),
-            (Query::Dependencies, "service:another", false),
-            (Query::References, "service:product", false),
-            (Query::References, "Maker::create", method_incomplete),
-            (Query::References, "build", function_incomplete),
-            (Query::Callers, "Maker::create", false),
-            (Query::Origins, "Maker::create", false),
+        for (query, filters, subject, incomplete) in [
+            (Query::Dependencies, &[][..], "service:product", true),
+            (Query::Dependencies, &[][..], "service:another", false),
+            (Query::Usages, &[][..], "service:product", false),
+            (Query::Usages, &[][..], "Maker::create", method_incomplete),
+            (Query::Usages, &[][..], "build", function_incomplete),
+            (Query::Usages, &filter, "Maker::create", false),
         ] {
-            let answer = graph.answer(query, subject, limit(1), 0, &[]).unwrap();
+            let answer = graph.answer(query, subject, limit(1), 0, filters).unwrap();
+            let expected = incomplete.then(|| (Producer::Container, Some(vec![relation])));
             assert_eq!(
-                answer.incomplete_sources.contains(&Producer::Container),
-                incomplete,
+                self::incomplete(&answer),
+                Vec::from_iter(expected),
                 "{relation:?} {query:?} {subject}"
             );
         }
@@ -311,7 +340,7 @@ fn scopes_incomplete_sources_before_sampling() {
         target_kind: None,
         possible_targets: None,
     });
-    let graph = Graph::new([&Evidence {
+    let mut evidence = Evidence {
         declarations,
         coverage: vec![Coverage {
             producer: Producer::EventDispatcher,
@@ -320,40 +349,74 @@ fn scopes_incomplete_sources_before_sampling() {
             gaps,
         }],
         ..Evidence::default()
-    }]);
+    };
+    let graph = Graph::new([&evidence]);
 
-    for (query, subject, incomplete) in [
-        (Query::Dependencies, "event:event.with_gap", true),
-        (Query::Dependencies, "event:event.empty", false),
-        (Query::References, "event:event.with_gap", false),
-        (Query::References, "Listener::handle", true),
-        (Query::Callers, "Listener::handle", false),
+    let filter = first_argument("value");
+    // A hidden registration of a listener hides the dispatches joined through it too.
+    let joined = [Relation::ListenedBy, Relation::Dispatches];
+    for (filters, subject, incomplete) in [
+        (&[][..], "event:event.with_gap", &joined[..1]),
+        (&[], "event:event.empty", &[]),
+        (&[], "Listener::handle", &joined),
+        (&filter, "Listener::handle", &[]),
     ] {
-        let answer = graph.answer(query, subject, limit(1), 0, &[]).unwrap();
+        let answer = graph
+            .answer(Query::Usages, subject, limit(1), 0, filters)
+            .unwrap();
         assert_eq!(answer.total, 0);
         assert_eq!(answer.unresolved_count, 0);
-        assert_eq!(
-            answer.incomplete_sources,
-            if incomplete {
-                vec![Producer::EventDispatcher]
-            } else {
-                vec![]
-            },
-        );
+        assert!(answer.relations.is_empty());
+        let expected = (!incomplete.is_empty())
+            .then(|| (Producer::EventDispatcher, Some(incomplete.to_vec())));
+        assert_eq!(self::incomplete(&answer), Vec::from_iter(expected));
     }
-    let origins = graph
-        .answer(Query::Origins, "Listener::handle", limit(1), 0, &[])
-        .unwrap();
-    assert_eq!(origins.total, 0);
-    assert_eq!(origins.incomplete_sources, [Producer::EventDispatcher]);
 
     let diagnostics = graph.diagnostics();
     assert_eq!(diagnostics.coverage[0].gap_count, 51);
     assert!(diagnostics.coverage[0].gaps_truncated);
+
+    let php_gap = |relation| Gap {
+        bus: None,
+        reason: "php_problem",
+        locator: None,
+        owner: None,
+        relation,
+        target_kind: None,
+        possible_targets: None,
+    };
+    evidence.coverage.push(Coverage {
+        producer: Producer::Php,
+        roots: vec![],
+        counts: Default::default(),
+        gaps: vec![php_gap(Some(Relation::Calls)), php_gap(None)],
+    });
+    let graph = Graph::new([&evidence]);
+    for (filters, expected) in [
+        (
+            &[][..],
+            serde_json::json!([
+                {"source": "php", "any_relation": true},
+                {"source": "event_dispatcher", "relations": ["listened_by", "dispatches"]},
+            ]),
+        ),
+        (
+            &filter,
+            serde_json::json!([{"source": "php", "relations": ["calls"]}]),
+        ),
+    ] {
+        let answer = graph
+            .answer(Query::Usages, "Listener::handle", limit(1), 0, filters)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&answer.incomplete_sources).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]
-fn inherited_listener_references_keep_the_registered_method() {
+fn inherited_callables_keep_the_registered_method_and_have_the_calls_of_the_declaration() {
     let base = id(Kind::Method, "Base::handle");
     let child = id(Kind::Method, "Child::handle");
     let sibling = id(Kind::Method, "Sibling::handle");
@@ -378,18 +441,60 @@ fn inherited_listener_references_keep_the_registered_method() {
                 declaration: base.clone(),
             })
             .collect(),
-        occurrences: vec![occurrence(
-            id(Kind::Function, "drive"),
-            Relation::Calls,
-            30,
-            vec![Target {
-                identity: base.clone(),
-                resolution: Resolution::Resolved,
-                role: None,
-                di_supported: false,
+        occurrences: vec![Occurrence {
+            call_arguments: vec![Some("value".to_owned())],
+            ..occurrence(
+                id(Kind::Function, "drive"),
+                Relation::Calls,
+                30,
+                vec![Target {
+                    identity: base.clone(),
+                    resolution: Resolution::Resolved,
+                    role: None,
+                    di_supported: false,
+                }],
+            )
+        }],
+        coverage: vec![Coverage {
+            producer: Producer::Php,
+            roots: vec![],
+            counts: Default::default(),
+            gaps: vec![Gap {
+                bus: None,
+                reason: "test_gap",
+                locator: None,
+                owner: None,
+                relation: Some(Relation::Calls),
+                target_kind: Some(Kind::Method),
+                possible_targets: Some(vec![base.clone()]),
             }],
-        )],
+        }],
         ..Evidence::default()
+    };
+    // PHP names the declaration, also when the configuration names the inheriting class.
+    let assert_calls_of_the_declaration = |graph: &Graph, subject: &Identity| {
+        let filter = first_argument("value");
+        for (filters, expected) in [(&[][..], subject), (&filter, &base)] {
+            let answer = graph
+                .answer(Query::Usages, &subject.name, limit(10), 0, filters)
+                .unwrap();
+            assert_eq!(answer.subject, expected);
+            assert_eq!(answer.filtered, !filters.is_empty());
+            assert_eq!(answer.relations[0].relation, Relation::Calls);
+            assert_eq!(answer.relations[0].count, 1);
+            let call = &answer.occurrences[0];
+            assert_eq!(
+                (call.locator, &call.targets[0].target.identity),
+                (&site(30), &base)
+            );
+            assert_eq!(
+                incomplete(&answer),
+                [(Producer::Php, Some(vec![Relation::Calls]))]
+            );
+        }
+        let other = first_argument("other");
+        let answer = graph.answer(Query::Usages, &subject.name, limit(10), 0, &other);
+        assert_eq!(answer.unwrap().total, 0);
     };
     let console = || Evidence {
         occurrences: [&child, &sibling, &overriding, &missing]
@@ -436,8 +541,8 @@ fn inherited_listener_references_keep_the_registered_method() {
     }
     let configured_graph = Graph::new([&php(), &configured]);
     for (subject, query) in [
-        (&base.name, Query::References),
-        (&child.name, Query::References),
+        (&base.name, Query::Usages),
+        (&child.name, Query::Usages),
         (&String::from("service:configured"), Query::Dependencies),
     ] {
         let result = configured_graph
@@ -459,20 +564,15 @@ fn inherited_listener_references_keep_the_registered_method() {
             assert_eq!(row.targets[0].declaration, Some(&site(1)));
         }
     }
-    assert_eq!(
-        configured_graph
-            .answer(Query::Callers, &base.name, limit(10), 0, &[])
-            .unwrap()
-            .total,
-        1
-    );
+    assert_calls_of_the_declaration(&configured_graph, &base);
+    assert_calls_of_the_declaration(&configured_graph, &child);
 
     for graph in [
         Graph::new([&console(), &php()]),
         Graph::new([&php(), &console()]),
     ] {
         let references = graph
-            .answer(Query::References, &base.name, limit(10), 0, &[])
+            .answer(Query::Usages, &base.name, limit(10), 0, &[])
             .unwrap();
         let registrations: Vec<_> = references
             .occurrences
@@ -485,11 +585,12 @@ fn inherited_listener_references_keep_the_registered_method() {
             .enumerate()
         {
             let result = graph
-                .answer(Query::References, &method.name, limit(10), 0, &[])
+                .answer(Query::Usages, &method.name, limit(10), 0, &[])
                 .unwrap();
-            let [registration] = result.occurrences.as_slice() else {
-                panic!("expected one registration")
+            let [calls @ .., registration] = result.occurrences.as_slice() else {
+                panic!("expected a registration")
             };
+            assert_eq!(calls.len(), if position < 2 { 1 } else { 0 });
             assert_eq!(registration.targets[0].target.identity, *method);
             assert_eq!(
                 registration.targets[0].declaration,
@@ -513,37 +614,28 @@ fn inherited_listener_references_keep_the_registered_method() {
                 );
             }
         }
-        assert_eq!(
-            graph
-                .answer(Query::Callers, &base.name, limit(10), 0, &[])
-                .unwrap()
-                .total,
-            1
-        );
-        // A registration makes the inheriting class known, and its calls still target the base.
-        let inherited = graph
-            .answer(Query::Callers, &child.name, limit(10), 0, &[])
-            .unwrap();
-        assert_eq!((inherited.subject, inherited.total), (&base, 1));
+        assert_calls_of_the_declaration(&graph, &base);
+        assert_calls_of_the_declaration(&graph, &child);
     }
 
     let unregistered = Graph::new([&php()]);
-    for query in [Query::Callers, Query::References] {
+    let filter = first_argument("value");
+    for filters in [&[][..], &filter] {
         for subject in [&child.name, r"\\CHILD::Handle"] {
             let answer = unregistered
-                .answer(query, subject, limit(10), 0, &[])
+                .answer(Query::Usages, subject, limit(10), 0, filters)
                 .unwrap();
             assert_eq!((answer.subject, answer.total), (&base, 1), "{subject}");
         }
     }
     assert!(matches!(
-        unregistered.answer(Query::Callers, "Child::missing", limit(10), 0, &[]),
+        unregistered.answer(Query::Usages, "Child::missing", limit(10), 0, &[]),
         Err(LookupError::Unknown)
     ));
 }
 
 #[test]
-fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations() {
+fn usages_of_a_listener_page_its_registrations_before_the_joined_dispatches() {
     let listener = id(Kind::Function, "handle");
     let another = id(Kind::Function, "other");
     let alpha = id(Kind::Event, "alpha");
@@ -619,46 +711,51 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         gap(Relation::Dispatches, &[&later]),
         gap(Relation::ListenedBy, &[&another]),
     )]);
-    let page = graph
-        .answer(Query::Origins, r"\HANDLE", limit(1), 0, &[])
-        .unwrap();
-    assert_eq!(page.subject, &listener);
-    assert_eq!(page.total, 2);
-    assert_eq!(page.unresolved_count, 0);
-    assert!(page.truncated);
-    assert_eq!(page.incomplete_sources, [Producer::Php]);
-    let [page_dispatch] = page.occurrences.as_slice() else {
-        panic!("expected one grouped dispatch")
+    let answer = |offset| {
+        graph
+            .answer(Query::Usages, r"\HANDLE", limit(5), offset, &[])
+            .unwrap()
     };
-    assert_eq!(page_dispatch.locator, &site(20));
+    let (page, last, empty) = (answer(0), answer(5), answer(6));
+    for (answer, truncated, shown) in [(&page, true, 5), (&last, false, 1), (&empty, false, 0)] {
+        assert_eq!(answer.subject, &listener);
+        assert_eq!((answer.total, answer.unresolved_count), (6, 0));
+        assert_eq!(
+            relations(answer),
+            [(Relation::ListenedBy, 4), (Relation::Dispatches, 2)]
+        );
+        assert_eq!(
+            incomplete(answer),
+            [(Producer::Php, Some(vec![Relation::Dispatches]))]
+        );
+        assert_eq!(
+            (answer.truncated, answer.occurrences.len()),
+            (truncated, shown)
+        );
+    }
+    let (registrations, dispatches) = page.occurrences.split_at(4);
     assert_eq!(
-        page_dispatch
+        registrations
+            .iter()
+            .map(|item| (item.source, item.details.position))
+            .collect::<Vec<_>>(),
+        [
+            (&alpha, Some(0)),
+            (&alpha, Some(1)),
+            (&beta, Some(0)),
+            (&later, Some(0))
+        ],
+    );
+    assert_eq!(dispatches[0].locator, &site(20));
+    assert_eq!(
+        dispatches[0]
             .targets
             .iter()
             .map(|item| &item.target.identity)
             .collect::<Vec<_>>(),
         [&alpha, &beta],
     );
-    assert_eq!(
-        page.registrations
-            .iter()
-            .map(|item| (item.source, item.details.position))
-            .collect::<Vec<_>>(),
-        [(&alpha, Some(0)), (&alpha, Some(1)), (&beta, Some(0))],
-    );
-    let last = graph
-        .answer(Query::Origins, &listener.name, limit(1), 1, &[])
-        .unwrap();
     assert_eq!(last.occurrences[0].locator, &site(10));
-    assert_eq!(last.registrations.len(), 1);
-    assert_eq!(last.registrations[0].source, &later);
-    let empty = graph
-        .answer(Query::Origins, &listener.name, limit(1), 2, &[])
-        .unwrap();
-    assert_eq!(empty.total, 2);
-    assert!(!empty.truncated);
-    assert!(empty.occurrences.is_empty());
-    assert!(empty.registrations.is_empty());
 
     let scoped_alpha = Identity::event("alpha", Some("other"));
     let mut cross_scope = evidence(
@@ -680,22 +777,33 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
     cross_scope.coverage[0].gaps[0].possible_targets = None;
     let scoped = Graph::new([&cross_scope]);
     let separate = scoped
-        .answer(Query::Origins, &another.name, limit(1), 1, &[])
+        .answer(Query::Usages, &another.name, limit(10), 0, &[])
         .unwrap();
-    assert_eq!(separate.total, 2);
-    assert_eq!(separate.occurrences[0].locator, &site(60));
-    assert_eq!(separate.registrations.len(), 1);
-    assert_eq!(separate.registrations[0].source, &scoped_alpha);
     assert_eq!(
-        separate.occurrences[0].targets[0].target.identity,
+        relations(&separate),
+        [(Relation::ListenedBy, 2), (Relation::Dispatches, 2)]
+    );
+    assert_eq!(separate.occurrences[1].source, &scoped_alpha);
+    assert_eq!(separate.occurrences[3].locator, &site(60));
+    assert_eq!(
+        separate.occurrences[3].targets[0].target.identity,
         scoped_alpha
     );
-    assert!(separate.incomplete_sources.contains(&Producer::Php));
+    assert_eq!(
+        incomplete(&separate),
+        [
+            (Producer::Php, Some(vec![Relation::Dispatches])),
+            (
+                Producer::EventDispatcher,
+                Some(vec![Relation::ListenedBy, Relation::Dispatches])
+            ),
+        ]
+    );
     let default = scoped
-        .answer(Query::Origins, &listener.name, limit(1), 0, &[])
+        .answer(Query::Usages, &listener.name, limit(1), 0, &[])
         .unwrap();
-    assert_eq!(default.total, 2);
-    assert!(!default.incomplete_sources.contains(&Producer::Php));
+    assert_eq!(default.total, 6);
+    assert!(incomplete(&default).is_empty());
 
     for additional_gap in [false, true] {
         let mut scoped_gap = gap(Relation::Dispatches, &[]);
@@ -704,6 +812,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         scoped_gap.target_kind = Some(Kind::Event);
         scoped_gap.possible_targets = None;
         let mut input = evidence(scoped_gap, gap(Relation::ListenedBy, &[&another]));
+        input.coverage[1].gaps[0].owner = Some(beta.clone());
         let separate = input.occurrences.last_mut().unwrap();
         separate.details.dispatcher = Some("other".to_owned());
         separate.details.separate_dispatcher = true;
@@ -719,20 +828,31 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         let dependencies = graph
             .answer(Query::Dependencies, &dispatching.name, limit(20), 0, &[])
             .unwrap();
-        assert!(dependencies.incomplete_sources.contains(&Producer::Php));
+        assert_eq!(
+            incomplete(&dependencies),
+            [(Producer::Php, Some(vec![Relation::Dispatches]))]
+        );
         assert_eq!(
             dependencies.unresolved_count,
             if additional_gap { 2 } else { 1 }
         );
-        for (query, subject) in [
-            (Query::References, "event:alpha"),
-            (Query::Origins, listener.name.as_str()),
-        ] {
-            let answer = graph.answer(query, subject, limit(20), 0, &[]).unwrap();
+        // The listeners are complete, and only the dispatches can be missing.
+        for (subject, listeners, dispatches) in
+            [("event:alpha", 3, 1), (listener.name.as_str(), 4, 2)]
+        {
+            let answer = graph
+                .answer(Query::Usages, subject, limit(20), 0, &[])
+                .unwrap();
             assert_eq!(
-                answer.incomplete_sources.contains(&Producer::Php),
-                additional_gap
+                relations(&answer),
+                [
+                    (Relation::ListenedBy, listeners),
+                    (Relation::Dispatches, dispatches)
+                ]
             );
+            let expected =
+                additional_gap.then(|| (Producer::Php, Some(vec![Relation::Dispatches])));
+            assert_eq!(incomplete(&answer), Vec::from_iter(expected));
         }
     }
 
@@ -741,16 +861,23 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         gap(Relation::ListenedBy, &[&listener]),
     )]);
     let page = graph
-        .answer(Query::Origins, &listener.name, limit(1), 0, &[])
+        .answer(Query::Usages, &listener.name, limit(1), 0, &[])
         .unwrap();
-    assert_eq!(page.incomplete_sources, [Producer::EventDispatcher]);
+    assert_eq!(
+        incomplete(&page),
+        [(
+            Producer::EventDispatcher,
+            Some(vec![Relation::ListenedBy, Relation::Dispatches])
+        )]
+    );
+    let filter = first_argument("value");
     for (subject, expected) in [
         ("missing", LookupError::Unknown),
         ("event:alpha", LookupError::NotCallable),
     ] {
         assert_eq!(
             graph
-                .answer(Query::Origins, subject, limit(1), 0, &[])
+                .answer(Query::Usages, subject, limit(1), 0, &filter)
                 .err(),
             Some(expected)
         );
@@ -983,43 +1110,54 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         ],
         ..Evidence::default()
     }]);
-    for (offset, location, relation) in [
-        (0, 10, Relation::ListenedBy),
-        (1, 20, Relation::HandledBy),
-        (2, 25, Relation::HandledBy),
-    ] {
-        let answer = graph
-            .answer(Query::Origins, &parent.name, limit(1), offset, &[])
-            .unwrap();
-        assert_eq!(answer.total, 3);
-        assert_eq!(answer.occurrences[0].locator, &site(location));
-        assert_eq!(answer.registrations.len(), [1, 2, 3][offset]);
-        assert_eq!(answer.registrations[0].relation, relation);
-        assert_eq!(
-            answer.incomplete_sources,
-            [Producer::Php, Producer::Container]
-        );
-    }
-    let empty = graph
-        .answer(Query::Origins, &parent.name, limit(1), 3, &[])
+    let usages = graph
+        .answer(Query::Usages, &parent.name, limit(10), 0, &[])
         .unwrap();
-    assert!(empty.occurrences.is_empty() && empty.registrations.is_empty() && !empty.truncated);
     assert_eq!(
-        empty.incomplete_sources,
-        [Producer::Php, Producer::Container]
+        relations(&usages),
+        [
+            (Relation::ListenedBy, 1),
+            (Relation::HandledBy, 3),
+            (Relation::Dispatches, 1),
+            (Relation::DispatchesMessage, 2),
+        ]
     );
-    let other_origins = graph
-        .answer(Query::Origins, &other.name, limit(1), 0, &[])
-        .unwrap();
-    assert_eq!(other_origins.occurrences[0].locator, &site(30));
     assert_eq!(
-        other_origins.incomplete_sources,
-        [Producer::Php, Producer::Container]
+        usages
+            .occurrences
+            .iter()
+            .map(|item| item.locator.clone())
+            .collect::<Vec<_>>(),
+        [60, 3, 76, 77, 10, 20, 25].map(site)
     );
-    let references = graph
-        .answer(Query::References, &parent.name, limit(10), 0, &[])
+    // One dispatch has an unknown bus, and one path of another names an unavailable sender.
+    let dispatch_gap = || Some(vec![Relation::DispatchesMessage]);
+    assert_eq!(
+        incomplete(&usages),
+        [
+            (Producer::Php, dispatch_gap()),
+            (Producer::Container, dispatch_gap())
+        ]
+    );
+    let other_usages = graph
+        .answer(Query::Usages, &other.name, limit(10), 0, &[])
         .unwrap();
-    let handler = references
+    assert_eq!(
+        relations(&other_usages),
+        [(Relation::HandledBy, 2), (Relation::DispatchesMessage, 1)]
+    );
+    assert_eq!(other_usages.occurrences[2].locator, &site(30));
+    assert_eq!(
+        incomplete(&other_usages),
+        [
+            (Producer::Php, dispatch_gap()),
+            (
+                Producer::Container,
+                Some(vec![Relation::HandledBy, Relation::DispatchesMessage])
+            )
+        ]
+    );
+    let handler = usages
         .occurrences
         .iter()
         .find(|edge| edge.relation == Relation::HandledBy)
@@ -1030,18 +1168,19 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         serde_json::to_value(handler).unwrap()["details"]["from_transport"],
         "async"
     );
-    assert!(references.incomplete_sources.is_empty());
     let incoming = graph
-        .answer(
-            Query::References,
-            r"message:\App\Nested\Job",
-            limit(10),
-            0,
-            &[],
-        )
+        .answer(Query::Usages, r"message:\App\Nested\Job", limit(10), 0, &[])
         .unwrap();
-    assert_eq!(incoming.total, 4);
-    assert_eq!(incoming.unresolved_count, 0);
+    assert_eq!(
+        relations(&incoming),
+        [
+            (Relation::HandledBy, 4),
+            (Relation::RoutedTo, 2),
+            (Relation::DispatchesMessage, 4),
+        ]
+    );
+    // The service of one route is unknown.
+    assert_eq!(incoming.unresolved_count, 1);
     assert_eq!(
         incoming
             .occurrences
@@ -1084,9 +1223,12 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         (r"message:Ap\*", 0),
     ] {
         let answer = graph
-            .answer(Query::References, subject, limit(10), 0, &[])
+            .answer(Query::Usages, subject, limit(10), 0, &[])
             .unwrap();
-        assert_eq!(answer.total, total);
+        let dispatches = relations(&answer)
+            .into_iter()
+            .find(|(relation, _)| *relation == Relation::DispatchesMessage);
+        assert_eq!(dispatches.map_or(0, |(_, count)| count), total);
     }
     assert_eq!(
         incoming
@@ -1106,75 +1248,50 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
             .all(|site| site.details.dispatch_path.is_empty())
     );
     assert_eq!(
-        incoming.incomplete_sources,
-        [Producer::Php, Producer::Container]
+        incomplete(&incoming),
+        [
+            (Producer::Php, dispatch_gap()),
+            (
+                Producer::Container,
+                Some(vec![Relation::RoutedTo, Relation::DispatchesMessage])
+            )
+        ]
     );
     assert!(matches!(
-        graph.answer(
-            Query::References,
-            r"message:App\Nested\job",
-            limit(10),
-            0,
-            &[]
-        ),
+        graph.answer(Query::Usages, r"message:App\Nested\job", limit(10), 0, &[]),
         Err(LookupError::Unknown)
     ));
-    let dependencies = graph
-        .answer(
-            Query::Dependencies,
-            r"message:App\Nested\Job",
-            limit(10),
-            0,
-            &[],
-        )
-        .unwrap();
-    assert_eq!(dependencies.total, 6);
-    assert_eq!(dependencies.incomplete_sources, [Producer::Container]);
-    assert!(
-        dependencies
-            .occurrences
-            .iter()
-            .any(|item| item.source == &namespace)
+    let has_source = |answer: &Answer<'_>, source| {
+        let mut occurrences = answer.occurrences.iter();
+        occurrences.any(|item| item.source == source)
+    };
+    assert!(has_source(&incoming, &namespace));
+    assert!(!has_source(&incoming, &global));
+    let configuration = |subject| {
+        let answer = graph
+            .answer(Query::Usages, subject, limit(10), 0, &[])
+            .unwrap();
+        let mut relations = relations(&answer);
+        relations.retain(|(relation, _)| *relation != Relation::DispatchesMessage);
+        (answer, relations)
+    };
+    let (typed, relations) = configuration(r"message:App\Nested\TypedJob");
+    assert_eq!(
+        relations,
+        [(Relation::HandledBy, 1), (Relation::RoutedTo, 1)]
     );
-    assert!(
-        !dependencies
-            .occurrences
-            .iter()
-            .any(|item| item.source == &global)
+    assert!(has_source(&typed, &typed_base));
+    assert_eq!(incomplete(&typed), [(Producer::Php, dispatch_gap())]);
+    let (nonconcrete, relations) = configuration(r"message:App\Base");
+    assert_eq!(
+        relations,
+        [(Relation::HandledBy, 1), (Relation::RoutedTo, 1)]
     );
-    let typed_dependencies = graph
-        .answer(
-            Query::Dependencies,
-            r"message:App\Nested\TypedJob",
-            limit(10),
-            0,
-            &[],
-        )
-        .unwrap();
-    assert_eq!(typed_dependencies.total, 2);
-    assert!(
-        typed_dependencies
-            .occurrences
-            .iter()
-            .any(|item| item.source == &typed_base)
-    );
-    assert!(typed_dependencies.incomplete_sources.is_empty());
-    let abstract_dependencies = graph
-        .answer(Query::Dependencies, r"message:App\Base", limit(10), 0, &[])
-        .unwrap();
-    assert_eq!(abstract_dependencies.total, 2);
-    assert!(
-        abstract_dependencies
-            .occurrences
-            .iter()
-            .any(|item| item.source == &global)
-    );
-    let wildcard_dependencies = graph
-        .answer(Query::Dependencies, r"message:App\*", limit(10), 0, &[])
-        .unwrap();
-    assert_eq!(wildcard_dependencies.total, 1);
+    assert!(has_source(&nonconcrete, &global));
+    let (_, relations) = configuration(r"message:App\*");
+    assert_eq!(relations, [(Relation::RoutedTo, 1)]);
     let route = serde_json::to_value(
-        dependencies
+        incoming
             .occurrences
             .iter()
             .find(|item| item.details.attribute_fallback)
@@ -1185,10 +1302,6 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
         route["details"],
         serde_json::json!({"transport": "async", "attribute_fallback": true})
     );
-    let callers = graph
-        .answer(Query::Callers, &parent.name, limit(10), 0, &[])
-        .unwrap();
-    assert_eq!(callers.total, 0);
 }
 
 #[test]
@@ -1255,19 +1368,25 @@ fn namespace_wildcard_coverage_tracks_nonconcrete_dispatches_by_bus() {
         ..Evidence::default()
     }]);
 
-    for (query, subject, incomplete_sources) in [
-        (Query::References, r"message:App\*", &[Producer::Php][..]),
-        (Query::Origins, &handler.name, &[Producer::Php][..]),
-        (Query::Origins, &other_handler.name, &[][..]),
+    let dispatch_gap = || vec![(Producer::Php, Some(vec![Relation::DispatchesMessage]))];
+    for (subject, expected, gaps) in [
+        (
+            r"message:App\*",
+            &[(Relation::HandledBy, 2)][..],
+            dispatch_gap(),
+        ),
+        (&handler.name, &[(Relation::HandledBy, 2)], dispatch_gap()),
+        (&other_handler.name, &[(Relation::HandledBy, 1)], vec![]),
+        (
+            "message:*",
+            &[(Relation::HandledBy, 1), (Relation::DispatchesMessage, 2)],
+            vec![],
+        ),
     ] {
-        let answer = graph.answer(query, subject, limit(10), 0, &[]).unwrap();
-        assert_eq!(answer.total, 0);
-        assert!(answer.registrations.is_empty());
-        assert_eq!(answer.incomplete_sources, incomplete_sources, "{subject}");
+        let answer = graph
+            .answer(Query::Usages, subject, limit(10), 0, &[])
+            .unwrap();
+        assert_eq!(relations(&answer), expected, "{subject}");
+        assert_eq!(incomplete(&answer), gaps, "{subject}");
     }
-    let global = graph
-        .answer(Query::References, "message:*", limit(10), 0, &[])
-        .unwrap();
-    assert_eq!(global.total, 2);
-    assert!(global.incomplete_sources.is_empty());
 }

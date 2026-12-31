@@ -34,7 +34,8 @@ struct GapScope {
     method_constraint: Option<MethodConstraint>,
     dispatcher: Option<String>,
     bus: Option<String>,
-    origins_only: bool,
+    /// Only a dispatch that joins a handler can be missing.
+    joined_only: bool,
 }
 
 pub(crate) fn key(identity: &Identity) -> Key {
@@ -50,10 +51,10 @@ pub(crate) fn key(identity: &Identity) -> Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Query {
-    References,
+    /// Everything that uses a subject.
+    Usages,
+    /// Everything that a class, a callable or a service uses. An event or a message uses nothing.
     Dependencies,
-    Callers,
-    Origins,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,15 +67,35 @@ pub enum LookupError {
 #[derive(Serialize)]
 pub struct Answer<'a> {
     pub query: Query,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub filtered: bool,
     pub subject: &'a Identity,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub incomplete_sources: Vec<Producer>,
+    pub incomplete_sources: Vec<IncompleteSource>,
+    /// The groups of the full selection in the order of `occurrences`.
+    pub relations: Vec<RelationCount>,
     pub occurrences: Vec<Match<'a>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub registrations: Vec<Match<'a>>,
     pub unresolved_count: usize,
     pub total: usize,
     pub truncated: bool,
+}
+
+/// A source with gaps that can hide matches of the subject.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct IncompleteSource {
+    pub source: Producer,
+    /// The relations that can miss matches. Empty when `any_relation` is set.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+    /// Set when a gap has no known relation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub any_relation: bool,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct RelationCount {
+    pub relation: Relation,
+    pub count: usize,
 }
 
 #[derive(Serialize)]
@@ -268,7 +289,7 @@ impl Graph {
                     },
                     producer: source.producer,
                     bus: gap.bus.clone(),
-                    origins_only: false,
+                    joined_only: false,
                     relation: gap.relation,
                     owner: gap.owner.as_ref().map(key),
                     target_kind: gap.target_kind.clone(),
@@ -337,7 +358,7 @@ impl Graph {
                 ),
                 dispatcher: None,
                 bus: None,
-                origins_only: true,
+                joined_only: true,
                 method_constraint: None,
             })
         }));
@@ -484,6 +505,8 @@ impl Graph {
         &self.identities[&identity]
     }
 
+    /// Answers `query`. `argument_filters` restrict usages to the direct PHP calls that have each
+    /// known string at its zero-based position. Dependencies ignore them.
     pub fn answer(
         &self,
         query: Query,
@@ -492,43 +515,64 @@ impl Graph {
         offset: usize,
         argument_filters: &[(usize, String)],
     ) -> Result<Answer<'_>, LookupError> {
-        let subject = self.resolve_subject(query, subject)?;
-        let matching = QueryMatching::new(self, query, subject);
-        let selection = matching.select(argument_filters);
-        let incomplete_sources = matching.incomplete_sources(&selection);
-        let page = matching.page(&selection, limit, offset);
+        let filtered = query == Query::Usages && !argument_filters.is_empty();
+        let subject = self.resolve_subject(subject, filtered)?;
+        let (selected, mut gaps) = match query {
+            Query::Dependencies => self.dependencies(subject),
+            Query::Usages if filtered => self.filtered_calls(subject, argument_filters),
+            Query::Usages => self.usages(subject),
+        };
+        gaps.extend(
+            selected
+                .iter()
+                .filter(|item| self.has_unknown_sender(&item.details))
+                .map(|item| (Producer::Container, Some(item.occurrence.relation))),
+        );
         Ok(Answer {
             query,
+            filtered,
             subject,
-            incomplete_sources,
-            occurrences: page.occurrences,
-            registrations: page.registrations,
-            unresolved_count: selection.unresolved_count,
-            total: selection.occurrences.len(),
-            truncated: page.truncated,
+            incomplete_sources: incomplete_sources(gaps),
+            relations: relation_counts(&selected),
+            unresolved_count: selected
+                .iter()
+                .filter(|item| item.occurrence.targets.is_empty())
+                .count(),
+            total: selected.len(),
+            truncated: selected.len().saturating_sub(offset) > limit.get(),
+            occurrences: selected
+                .into_iter()
+                .skip(offset)
+                .take(limit.get())
+                .map(|item| self.render_match(item))
+                .collect(),
         })
     }
 
-    fn resolve_subject(&self, query: Query, subject: &str) -> Result<&Identity, LookupError> {
+    fn resolve_subject(&self, subject: &str, filtered: bool) -> Result<&Identity, LookupError> {
         let subject = match self.lookup_subject(subject) {
             Err(LookupError::Unknown) if subject.contains(r"\\") => {
                 self.lookup_subject(&subject.replace(r"\\", "\\"))?
             }
             result => result?,
         };
-        if matches!(query, Query::Callers | Query::Origins)
-            && !matches!(subject.kind, Kind::Method | Kind::Function)
-        {
+        if !filtered {
+            return Ok(subject);
+        }
+        if !matches!(subject.kind, Kind::Method | Kind::Function) {
             return Err(LookupError::NotCallable);
         }
-        // Calls target the declaration, also when a registration names the inheriting class.
-        if query == Query::Callers
-            && let Some(declaration) = self.inherited_methods.get(&key(subject))
-        {
-            return Ok(&self.identities[declaration].identity);
-        }
+        Ok(self.php_declaration(subject))
+    }
 
-        Ok(subject)
+    /// The callable that PHP code names. A registration, a configured call or a factory can name
+    /// the inheriting class instead.
+    fn php_declaration<'a>(&'a self, subject: &'a Identity) -> &'a Identity {
+        self.inherited_methods
+            .get(&key(subject))
+            .map_or(subject, |declaration| {
+                &self.identities[declaration].identity
+            })
     }
 
     fn lookup_subject(&self, subject: &str) -> Result<&Identity, LookupError> {
@@ -573,15 +617,11 @@ impl Graph {
         }
     }
 
-    fn render_match<'a>(
-        &'a self,
-        occurrence: &'a Occurrence,
-        include_target: impl Fn(&Target) -> bool,
-    ) -> Match<'a> {
-        let targets: Vec<_> = occurrence
+    fn render_match<'a>(&'a self, item: Selected<'a>) -> Match<'a> {
+        let occurrence = item.occurrence;
+        let targets: Vec<_> = item
             .targets
-            .iter()
-            .filter(|target| include_target(target))
+            .into_iter()
             .map(|target| MatchedTarget {
                 target,
                 declaration: self.target_declaration(occurrence, target).locator.as_ref(),
@@ -593,7 +633,7 @@ impl Graph {
             targets,
             locator: &occurrence.locator,
             producer: occurrence.producer,
-            details: Cow::Borrowed(&occurrence.details),
+            details: item.details,
             resolution: if occurrence.targets.is_empty() {
                 "unresolved"
             } else if occurrence
@@ -606,6 +646,123 @@ impl Graph {
                 "resolved"
             },
         }
+    }
+
+    fn usages<'a>(&'a self, subject: &'a Identity) -> (Vec<Selected<'a>>, Gaps) {
+        let usages = Usages::new(self, subject);
+        let selected = self
+            .occurrences
+            .iter()
+            .filter_map(|occurrence| usages.select(occurrence))
+            .collect();
+        (sorted(selected), usages.gaps())
+    }
+
+    fn filtered_calls<'a>(
+        &'a self,
+        subject: &'a Identity,
+        argument_filters: &[(usize, String)],
+    ) -> (Vec<Selected<'a>>, Gaps) {
+        let selected = self
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.producer == Producer::Php
+                    && occurrence.relation == Relation::Calls
+                    && argument_filters.iter().all(|(index, value)| {
+                        occurrence
+                            .call_arguments
+                            .get(*index)
+                            .and_then(Option::as_deref)
+                            == Some(value.as_str())
+                    })
+            })
+            .filter_map(|occurrence| {
+                Selected::with_targets(occurrence, |target| &target.identity == subject)
+            })
+            .collect();
+        let subject_key = key(subject);
+        let is_incomplete = self.gap_scopes.iter().any(|scope| {
+            scope.producer == Producer::Php
+                && scope
+                    .relation
+                    .is_none_or(|relation| relation == Relation::Calls)
+                && scope
+                    .target_kind
+                    .as_ref()
+                    .is_none_or(|kind| kind == &subject.kind)
+                && scope
+                    .possible_targets
+                    .as_ref()
+                    .is_none_or(|targets| targets.contains(&subject_key))
+        });
+        let gaps = is_incomplete.then_some((Producer::Php, Some(Relation::Calls)));
+        (sorted(selected), gaps.into_iter().collect())
+    }
+
+    fn dependencies<'a>(&'a self, subject: &'a Identity) -> (Vec<Selected<'a>>, Gaps) {
+        let selected: Vec<_> = self
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                &occurrence.source == subject && occurrence.details.dispatch_path.is_empty()
+            })
+            .map(Selected::whole)
+            .collect();
+        // A pure alias has no constructor arguments for Console to obscure.
+        let alias_only = !selected.is_empty()
+            && selected
+                .iter()
+                .all(|item| item.occurrence.relation == Relation::Aliases);
+        let subject_key = key(subject);
+        let gaps = self
+            .gap_scopes
+            .iter()
+            .filter(|scope| {
+                !scope.joined_only
+                    && scope
+                        .owner
+                        .as_ref()
+                        .is_none_or(|owner| owner == &subject_key)
+                    && match scope.producer {
+                        Producer::Php => {
+                            matches!(subject.kind, Kind::Class | Kind::Method | Kind::Function)
+                        }
+                        Producer::Container => {
+                            subject.kind == Kind::Service
+                                && !matches!(
+                                    scope.relation,
+                                    Some(Relation::HandledBy | Relation::RoutedTo)
+                                )
+                                && !(alias_only
+                                    && scope.owner.is_none()
+                                    && scope.relation == Some(Relation::Injects))
+                        }
+                        Producer::EventDispatcher | Producer::Router | Producer::Twig => false,
+                    }
+            })
+            .map(GapScope::gap)
+            .collect();
+        (selected, gaps)
+    }
+
+    /// Whether a dispatch overrides its senders with a transport of an unknown service.
+    fn has_unknown_sender(&self, details: &Details) -> bool {
+        let paths = details.dispatch_path.iter().map(|path| &path.sending);
+        std::iter::once(&details.sending)
+            .chain(paths)
+            .any(|sending| {
+                let Some(DispatchSending::OverrideCandidates(candidates)) = sending else {
+                    return false;
+                };
+                candidates.iter().any(|candidate| {
+                    candidate.configured_service.is_none()
+                        && self
+                            .messenger_senders
+                            .as_ref()
+                            .is_none_or(|table| table.contains_key(&candidate.transport))
+                })
+            })
     }
 
     pub fn diagnostics(&self) -> Diagnostics<'_> {
@@ -670,96 +827,173 @@ fn dispatch_transport_eligible(dispatch: &Occurrence, registration: &Occurrence)
     }
 }
 
-struct QueryMatching<'a> {
+/// Producers with the relation that each of their gaps can hide. None is an unknown relation.
+type Gaps = BTreeSet<(Producer, Option<Relation>)>;
+
+impl GapScope {
+    fn gap(&self) -> (Producer, Option<Relation>) {
+        (self.producer, self.relation)
+    }
+}
+
+fn incomplete_sources(gaps: Gaps) -> Vec<IncompleteSource> {
+    let mut sources: Vec<IncompleteSource> = Vec::new();
+    for (source, relation) in gaps {
+        if sources.last().is_none_or(|last| last.source != source) {
+            sources.push(IncompleteSource {
+                source,
+                relations: Vec::new(),
+                any_relation: relation.is_none(),
+            });
+        }
+        // The unknown relation comes first and stands for all others.
+        if let Some(last) = sources.last_mut()
+            && !last.any_relation
+        {
+            last.relations.extend(relation);
+        }
+    }
+    sources
+}
+
+fn relation_counts(selected: &[Selected<'_>]) -> Vec<RelationCount> {
+    selected
+        .chunk_by(|left, right| left.occurrence.relation == right.occurrence.relation)
+        .map(|group| RelationCount {
+            relation: group[0].occurrence.relation,
+            count: group.len(),
+        })
+        .collect()
+}
+
+/// An occurrence of an answer with those of its targets and dispatch paths that belong to it.
+struct Selected<'a> {
+    occurrence: &'a Occurrence,
+    targets: Vec<&'a Target>,
+    details: Cow<'a, Details>,
+}
+
+impl<'a> Selected<'a> {
+    fn whole(occurrence: &'a Occurrence) -> Self {
+        Self {
+            occurrence,
+            targets: occurrence.targets.iter().collect(),
+            details: Cow::Borrowed(&occurrence.details),
+        }
+    }
+
+    /// None when no target belongs to the answer.
+    fn with_targets(occurrence: &'a Occurrence, belongs: impl Fn(&Target) -> bool) -> Option<Self> {
+        let mut selected = Self::whole(occurrence);
+        selected.targets.retain(|target| belongs(target));
+        (!selected.targets.is_empty()).then_some(selected)
+    }
+}
+
+fn sorted(mut selected: Vec<Selected<'_>>) -> Vec<Selected<'_>> {
+    selected.sort_by_key(|item| {
+        let occurrence = item.occurrence;
+        (
+            occurrence.relation,
+            item.targets.first().map(|target| &target.identity),
+            &occurrence.source,
+            &occurrence.locator,
+        )
+    });
+    selected
+}
+
+/// Selects the usages of one subject.
+struct Usages<'a> {
     graph: &'a Graph,
-    query: Query,
     subject: &'a Identity,
+    /// The declaration of the subject when the subject keeps the inheriting name.
+    declaration: &'a Identity,
+    /// The registrations of the subject as a listener or handler, whose dispatches it uses too.
     registrations: Vec<&'a Occurrence>,
-    events: BTreeSet<&'a Identity>,
-    messages: BTreeSet<(&'a Identity, &'a str)>,
-    sender_keys: Option<BTreeSet<&'a str>>,
+    /// The names under which a route can configure the subject as a message.
+    sender_keys: BTreeSet<&'a str>,
 }
 
-struct Selection<'a> {
-    occurrences: Vec<&'a Occurrence>,
-    unresolved_count: usize,
-    alias_only: bool,
-}
-
-struct Page<'a> {
-    occurrences: Vec<Match<'a>>,
-    registrations: Vec<Match<'a>>,
-    truncated: bool,
-}
-
-impl<'a> QueryMatching<'a> {
-    fn new(graph: &'a Graph, query: Query, subject: &'a Identity) -> Self {
-        let mut matching = Self {
+impl<'a> Usages<'a> {
+    fn new(graph: &'a Graph, subject: &'a Identity) -> Self {
+        let mut usages = Self {
             graph,
-            query,
             subject,
+            declaration: graph.php_declaration(subject),
             registrations: Vec::new(),
-            events: BTreeSet::new(),
-            messages: BTreeSet::new(),
-            sender_keys: (query == Query::Dependencies && subject.kind == Kind::Message)
-                .then(|| graph.sender_keys(&subject.name)),
+            sender_keys: if subject.kind == Kind::Message {
+                graph.sender_keys(&subject.name)
+            } else {
+                BTreeSet::new()
+            },
         };
-        if query == Query::Origins {
-            for occurrence in &graph.occurrences {
-                if is_registration(occurrence.relation)
+        usages.registrations = graph
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                is_registration(occurrence.relation)
                     && occurrence
                         .targets
                         .iter()
-                        .any(|target| matching.matches_subject(occurrence, target))
-                {
-                    if occurrence.relation == Relation::ListenedBy {
-                        matching.events.insert(&occurrence.source);
-                    } else if let Some(bus) = occurrence.details.bus.as_deref() {
-                        matching.messages.insert((&occurrence.source, bus));
-                    }
-                    matching.registrations.push(occurrence);
-                }
-            }
-        }
-        matching
+                        .any(|target| usages.is_subject(occurrence, target))
+            })
+            .collect();
+        usages
     }
 
-    fn matches_subject(&self, occurrence: &Occurrence, target: &Target) -> bool {
-        let Self {
-            graph,
-            query,
-            subject,
-            ..
-        } = *self;
-        let follows_inherited_declaration = match query {
-            Query::References => {
-                is_registration(occurrence.relation) || is_configured_callable(occurrence.relation)
+    fn select(&self, occurrence: &'a Occurrence) -> Option<Selected<'a>> {
+        if self.is_configuration_of_subject(occurrence) {
+            return Some(Selected::whole(occurrence));
+        }
+        let mut selected = Selected::with_targets(occurrence, |target| {
+            self.is_subject(occurrence, target)
+                || (occurrence.producer == Producer::Php
+                    && self.registrations.iter().any(|registration| {
+                        self.registration_matches(occurrence, target, registration)
+                    }))
+        })?;
+        if !self.registrations.is_empty() {
+            let eligible = |path: &DispatchPath| self.path_matches(&selected, path);
+            let paths = &occurrence.details.dispatch_path;
+            if !paths.iter().all(eligible) {
+                let paths = paths
+                    .iter()
+                    .filter(|path| eligible(path))
+                    .cloned()
+                    .collect();
+                selected.details.to_mut().dispatch_path = paths;
             }
-            Query::Origins => is_registration(occurrence.relation),
+        }
+        Some(selected)
+    }
+
+    /// Whether an entry of the configuration registers or routes the subject, which is an event or
+    /// a message.
+    fn is_configuration_of_subject(&self, occurrence: &Occurrence) -> bool {
+        let source = &occurrence.source;
+        match (&self.subject.kind, occurrence.relation) {
+            (Kind::Event, Relation::ListenedBy) => source == self.subject,
+            (Kind::Message, Relation::RoutedTo) if !occurrence.details.attribute_fallback => {
+                self.sender_keys.contains(source.name.as_str())
+            }
+            (Kind::Message, Relation::HandledBy | Relation::RoutedTo) => {
+                self.graph.message_matches(&self.subject.name, &source.name)
+            }
             _ => false,
-        };
-        (query == Query::References
-            && subject.kind == Kind::Message
-            && occurrence.relation == Relation::DispatchesMessage
-            && graph.message_matches(&target.identity.name, &subject.name))
-            || &target.identity == subject
-            || (follows_inherited_declaration
-                && &graph.target_declaration(occurrence, target).identity == subject)
+        }
     }
 
-    fn matches_target(&self, occurrence: &Occurrence, target: &Target) -> bool {
-        let query = self.query;
-        if query == Query::Origins {
-            match occurrence.relation {
-                Relation::Dispatches => self.events.contains(&target.identity),
-                Relation::DispatchesMessage => self.registrations.iter().any(|registration| {
-                    self.registration_matches(occurrence, target, registration)
-                }),
-                _ => false,
-            }
-        } else {
-            self.matches_subject(occurrence, target)
-        }
+    fn is_subject(&self, occurrence: &Occurrence, target: &Target) -> bool {
+        let Self { graph, subject, .. } = *self;
+        let relation = occurrence.relation;
+        &target.identity == subject
+            || (occurrence.producer == Producer::Php && &target.identity == self.declaration)
+            || (subject.kind == Kind::Message
+                && relation == Relation::DispatchesMessage
+                && graph.message_matches(&target.identity.name, &subject.name))
+            || ((is_registration(relation) || is_configured_callable(relation))
+                && &graph.target_declaration(occurrence, target).identity == subject)
     }
 
     fn registration_matches(
@@ -783,429 +1017,225 @@ impl<'a> QueryMatching<'a> {
         }
     }
 
-    fn origin_path_matches(&self, occurrence: &Occurrence, path: &DispatchPath) -> bool {
-        occurrence.targets.iter().any(|target| {
-            self.registrations.iter().any(|registration| {
-                self.registration_matches(occurrence, target, registration)
-                    && transport_eligible(&path.stamps, registration)
-            })
+    fn path_matches(&self, dispatch: &Selected<'_>, path: &DispatchPath) -> bool {
+        self.registrations.iter().any(|registration| {
+            transport_eligible(&path.stamps, registration)
+                && dispatch.targets.iter().any(|target| {
+                    self.registration_matches(dispatch.occurrence, target, registration)
+                })
         })
     }
 
-    fn select(&self, argument_filters: &[(usize, String)]) -> Selection<'a> {
-        let Self {
-            graph,
-            query,
-            subject,
-            sender_keys,
-            ..
-        } = self;
-        let query = *query;
-        let subject = *subject;
-        let mut selected: Vec<_> = graph
-            .occurrences
+    fn gaps(&self) -> Gaps {
+        let subject_key = key(self.subject);
+        let declaration_key = key(self.declaration);
+        let receivers: Vec<_> = self
+            .graph
+            .inherited_methods
             .iter()
-            .filter(|occurrence| {
-                if !occurrence.details.dispatch_path.is_empty()
-                    && !(query == Query::Origins
-                        || (query == Query::References
-                            && matches!(subject.kind, Kind::Event | Kind::Message)))
-                {
-                    return false;
-                }
-                let includes_subject = || {
-                    occurrence
-                        .targets
-                        .iter()
-                        .any(|target| self.matches_target(occurrence, target))
-                };
-                match query {
-                    Query::Origins => occurrence.producer == Producer::Php && includes_subject(),
-                    Query::References => includes_subject(),
-                    Query::Dependencies => {
-                        if let Some(keys) = sender_keys {
-                            match occurrence.relation {
-                                Relation::HandledBy => {
-                                    graph.message_matches(&subject.name, &occurrence.source.name)
-                                }
-                                Relation::RoutedTo if !occurrence.details.attribute_fallback => {
-                                    keys.contains(occurrence.source.name.as_str())
-                                }
-                                Relation::RoutedTo => {
-                                    graph.message_matches(&subject.name, &occurrence.source.name)
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            &occurrence.source == subject
-                        }
-                    }
-                    Query::Callers => {
-                        occurrence.producer == Producer::Php
-                            && occurrence.relation == Relation::Calls
-                            && includes_subject()
-                            && argument_filters.iter().all(|(index, value)| {
-                                occurrence
-                                    .call_arguments
-                                    .get(*index)
-                                    .and_then(Option::as_deref)
-                                    == Some(value.as_str())
-                            })
-                    }
-                }
-            })
+            .filter_map(|(receiver, declaration)| (declaration == &subject_key).then_some(receiver))
             .collect();
-        if query != Query::Dependencies {
-            selected.sort_by_key(|item| {
-                let target = item
-                    .targets
-                    .iter()
-                    .find(|target| self.matches_target(item, target));
-                (
-                    item.relation,
-                    target.map(|target| &target.identity),
-                    &item.source,
-                    &item.locator,
-                )
-            });
-        }
-        // A pure alias has no constructor arguments for Console to obscure.
-        let alias_only = query == Query::Dependencies
-            && !selected.is_empty()
-            && selected
-                .iter()
-                .all(|item| item.relation == Relation::Aliases);
-        let unresolved_count = selected
-            .iter()
-            .filter(|item| item.targets.is_empty())
-            .count();
-        Selection {
-            occurrences: selected,
-            unresolved_count,
-            alias_only,
-        }
-    }
-
-    fn page(mut self, selection: &Selection<'a>, limit: NonZeroUsize, offset: usize) -> Page<'a> {
-        let graph = self.graph;
-        let query = self.query;
-        let page: Vec<_> = selection
-            .occurrences
-            .iter()
-            .copied()
-            .skip(offset)
-            .take(limit.get())
-            .collect();
-        let matches = page
-            .iter()
-            .map(|occurrence| {
-                let mut item = graph.render_match(occurrence, |target| {
-                    query == Query::Dependencies || self.matches_target(occurrence, target)
-                });
-                if query == Query::Origins && occurrence.relation == Relation::DispatchesMessage {
-                    let paths = &occurrence.details.dispatch_path;
-                    let eligible = |path: &DispatchPath| self.origin_path_matches(occurrence, path);
-                    if !paths.iter().all(eligible) {
-                        let paths = paths
-                            .iter()
-                            .filter(|path| eligible(path))
-                            .cloned()
-                            .collect();
-                        item.details.to_mut().dispatch_path = paths;
-                    }
-                }
-                item
-            })
-            .collect();
-        let mut registrations = std::mem::take(&mut self.registrations);
-        if !registrations.is_empty() {
-            registrations.retain(|registration| {
-                page.iter().any(|occurrence| {
-                    occurrence
-                        .targets
-                        .iter()
-                        .any(|target| self.registration_matches(occurrence, target, registration))
-                })
-            });
-            registrations.sort_by_key(|item| {
-                (
-                    item.relation,
-                    item.targets
-                        .iter()
-                        .find(|target| self.matches_subject(item, target))
-                        .map(|target| &target.identity),
-                    &item.source,
-                    &item.locator,
-                )
-            });
-        }
-        let registrations = registrations
-            .into_iter()
-            .map(|item| graph.render_match(item, |target| self.matches_subject(item, target)))
-            .collect();
-        Page {
-            occurrences: matches,
-            registrations,
-            truncated: selection.occurrences.len().saturating_sub(offset) > limit.get(),
-        }
-    }
-
-    fn incomplete_sources(&self, selection: &Selection<'a>) -> Vec<Producer> {
-        let Self {
-            graph,
-            query,
-            subject,
-            sender_keys,
-            ..
-        } = self;
-        let query = *query;
-        let subject = *subject;
-        let subject_key = key(subject);
-        let event_keys: BTreeSet<_> = self.events.iter().copied().map(key).collect();
-        let message_keys: Vec<_> = self
-            .messages
-            .iter()
-            .copied()
-            .map(|(message, bus)| (key(message), bus))
-            .collect();
-        let mapped_receivers: Vec<_> = if query == Query::References && subject.kind == Kind::Method
-        {
-            graph
-                .inherited_methods
-                .iter()
-                .filter_map(|(receiver, declaration)| {
-                    (declaration == &subject_key).then_some(receiver)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut incomplete_sources = graph
+        let mut gaps: Gaps = self
+            .graph
             .gap_scopes
             .iter()
-            .filter(|scope| query == Query::Origins || !scope.origins_only)
             .filter(|scope| {
-                matches!(query, Query::Dependencies | Query::Origins)
-                    || scope.possible_targets.as_ref().is_none_or(|targets| {
-                        if subject.kind == Kind::Message
-                            && scope.relation == Some(Relation::DispatchesMessage)
-                        {
-                            targets.iter().any(|target| {
-                                graph.message_matches(&target.1, &subject.name)
-                                    || graph.dispatch_match_uncertain(&target.1, &subject.name)
-                            })
-                        } else {
-                            targets.contains(&subject_key)
-                        }
-                    })
+                self.hides_reference(scope, &subject_key, &declaration_key, &receivers)
+                    || self.hides_configuration(scope, &subject_key)
+                    || self.hides_joined_dispatch(scope)
             })
-            .filter(|scope| match query {
-                Query::Dependencies => {
-                    scope.owner.as_ref().is_none_or(|owner| {
-                        owner == &subject_key
-                            || sender_keys.as_ref().is_some_and(|keys| {
-                                owner.0 == Kind::Message
-                                    && match scope.relation {
-                                        Some(Relation::HandledBy) => {
-                                            graph.message_matches(&subject.name, &owner.1)
-                                        }
-                                        Some(Relation::RoutedTo) => keys.contains(owner.1.as_str()),
-                                        _ => false,
-                                    }
-                            })
-                    }) && match scope.producer {
-                        Producer::Php => {
-                            matches!(subject.kind, Kind::Class | Kind::Method | Kind::Function)
-                        }
-                        Producer::Container => {
-                            if matches!(
-                                scope.relation,
-                                Some(Relation::HandledBy | Relation::RoutedTo)
-                            ) {
-                                subject.kind == Kind::Message
-                            } else {
-                                subject.kind == Kind::Service
-                                    && !(selection.alias_only
-                                        && scope.owner.is_none()
-                                        && scope.relation == Some(Relation::Injects))
-                            }
-                        }
-                        Producer::EventDispatcher => subject.kind == Kind::Event,
-                        Producer::Router | Producer::Twig => false,
-                    }
-                }
-                Query::Callers => {
-                    scope.producer == Producer::Php
-                        && scope
-                            .relation
-                            .is_none_or(|relation| relation == Relation::Calls)
-                        && scope
-                            .target_kind
-                            .as_ref()
-                            .is_none_or(|kind| kind == &subject.kind)
-                }
-                Query::Origins => match scope.producer {
-                    Producer::Router | Producer::Twig => false,
-                    Producer::EventDispatcher => {
-                        scope.relation == Some(Relation::ListenedBy)
-                            && scope
-                                .target_kind
-                                .as_ref()
-                                .is_none_or(|kind| kind == &subject.kind)
-                            && scope
-                                .possible_targets
-                                .as_ref()
-                                .is_none_or(|targets| targets.contains(&subject_key))
-                    }
-                    Producer::Php => match scope.relation {
-                        None if scope.target_kind.is_none() && scope.possible_targets.is_none() => {
-                            subject.kind == Kind::Method || !event_keys.is_empty()
-                        }
-                        None | Some(Relation::Dispatches) => {
-                            !event_keys.is_empty()
-                                && (scope.relation != Some(Relation::Dispatches)
-                                    || event_keys.iter().any(|event| event.2 == scope.dispatcher))
-                                && scope
-                                    .target_kind
-                                    .as_ref()
-                                    .is_none_or(|kind| *kind == Kind::Event)
-                                && scope
-                                    .possible_targets
-                                    .as_ref()
-                                    .is_none_or(|targets| !targets.is_disjoint(&event_keys))
-                        }
-                        Some(Relation::DispatchesMessage) => {
-                            scope
-                                .target_kind
-                                .as_ref()
-                                .is_none_or(|kind| *kind == Kind::Message)
-                                && message_keys.iter().any(|(message, bus)| {
-                                    scope.bus.as_deref().is_none_or(|known| known == *bus)
-                                        && scope.possible_targets.as_ref().is_none_or(|targets| {
-                                            targets.iter().any(|target| {
-                                                graph.message_matches(&target.1, &message.1)
-                                                    || graph.dispatch_match_uncertain(
-                                                        &target.1, &message.1,
-                                                    )
-                                            })
-                                        })
-                                })
-                        }
-                        _ => false,
-                    },
-                    Producer::Container => {
-                        scope.relation == Some(Relation::HandledBy)
-                            && subject.kind == Kind::Method
-                            && scope
-                                .target_kind
-                                .as_ref()
-                                .is_none_or(|kind| kind == &subject.kind)
-                            && scope
-                                .possible_targets
-                                .as_ref()
-                                .is_none_or(|targets| targets.contains(&subject_key))
-                    }
-                },
-                Query::References => {
-                    scope.method_constraint.as_ref().is_none_or(|constraint| {
-                        constraint.matches(&subject_key)
-                            || mapped_receivers
-                                .iter()
-                                .any(|receiver| constraint.matches(receiver))
-                    }) && (scope.relation != Some(Relation::Dispatches)
-                        || subject.dispatcher == scope.dispatcher)
-                        && scope
-                            .target_kind
-                            .as_ref()
-                            .is_none_or(|kind| kind == &subject.kind)
-                        && scope.relation.map_or(
-                            scope.producer == Producer::Php
-                                && matches!(
-                                    subject.kind,
-                                    Kind::Class
-                                        | Kind::Method
-                                        | Kind::Function
-                                        | Kind::Event
-                                        | Kind::Message
-                                ),
-                            |relation| relation_can_target(relation, &subject.kind),
-                        )
-                }
-            })
-            .map(|scope| scope.producer)
-            .collect::<BTreeSet<_>>();
-        let sender_gap = |sending: &Option<DispatchSending>| {
-            let Some(DispatchSending::OverrideCandidates(candidates)) = sending else {
-                return false;
-            };
-            candidates.iter().any(|candidate| {
-                candidate.configured_service.is_none()
-                    && graph
-                        .messenger_senders
-                        .as_ref()
-                        .is_none_or(|table| table.contains_key(&candidate.transport))
-            })
-        };
-        if selection.occurrences.iter().any(|occurrence| {
-            sender_gap(&occurrence.details.sending)
-                || occurrence.details.dispatch_path.iter().any(|path| {
-                    sender_gap(&path.sending)
-                        && (query != Query::Origins || self.origin_path_matches(occurrence, path))
+            .map(GapScope::gap)
+            .collect();
+        gaps.extend(self.hierarchy_gaps());
+        if matches!(self.subject.kind, Kind::Method | Kind::Function) {
+            // A hidden registration also hides the dispatches that it would join.
+            let joined: Vec<_> = gaps
+                .iter()
+                .filter_map(|(producer, relation)| {
+                    let dispatch = match relation {
+                        Some(Relation::ListenedBy) => Relation::Dispatches,
+                        Some(Relation::HandledBy) => Relation::DispatchesMessage,
+                        _ => return None,
+                    };
+                    Some((*producer, Some(dispatch)))
                 })
-        }) {
-            incomplete_sources.insert(Producer::Container);
+                .collect();
+            gaps.extend(joined);
         }
-        let hierarchy_gap = match query {
-            Query::References if subject.kind == Kind::Message => {
-                graph.occurrences.iter().any(|item| {
-                    item.relation == Relation::DispatchesMessage
-                        && item.targets.iter().any(|target| {
-                            graph.dispatch_match_uncertain(&target.identity.name, &subject.name)
-                        })
-                })
+        gaps
+    }
+
+    /// Whether the gap can hide an occurrence with the subject as its target.
+    fn hides_reference(
+        &self,
+        scope: &GapScope,
+        subject_key: &Key,
+        declaration_key: &Key,
+        receivers: &[&Key],
+    ) -> bool {
+        let subject = self.subject;
+        !scope.joined_only
+            && scope.possible_targets.as_ref().is_none_or(|targets| {
+                if subject.kind == Kind::Message
+                    && scope.relation == Some(Relation::DispatchesMessage)
+                {
+                    self.can_dispatch(targets, &subject.name)
+                } else {
+                    targets.contains(subject_key)
+                        || (scope.producer == Producer::Php && targets.contains(declaration_key))
+                }
+            })
+            && scope.method_constraint.as_ref().is_none_or(|constraint| {
+                constraint.matches(subject_key)
+                    || receivers
+                        .iter()
+                        .any(|receiver| constraint.matches(receiver))
+            })
+            && (scope.relation != Some(Relation::Dispatches)
+                || subject.dispatcher == scope.dispatcher)
+            && scope
+                .target_kind
+                .as_ref()
+                .is_none_or(|kind| kind == &subject.kind)
+            && scope.relation.map_or(
+                scope.producer == Producer::Php
+                    && matches!(
+                        subject.kind,
+                        Kind::Class | Kind::Method | Kind::Function | Kind::Event | Kind::Message
+                    ),
+                |relation| relation_can_target(relation, &subject.kind),
+            )
+    }
+
+    /// Whether one of the possible messages of a dispatch reaches `configured` or can reach it.
+    fn can_dispatch(&self, possible: &BTreeSet<Key>, configured: &str) -> bool {
+        possible.iter().any(|(_, message, _)| {
+            self.graph.message_matches(message, configured)
+                || self.graph.dispatch_match_uncertain(message, configured)
+        })
+    }
+
+    /// Whether the gap can hide a listener of the event or a handler or route of the message.
+    fn hides_configuration(&self, scope: &GapScope, subject_key: &Key) -> bool {
+        let is_owned = |matches: &dyn Fn(&str) -> bool| {
+            scope
+                .owner
+                .as_ref()
+                .is_none_or(|owner| owner.0 == Kind::Message && matches(&owner.1))
+        };
+        match (&self.subject.kind, scope.producer, scope.relation) {
+            (Kind::Event, Producer::EventDispatcher, _) => scope
+                .owner
+                .as_ref()
+                .is_none_or(|owner| owner == subject_key),
+            (Kind::Message, Producer::Container, Some(Relation::HandledBy)) => {
+                is_owned(&|name| self.graph.message_matches(&self.subject.name, name))
             }
-            Query::Origins => graph.occurrences.iter().any(|item| {
-                item.relation == Relation::DispatchesMessage
-                    && self.registrations.iter().any(|registration| {
-                        registration.relation == Relation::HandledBy
-                            && registration.details.bus.as_ref().is_some_and(|bus| {
-                                item.details.bus.as_ref().is_none_or(|known| known == bus)
-                            })
-                            && dispatch_transport_eligible(item, registration)
-                            && item.targets.iter().any(|target| {
-                                graph.dispatch_match_uncertain(
-                                    &target.identity.name,
-                                    &registration.source.name,
-                                )
-                            })
-                    })
-            }),
-            Query::Dependencies if subject.kind == Kind::Message => {
-                let uncertain = |configured: &str, relation| {
-                    (relation == Relation::HandledBy
-                        || (relation == Relation::RoutedTo
-                            && (!is_wildcard(configured)
-                                || sender_keys.as_ref().is_some_and(|keys| keys.contains("*")))))
-                        && graph.message_match_uncertain(&subject.name, configured)
-                };
-                graph.occurrences.iter().any(|item| {
-                    item.source.kind == Kind::Message && uncertain(&item.source.name, item.relation)
-                }) || graph.gap_scopes.iter().any(|scope| {
-                    scope.producer == Producer::Container
-                        && scope.owner.as_ref().is_some_and(|owner| {
-                            owner.0 == Kind::Message
-                                && scope
-                                    .relation
-                                    .is_some_and(|relation| uncertain(&owner.1, relation))
-                        })
-                })
+            (Kind::Message, Producer::Container, Some(Relation::RoutedTo)) => {
+                is_owned(&|name| self.sender_keys.contains(name))
             }
             _ => false,
-        };
-        if hierarchy_gap {
-            incomplete_sources.insert(Producer::Php);
         }
-        incomplete_sources.into_iter().collect()
+    }
+
+    /// Whether the gap can hide a dispatch that a registration of the subject receives.
+    fn hides_joined_dispatch(&self, scope: &GapScope) -> bool {
+        if scope.producer != Producer::Php {
+            return false;
+        }
+        let can_target = |expected: Kind| {
+            scope
+                .target_kind
+                .as_ref()
+                .is_none_or(|kind| *kind == expected)
+        };
+        self.registrations.iter().any(|registration| {
+            match (registration.relation, scope.relation) {
+                (Relation::ListenedBy, None | Some(Relation::Dispatches)) => {
+                    let event = key(&registration.source);
+                    can_target(Kind::Event)
+                        && (scope.relation.is_none() || event.2 == scope.dispatcher)
+                        && scope
+                            .possible_targets
+                            .as_ref()
+                            .is_none_or(|targets| targets.contains(&event))
+                }
+                (Relation::HandledBy, Some(Relation::DispatchesMessage)) => {
+                    can_target(Kind::Message)
+                        && registration
+                            .details
+                            .bus
+                            .as_ref()
+                            .is_some_and(|bus| scope.bus.as_ref().is_none_or(|known| known == bus))
+                        && scope.possible_targets.as_ref().is_none_or(|targets| {
+                            self.can_dispatch(targets, &registration.source.name)
+                        })
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// The matches that an incomplete or nonconcrete message hierarchy leaves uncertain.
+    fn hierarchy_gaps(&self) -> Gaps {
+        let Self { graph, subject, .. } = *self;
+        let mut relations = BTreeSet::new();
+        let can_dispatch_to = |dispatch: &Occurrence, configured: &str| {
+            dispatch
+                .targets
+                .iter()
+                .any(|target| graph.dispatch_match_uncertain(&target.identity.name, configured))
+        };
+        let mut dispatches = graph
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.relation == Relation::DispatchesMessage);
+        let has_uncertain_dispatch = if subject.kind == Kind::Message {
+            dispatches.any(|dispatch| can_dispatch_to(dispatch, &subject.name))
+        } else {
+            dispatches.any(|dispatch| {
+                self.registrations.iter().any(|registration| {
+                    registration.relation == Relation::HandledBy
+                        && registration.details.bus.as_ref().is_some_and(|bus| {
+                            let known = dispatch.details.bus.as_ref();
+                            known.is_none_or(|known| known == bus)
+                        })
+                        && dispatch_transport_eligible(dispatch, registration)
+                        && can_dispatch_to(dispatch, &registration.source.name)
+                })
+            })
+        };
+        if has_uncertain_dispatch {
+            relations.insert(Relation::DispatchesMessage);
+        }
+        if subject.kind == Kind::Message {
+            let configured = graph.occurrences.iter().map(|occurrence| {
+                (
+                    &occurrence.source.kind,
+                    &occurrence.source.name,
+                    occurrence.relation,
+                )
+            });
+            let hidden = graph.gap_scopes.iter().filter_map(|scope| {
+                let (kind, name, _) = scope.owner.as_ref()?;
+                (scope.producer == Producer::Container).then_some((kind, name, scope.relation?))
+            });
+            for (kind, name, relation) in configured.chain(hidden) {
+                let can_configure = relation == Relation::HandledBy
+                    || (relation == Relation::RoutedTo
+                        && (!is_wildcard(name) || self.sender_keys.contains("*")));
+                if *kind == Kind::Message
+                    && can_configure
+                    && graph.message_match_uncertain(&subject.name, name)
+                {
+                    relations.insert(relation);
+                }
+            }
+        }
+        relations
+            .into_iter()
+            .map(|relation| (Producer::Php, Some(relation)))
+            .collect()
     }
 }
 

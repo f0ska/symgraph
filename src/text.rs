@@ -24,19 +24,32 @@ fn answer(answer: &Value, offset: usize) -> String {
     let occurrences = list(&answer["occurrences"]);
     let declaration = occurrences
         .iter()
-        .chain(list(&answer["registrations"]))
         .flat_map(|occurrence| list(&occurrence["targets"]))
         .find(|target| target["identity"] == *subject)
         .and_then(|target| target.get("declaration"))
         .map(|declaration| format!(" ({})", place(declaration)))
         .unwrap_or_default();
     let total = count(&answer["total"]);
+    let relations = list(&answer["relations"]);
+    let groups: Vec<_> = relations
+        .iter()
+        .map(|group| format!("{} {}", count(&group["count"]), word(&group["relation"])))
+        .collect();
+    let groups = match total {
+        0 => String::new(),
+        _ => format!(" ({})", groups.join(", ")),
+    };
+    let filter = if answer["filtered"] == true {
+        " --arg"
+    } else {
+        ""
+    };
     let unresolved = match count(&answer["unresolved_count"]) {
         0 => String::new(),
         unresolved => format!(", {unresolved} unresolved"),
     };
     text.line(&format!(
-        "{} {}{declaration}: {total} total{unresolved}",
+        "{}{filter} {}{declaration}: {total} total{groups}{unresolved}",
         word(&answer["query"]),
         identity(subject),
     ));
@@ -56,14 +69,30 @@ fn answer(answer: &Value, offset: usize) -> String {
     if !incomplete.is_empty() {
         text.line(&format!(
             "incomplete sources, matches can be missing: {}",
-            words(incomplete)
+            incomplete
+                .iter()
+                .map(incomplete_source)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
-    text.section("", occurrences, |entry| occurrence(entry, subject));
-    text.section("registrations", list(&answer["registrations"]), |entry| {
-        occurrence(entry, subject)
-    });
+    for group in occurrences.chunk_by(|left, right| left["relation"] == right["relation"]) {
+        let title = match relations.len() {
+            1 => "",
+            _ => word(&group[0]["relation"]),
+        };
+        text.section(title, group, |entry| occurrence(entry, subject));
+    }
     text.0
+}
+
+fn incomplete_source(incomplete: &Value) -> String {
+    let relations = if incomplete["any_relation"] == true {
+        "any relation".to_owned()
+    } else {
+        words(list(&incomplete["relations"]))
+    };
+    format!("{} ({relations})", word(&incomplete["source"]))
 }
 
 fn occurrence(occurrence: &Value, subject: &Value) -> String {
@@ -584,7 +613,7 @@ mod tests {
             ],
             "suggestions": [{
                 "check": "templates", "reason": "template_used_only_by_unused", "count": 1,
-                "command": "symgraph references 'template:./a b.twig' --console 'php c'",
+                "command": "symgraph usages 'template:./a b.twig' --console 'php c'",
             }],
         });
         assert_eq!(
@@ -593,7 +622,7 @@ mod tests {
 2 confirmed, 2 possible, 1 deprecated (dev environment, PHP 8.6.0)
 routes: unavailable, 0 examined, undecided: 1 php_parse_error, 4 route_name_unknown
 deprecations: complete, 7 examined
-hint: templates/template_used_only_by_unused, more about 1 template, run: symgraph references 'template:./a b.twig' --console 'php c'
+hint: templates/template_used_only_by_unused, more about 1 template, run: symgraph usages 'template:./a b.twig' --console 'php c'
 
 src/B.php:5: confirmed certain_errors/too-few-arguments in App\\B::run: Too few arguments.
 a.html.twig:2: confirmed routes/route_not_loaded: route gone; template possibly unused
@@ -608,8 +637,10 @@ src/a.php:3: deprecated deprecations/deprecated-method: Call to\\ndeprecated met
     fn answer_marks_candidates_and_uncertain_targets() {
         let subject = json!({"kind": "method", "name": "App\\Store::save"});
         let answer = json!({
-            "query": "callers",
+            "query": "usages",
+            "filtered": true,
             "subject": subject,
+            "relations": [{"relation": "calls", "count": 3}],
             "occurrences": [{
                 "relation": "calls",
                 "source": {"kind": "function", "name": "App\\run"},
@@ -632,19 +663,78 @@ src/a.php:3: deprecated deprecations/deprecated-method: Call to\\ndeprecated met
         assert_eq!(
             result(&answer, 2),
             "\
-callers App\\Store::save: 3 total
+usages --arg App\\Store::save: 3 total (3 calls)
 showing 3-3, the last page
 
 src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.php:8) [candidate, di_supported, possible]
 "
         );
         let empty = json!({
-            "query": "callers", "subject": subject, "occurrences": [],
+            "query": "usages", "subject": subject, "occurrences": [],
+            "relations": [{"relation": "calls", "count": 1}, {"relation": "references", "count": 2}],
             "unresolved_count": 0, "total": 3, "truncated": false, "changed_files": 2,
         });
         assert_eq!(
             result(&empty, 9),
-            "callers App\\Store::save: 3 total\n2 files changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n--offset 9 is past the last occurrence\n"
+            "usages App\\Store::save: 3 total (1 calls, 2 references)\n2 files changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n--offset 9 is past the last occurrence\n"
+        );
+    }
+
+    #[test]
+    fn answer_names_its_groups_and_the_relations_of_incomplete_sources() {
+        let event = json!({"kind": "event", "name": "order.paid"});
+        let occurrence = |relation, source, target, path| {
+            json!({
+                "relation": relation, "source": source, "resolution": "resolved",
+                "targets": [{"identity": target, "resolution": "resolved"}],
+                "locator": {"kind": "console", "command": "debug", "path": path},
+            })
+        };
+        let method = |name| json!({"kind": "method", "name": name});
+        let mut answer = json!({
+            "query": "usages",
+            "subject": event,
+            "incomplete_sources": [
+                {"source": "php", "relations": ["dispatches", "dispatches_message"]},
+                {"source": "event_dispatcher", "any_relation": true},
+            ],
+            "relations": [
+                {"relation": "listened_by", "count": 1},
+                {"relation": "dispatches", "count": 2},
+            ],
+            "occurrences": [
+                occurrence("listened_by", &event, method("App\\L::on"), "/a"),
+                occurrence("dispatches", &method("App\\S::pay"), event.clone(), "/b"),
+            ],
+            "unresolved_count": 1,
+            "total": 3,
+            "truncated": true,
+        });
+        assert_eq!(
+            result(&answer, 0),
+            "\
+usages event:order.paid: 3 total (1 listened_by, 2 dispatches), 1 unresolved
+showing 1-2, next page: --offset 2
+incomplete sources, matches can be missing: php (dispatches, dispatches_message), event_dispatcher (any relation)
+
+listened_by:
+debug /a: event:order.paid listened_by App\\L::on
+
+dispatches:
+debug /b: App\\S::pay dispatches event:order.paid
+"
+        );
+        // A page with one of the groups names it too.
+        let occurrences = answer["occurrences"].as_array_mut().unwrap();
+        occurrences.remove(0);
+        assert!(result(&answer, 1).contains("\n\ndispatches:\ndebug /b"));
+        answer["relations"] = json!([]);
+        answer["occurrences"] = json!([]);
+        answer["total"] = json!(0);
+        answer["truncated"] = json!(false);
+        assert!(
+            result(&answer, 0)
+                .starts_with("usages event:order.paid: 0 total, 1 unresolved\nincomplete")
         );
     }
 
@@ -655,7 +745,7 @@ src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.
         let twig = |path: &str, line: u32| json!({"kind": "twig", "path": path, "line": line});
         let subject = json!({"kind": "template", "name": "templates/a.twig"});
         let answer = json!({
-            "query": "references",
+            "query": "usages",
             "subject": subject,
             "places": [
                 {
@@ -700,18 +790,18 @@ src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.
             ],
             "truncated": true,
             "suggestions": [
-                {"reason": "vendor_template", "count": 1, "command": "symgraph references template:./vendor/v.twig"},
-                {"reason": "method_without_route", "count": 2, "command": "symgraph callers 'App\\Mail::send' --standalone"},
+                {"reason": "vendor_template", "count": 1, "command": "symgraph usages template:./vendor/v.twig"},
+                {"reason": "method_without_route", "count": 2, "command": "symgraph usages 'App\\Mail::send' --standalone"},
             ],
         });
         assert_eq!(
             result(&answer, 0),
             "\
-references template:./templates/a.twig: 5 places (1 loading_site, 2 named, 2 possible), 2 places in project templates
+usages template:./templates/a.twig: 5 places (1 loading_site, 2 named, 2 possible), 2 places in project templates
 showing 1-4 of the places and 1-2 in project templates, next page: --offset 4
 undecided, matches can be missing: 1 router_export_unavailable, 3 template_name_unknown
-hint: vendor_template, more about 1 vendor template, run: symgraph references template:./vendor/v.twig
-hint: method_without_route, more about 2 methods and functions, run for the first: symgraph callers 'App\\Mail::send' --standalone
+hint: vendor_template, more about 1 vendor template, run: symgraph usages template:./vendor/v.twig
+hint: method_without_route, more about 2 methods and functions, run for the first: symgraph usages 'App\\Mail::send' --standalone
 
 src/a.php:3: loading_site in App\\Page::show; routes page, shop (App\\Shop::list)
 debug:router --show-aliases /x/defaults/template: named; routes x
@@ -724,14 +814,14 @@ templates/c.twig:1: possible; name=a*.twig; template possibly unused
 "
         );
         let empty = json!({
-            "query": "references", "subject": subject, "places": [], "total": 0,
+            "query": "usages", "subject": subject, "places": [], "total": 0,
             "groups": {"loading_site": 0, "named": 0, "possible": 0},
             "templates": [], "template_total": 0, "undecided": [], "truncated": false,
             "changed_files": 1,
         });
         assert_eq!(
             result(&empty, 7),
-            "references template:./templates/a.twig: 0 places, 0 places in project templates\n1 file changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n"
+            "usages template:./templates/a.twig: 0 places, 0 places in project templates\n1 file changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n"
         );
     }
 

@@ -9,24 +9,20 @@ use crate::hints::Command;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Query {
-    References,
+    Usages,
     Dependencies,
-    Callers,
-    Origins,
 }
 
 impl From<Query> for symgraph_graph::Query {
     fn from(query: Query) -> Self {
         match query {
-            Query::References => Self::References,
+            Query::Usages => Self::Usages,
             Query::Dependencies => Self::Dependencies,
-            Query::Callers => Self::Callers,
-            Query::Origins => Self::Origins,
         }
     }
 }
 
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 pub(crate) const BUILD: &str = env!("SYMGRAPH_BUILD_ID");
 
 #[derive(Serialize, Deserialize)]

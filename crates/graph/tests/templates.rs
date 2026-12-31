@@ -558,10 +558,8 @@ fn suggestions(suggestions: &[Suggestion]) -> Vec<String> {
     suggestions
         .iter()
         .map(|suggestion| {
-            format!(
-                "{} {} {:?} {}",
-                suggestion.reason, suggestion.count, suggestion.query, suggestion.subject.name
-            )
+            let subject = &suggestion.subject.name;
+            format!("{} {} {subject}", suggestion.reason, suggestion.count)
         })
         .collect()
 }
@@ -948,11 +946,11 @@ fn report_suggests_the_uses_of_a_template_that_say_more_than_it() {
     assert!(with(vec![name(php(2), "b/")]).is_empty());
     assert_eq!(
         with(vec![name(php(2), "b/"), name(php(3), "b/1?.twig")]),
-        ["template_name_dynamic 1 References templates/b/1.twig"]
+        ["template_name_dynamic 1 templates/b/1.twig"]
     );
     assert_eq!(
         with(vec![name(php(2), "b/"), inside("a.twig", 1, "b/?")]),
-        ["template_name_dynamic 2 References templates/b/1.twig"]
+        ["template_name_dynamic 2 templates/b/1.twig"]
     );
     assert_eq!(
         with(vec![in_method(
@@ -961,7 +959,7 @@ fn report_suggests_the_uses_of_a_template_that_say_more_than_it() {
             &[],
             &["App\\Page::show"]
         )]),
-        ["template_name_dynamic 2 References templates/b/1.twig"]
+        ["template_name_dynamic 2 templates/b/1.twig"]
     );
     // Without a use there is nothing to show, and the finding names a single user.
     let unused = |names: Vec<TemplateName>| {
@@ -985,7 +983,7 @@ fn report_suggests_the_uses_of_a_template_that_say_more_than_it() {
             inside("old.twig", 1, "a.twig"),
             inside("older.twig", 1, "a.twig"),
         ]),
-        ["template_used_only_by_unused 1 References templates/a.twig"]
+        ["template_used_only_by_unused 1 templates/a.twig"]
     );
 }
 
@@ -1043,7 +1041,7 @@ fn vendor_template_ends_a_chain_and_is_a_subject_of_its_own() {
     assert_eq!(theme.total, 2);
     assert_eq!(
         suggestions(&theme.suggestions),
-        ["vendor_template 2 References vendor/acme/form.twig"]
+        ["vendor_template 2 vendor/acme/form.twig"]
     );
     for subject in ["@Acme/form.twig", "./vendor/acme/form.twig"] {
         let form = answer(&used, subject);
@@ -1090,7 +1088,7 @@ fn vendor_template_is_suggested_only_when_it_names_the_next_one_and_adds_a_use()
     };
     let own = || loading(inside("form.twig", 1, "@!Acme/form.twig"));
     let page = || loading(inside("page.twig", 1, "@!Acme/form.twig"));
-    let hint = "vendor_template 1 References vendor/acme/form.twig";
+    let hint = "vendor_template 1 vendor/acme/form.twig";
     for (case, vendor_name, names, expected) in [
         ("override extends the original", None, vec![own()], None),
         (
@@ -1158,7 +1156,7 @@ fn answer_suggests_the_callers_of_a_method_without_a_route() {
         let answer = template_uses(&evidence, false, "a.twig", limit, offset).unwrap();
         assert_eq!(
             suggestions(&answer.suggestions),
-            ["method_without_route 2 Callers App\\Tool::render"]
+            ["method_without_route 2 App\\Tool::render"]
         );
     }
 }
@@ -1194,7 +1192,7 @@ fn page_covers_both_lists() {
     assert_eq!(
         serde_json::to_value(&last).unwrap(),
         json!({
-            "query": "references",
+            "query": "usages",
             "subject": {"kind": "template", "name": "templates/a.twig"},
             "places": [],
             "total": 2,

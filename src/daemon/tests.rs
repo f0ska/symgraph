@@ -231,7 +231,7 @@ esac
     };
     let query = |subject: &str| {
         run(Operation::Query {
-            query: protocol::Query::References,
+            query: protocol::Query::Usages,
             subject: subject.into(),
             limit: std::num::NonZeroUsize::MIN,
             offset: 0,

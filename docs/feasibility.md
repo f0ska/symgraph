@@ -101,7 +101,7 @@ Report coverage by source and any truncation. An empty result cannot prove absen
 
 ### Agent interface and longer-term service
 
-The CLI exposes four [queries](prototype.md#example-invocations). Use `references` for incoming uses, `callers` for direct PHP calls, `dependencies` for outgoing edges including listener and handler registrations, and `origins` for dispatches that could reach a listener or handler. Future impact queries could limit depth and edge kinds to prevent shared utilities from dominating the result.
+The CLI exposes two [queries](prototype.md#example-invocations). Use `usages` for incoming uses, direct PHP calls and registrations included, and for the dispatches that could reach a listener or handler. Use `dependencies` for outgoing edges. Future impact queries could limit depth and edge kinds to prevent shared utilities from dominating the result.
 
 A CLI fits an existing dev container. A future HTTP service could amortize builds across agents. Unix sockets need shared filesystem access. [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) can expose the same operations later. No service is required for the first experiment.
 

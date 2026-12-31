@@ -104,23 +104,24 @@ pub enum Producer {
     Twig,
 }
 
+/// The order of the variants is the order of the groups in an answer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {
-    Aliases,
     Calls,
-    ConfiguredCall,
-    CreatedBy,
+    ListenedBy,
+    HandledBy,
+    RoutedTo,
     Dispatches,
     DispatchesMessage,
+    CreatedBy,
+    ConfiguredCall,
+    Aliases,
+    InstanceOf,
     Extends,
-    HandledBy,
     Implements,
     Injects,
-    InstanceOf,
-    ListenedBy,
     References,
-    RoutedTo,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]

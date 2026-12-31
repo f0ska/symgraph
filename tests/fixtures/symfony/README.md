@@ -14,7 +14,7 @@ The fixture pins Symfony FrameworkBundle, Console, Messenger and Workflow to 8.2
 
 | Query or site | Expected evidence |
 | --- | --- |
-| `callers Fixture\Store::save` | Two invocations in `Processor::process` at `src/Processor.php:13` and `src/Processor.php:14`. The following first-class callable expression contributes no invocation. |
+| `usages Fixture\Store::save` | Two `calls` in `Processor::process` at `src/Processor.php:13` and `src/Processor.php:14`. The following first-class callable expression contributes no invocation and appears under `references`. |
 | `dependencies Fixture\Processor::process` | The dispatcher contract call emits `fixture.named`. The call to `Processor::dispatch` contributes only a PHP call. |
 | `dependencies Fixture\Processor::processByClass` | The event argument identifies `Fixture\Event` when the event name is omitted. |
 | `$contract->run()` in `probe` | Declared target `Operation::run`. Implementations must be distinguished from the declaration where justified. |
@@ -23,23 +23,23 @@ The fixture pins Symfony FrameworkBundle, Console, Messenger and Workflow to 8.2
 | `$union->$selector()` in `probe` | One unresolved call. |
 | `$box->get()->run()` in `probe` | The PHPDoc template carries `Inherited` through `Box::get`. Its `run` method is inherited from `Base`. |
 | `helper()` and `Listener::getSubscribedEvents()` in `probe` | A direct function invocation and a static method invocation. |
-| `callers Fixture\Listener::onEvent` | Known method with zero invocations. |
+| `usages Fixture\Listener::onEvent` | Two registrations and six dispatches. The method has no `calls`. |
 | Direct and immediate local calls in `WiredOperation::invoke` | Both sites retain `Operation::run`, `Base::run` and `Alternate::run`. Only the inherited implementation `Base::run` has `di_supported: true`. |
 | Calls in `ConflictingOperation::invoke`, `ConfiguredOperation::invoke` and `InlineOperation::invoke` | A conflicting binding, a configured method call and a nested inline consumer each prevent DI support. |
-| `WiredDispatch::direct` | Both dispatchers emit `fixture.named`. The default is reached through a configured alias. The separate dispatcher is copied from the second constructor parameter into an explicitly declared private readonly property. The container also supplies the string `'42'` and the integer `10`. Both match their parameter types, so the separate dispatcher keeps its identity. Event references select the default. Listener origins include both dispatchers. The separate dispatcher's `fixture.separate` appears in callable dependencies. |
-| `WiredDispatch::throughWrapper` | The wrapper call and event construction both use named arguments. The wrapper emits through both dispatchers. Event references include the default path. Listener origins include both paths. Callable dependencies contain its PHP call to the wrapper. |
+| `WiredDispatch::direct` | Both dispatchers emit `fixture.named`. The default is reached through a configured alias. The separate dispatcher is copied from the second constructor parameter into an explicitly declared private readonly property. The container also supplies the string `'42'` and the integer `10`. Both match their parameter types, so the separate dispatcher keeps its identity. The usages of the event select the default. The usages of the listener include both dispatchers. The separate dispatcher's `fixture.separate` appears in callable dependencies. |
+| `WiredDispatch::throughWrapper` | The wrapper call and event construction both use named arguments. The wrapper emits through both dispatchers. The usages of the event include the default path. The usages of the listener include both paths. Callable dependencies contain its PHP call to the wrapper. |
 | `ConflictingDispatch::dispatch` | The visible and hidden consumer bindings agree on concrete class and disagree on terminal ID. The dispatch stays possible with no dispatcher ID. |
 
 ## Messenger answer key
 
 | Query | Expected evidence |
 | --- | --- |
-| `references message:Fixture\Job` | Direct dispatches from `Publisher::command` on `command.bus` and `Publisher::query` on `query.bus`, plus one occurrence with two received paths from `Publisher::throughCommand` through `Publisher::dispatchCommand` on `command.bus`. The query-bus dispatch overrides sending with `override_only`, which resolves to `messenger.transport.override_only` when the stock locator is used. |
-| `dependencies message:Fixture\Job` | Two registered handlers and a sender route to `messenger.transport.async` inherited from the configured `Fixture\JobMessage` interface. |
-| `references message:Fixture\JobMessage` | The same three dispatch occurrences through the implemented interface. |
-| `origins Fixture\JobHandler::run` | The positional dispatch and the wrapper path received from `async` on `command.bus`. The explicit tag in `config/services.php` sets priority 7 and `from_transport: async`. The path received from `override_only` stays visible in message references. |
-| `origins Fixture\AutoHandler::__invoke` | The named dispatch on `query.bus`. The attribute in `src/AutoHandler.php` selects the bus. |
-| `callers` on either handler | Zero direct invocations. |
+| `usages message:Fixture\Job`, `dispatches_message` | Direct dispatches from `Publisher::command` on `command.bus` and `Publisher::query` on `query.bus`, plus one occurrence with two received paths from `Publisher::throughCommand` through `Publisher::dispatchCommand` on `command.bus`. The query-bus dispatch overrides sending with `override_only`, which resolves to `messenger.transport.override_only` when the stock locator is used. |
+| `usages message:Fixture\Job`, `handled_by` and `routed_to` | Two registered handlers and a sender route to `messenger.transport.async` inherited from the configured `Fixture\JobMessage` interface. |
+| `usages message:Fixture\JobMessage`, `dispatches_message` | The same three dispatch occurrences through the implemented interface. |
+| `usages Fixture\JobHandler::run` | The registration, the positional dispatch and the wrapper path received from `async` on `command.bus`. The explicit tag in `config/services.php` sets priority 7 and `from_transport: async`. The path received from `override_only` stays visible in the usages of the message. |
+| `usages Fixture\AutoHandler::__invoke` | The registration and the named dispatch on `query.bus`. The attribute in `src/AutoHandler.php` selects the bus. |
+| `calls` in the usages of either handler | Zero direct invocations. |
 
 ## Console callable answer key
 
@@ -47,12 +47,12 @@ Run these queries from the fixture root with the built executable on `PATH`.
 
 | Query | Expected evidence |
 | --- | --- |
-| `symgraph dependencies 'event:fixture.named'` | Two registrations. The anonymous listener at priority -3 has `details.callable_type` set to `closure`, an empty target list and `resolution` set to `unresolved`. |
+| `symgraph usages 'event:fixture.named'` | Two registrations and four dispatches. The anonymous listener at priority -3 has `details.callable_type` set to `closure`, an empty target list and `resolution` set to `unresolved`. |
 | `symgraph dependencies 'service:cache.system'` | A `created_by` target of `Symfony\Component\Cache\Adapter\AbstractAdapter::createSystemCache` with the exported class and method in `details`. |
 | `symgraph dependencies 'service:messenger.transport.native_php_serializer'` | A `created_by` target of kind `function` named `current`. |
 | `symgraph dependencies 'service:.fixture.configured_second'` | A `configured_call` for `Fixture\ConfiguredOperation::configure` at position 0 in the hidden export. |
-| `symgraph references 'Fixture\ConfiguredOperation::configure'` | The same configuration occurrence, with the Console pointer `/definitions/.fixture.configured_second/calls/0`. |
-| `symgraph callers 'Fixture\ConfiguredOperation::configure'` | Only direct PHP invocations qualify. The configured call contributes none. |
+| `symgraph usages 'Fixture\ConfiguredOperation::configure'` | The same configuration occurrence, with the Console pointer `/definitions/.fixture.configured_second/calls/0`. |
+| `calls` in the same answer | Only direct PHP invocations qualify. The configured call contributes none. |
 
 The fixture registers the anonymous closure at [bin/console:15](bin/console#L15). The Console export identifies its type and priority but supplies no PHP location. A configured method can have a PHP declaration location even though its registration comes from Console.
 
@@ -119,7 +119,7 @@ The check `templates` covers the 21 files in [templates](templates). The names i
 
 ## Template uses answer key
 
-`symgraph references 'template:<name>'` reads the same templates. Every answer has one undecided entry `template_name_unknown`, from `{{ include(widget) }}`.
+`symgraph usages 'template:<name>'` reads the same templates. Every answer has one undecided entry `template_name_unknown`, from `{{ include(widget) }}`.
 
 | Template | Expected evidence |
 | --- | --- |
@@ -153,7 +153,7 @@ The ordinary dev export maps `debug:event-dispatcher` to the stock FrameworkBund
 
 The ordinary, hidden and listener exports were inspected directly. The fixture stores no captured Console payloads.
 
-The acceptance check links the dispatch, event dependencies, listener references and listener callers. Its failure cases use a temporary Console launcher to exercise each source, including the additional dispatcher export, with invalid JSON, unsupported JSON shape or a nonzero status. The synthetic marker must stay out of results and diagnostics.
+The acceptance check links the dispatch, the usages of the event and the usages of the listener. Its failure cases use a temporary Console launcher to exercise each source, including the additional dispatcher export, with invalid JSON, unsupported JSON shape or a nonzero status. The synthetic marker must stay out of results and diagnostics.
 
 The daemon scenarios require Linux with `/proc`, PHP, and permission to bind
 local Unix sockets. The temporary projects use synthetic Console exports or a
