@@ -105,8 +105,8 @@ fn written<S: Serializer>(name: &Option<&NameText>, serializer: S) -> Result<S::
 }
 
 /// Answers which code uses the template that `subject` selects. A subject that starts with `./`
-/// is a path, one that starts with `@` is a loader name, and any other can be both. The evidence
-/// must be the one of `analyze`, with readable loader roots.
+/// is a path, one that starts with `@` is a loader name, and any other can be both. The loader
+/// roots of the evidence must be readable.
 pub fn template_uses<'a>(
     evidence: &'a [Evidence],
     routes_unavailable: bool,

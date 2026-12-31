@@ -351,7 +351,7 @@ pub struct ConstructorTarget {
     pub ordinary: bool,
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MessageHierarchy {
     pub name: String,
     pub ancestors: Vec<String>,
@@ -383,23 +383,20 @@ pub struct Evidence {
     pub first_parameter_classes: std::collections::BTreeMap<Identity, Identity>,
     /// The classes that `new` expressions in application PHP construct.
     pub constructed_classes: std::collections::BTreeSet<Identity>,
-    /// The number of files read from the Composer `autoload-dev` paths. Only extraction for
-    /// `analyze` reads them, for `deprecations` and to decide `certain_errors`.
+    /// The number of files read from the Composer `autoload-dev` paths, which only
+    /// supply `deprecations` and `template_names` and help to decide `certain_errors`.
     pub development_files: usize,
     /// The gaps that leave `autoload-dev` code unread.
     pub development_gaps: Vec<Gap>,
-    /// Deprecated uses in application and `autoload-dev` PHP. Only extraction for `analyze`
-    /// collects them.
+    /// Deprecated uses in application and `autoload-dev` PHP.
     pub deprecations: std::collections::BTreeSet<MagoIssue>,
-    /// Entity properties that application PHP maps with Doctrine attributes. Only extraction
-    /// for `analyze` collects them.
+    /// Entity properties that application PHP maps with Doctrine attributes.
     pub mapped_properties: std::collections::BTreeSet<MappedProperty>,
-    /// Expressions in application PHP that throw a PHP `Error` whenever they run. Only
-    /// extraction for `analyze` collects them.
+    /// Expressions in application PHP that throw a PHP `Error` whenever they run.
     pub certain_errors: std::collections::BTreeSet<MagoIssue>,
     /// Expressions that would be in `certain_errors` if all PHP had been read.
     pub undecided_errors: std::collections::BTreeSet<Undecided>,
-    /// The places that can name a Twig template. Only extraction for `analyze` collects them.
+    /// The places that can name a Twig template.
     pub template_names: std::collections::BTreeSet<TemplateName>,
     /// Calls that load a template with an unknown name, and configuration that was not read.
     /// Such a call in a template has the file of this template as its source.
@@ -409,13 +406,12 @@ pub struct Evidence {
     /// The vendor templates whose path in locators is relative to the project. They replace no
     /// other template.
     pub vendor_templates: std::collections::BTreeSet<Template>,
-    /// Every route of the router. Only extraction for `analyze` reads them.
+    /// Every route of the router.
     pub routes: std::collections::BTreeSet<LoadedRoute>,
     /// The names for which the loader opens a template that is not in `templates`, such as a
     /// vendor template.
     pub other_template_names: std::collections::BTreeSet<String>,
-    /// Set when the container finds anonymous Twig components of Symfony UX. Only extraction
-    /// for `analyze` reads it.
+    /// Set when the container finds anonymous Twig components of Symfony UX.
     pub component_templates: Option<ComponentTemplates>,
     /// Set when the loader roots of Twig could not be read, so that `templates` is empty.
     pub twig_failure: Option<SourceFailure>,

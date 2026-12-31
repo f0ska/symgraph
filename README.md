@@ -90,13 +90,13 @@ in project templates:
 templates/cart/show.html.twig:12: loading_site
 ~~~
 
-At a `loading_site` the code gives the name to Symfony or Twig to load it. A `named` place only contains the name, and a `possible` place can name the template with an unknown part. This query always reads the current files without the daemon, as `analyze` does.
+At a `loading_site` the code gives the name to Symfony or Twig to load it. A `named` place only contains the name, and a `possible` place can name the template with an unknown part.
 
 A line that starts with `hint:` ends with a command that is ready to run. In this answer it leads one step up, to the code behind a vendor template or to the callers of a method without a route.
 
 ## Check the current files
 
-Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It reads the current files without the daemon and reports three kinds of broken links, entity properties and getters that reject a null their mapping allows, PHP that throws an error whenever it runs, deprecated PHP and unused Twig templates.
+Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuration. It always reads the current files and reports three kinds of broken links, entity properties and getters that reject a null their mapping allows, PHP that throws an error whenever it runs, deprecated PHP and unused Twig templates.
 
 - Route names in PHP and Twig that are missing from the loaded routes
 - Listeners for workflows, places or transitions that are not configured
@@ -114,18 +114,18 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 | `possible` | Search the code before acting on it. `template possibly unused` at the end of any finding means that it lies in a template that the report lists as unused. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. A line that starts with `hint:` ends with the query that says more about such a template or an unused one. It repeats your `--console` value. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. Add `--diagnostics` to list undecided entries on stderr, with every template whose use is undecided. A line that starts with `hint:` ends with the query that says more about such a template or an unused one. It repeats your `--console` value and answers from the data of the report, as every query after `analyze` does. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 
-The first query starts a local daemon over a Unix socket. It keeps one graph per user, canonical Symfony directory, effective Console command and dev environment in RAM. Local edits alone leave the cached graph unchanged. The daemon exits after 15 minutes of inactivity, and the next daemon-backed operation extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries run standalone.
+The first query or `analyze` starts a local daemon over a Unix socket. It keeps one snapshot per user, canonical Symfony directory, effective Console command and dev environment in RAM, and queries answer from it. Every `analyze` replaces it with a snapshot of the current files. Local edits alone leave it unchanged, and an answer then has a line with the number of files that changed after the snapshot. The daemon exits after 15 minutes of inactivity, and the next query extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries and `analyze` run standalone. When the daemon cannot run, `analyze` still reports, and queries need `--standalone`.
 
 | Need | Command |
 | --- | --- |
-| Include local edits in subsequent queries with a readable committed `HEAD^{tree}` | `symgraph rebuild` |
+| Include local edits in subsequent queries with a readable committed `HEAD^{tree}` | `symgraph rebuild` or `symgraph analyze` |
 | Read current files once without changing the cache | `symgraph --standalone dependencies 'event:kernel.request'` |
 | Inspect coverage and timings on stderr | `symgraph --diagnostics dependencies 'event:kernel.request'` |
-| Release the graph before changing the environment | `symgraph daemon stop` |
+| Release the snapshot | `symgraph daemon stop` |
 
 ## Updates
 

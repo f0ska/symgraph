@@ -123,7 +123,7 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn new(sources: impl IntoIterator<Item = Evidence>) -> Self {
+    pub fn new<'a>(sources: impl IntoIterator<Item = &'a Evidence>) -> Self {
         let mut nodes = Vec::new();
         let mut occurrences = Vec::new();
         let mut coverage = Vec::new();
@@ -132,24 +132,24 @@ impl Graph {
         let mut message_hierarchies = Vec::new();
         let mut messenger_senders = None;
         for source in sources {
-            if let Some(senders) = source.messenger_senders {
+            if let Some(senders) = &source.messenger_senders {
                 let known = messenger_senders.get_or_insert_with(BTreeMap::new);
                 for (alias, service) in senders {
                     known
-                        .entry(alias)
+                        .entry(alias.clone())
                         .and_modify(|previous| {
-                            if *previous != service {
+                            if previous != service {
                                 *previous = None;
                             }
                         })
-                        .or_insert(service);
+                        .or_insert_with(|| service.clone());
                 }
             }
-            message_hierarchies.extend(source.message_hierarchies);
-            nodes.extend(source.declarations);
-            occurrences.extend(source.occurrences);
-            inherited_methods.extend(source.inherited_methods);
-            coverage.extend(source.coverage);
+            message_hierarchies.extend(&source.message_hierarchies);
+            nodes.extend(&source.declarations);
+            occurrences.extend_from_slice(&source.occurrences);
+            inherited_methods.extend(&source.inherited_methods);
+            coverage.extend_from_slice(&source.coverage);
         }
 
         // Prefer a declaration's spelling and use stable tie breaking for duplicates.
@@ -158,7 +158,9 @@ impl Graph {
         });
         let mut identities = BTreeMap::new();
         for node in nodes {
-            identities.entry(key(&node.identity)).or_insert(node);
+            identities
+                .entry(key(&node.identity))
+                .or_insert_with(|| node.clone());
         }
         inherited_methods.sort();
         let mut inherited_by_receiver = BTreeMap::new();
@@ -366,7 +368,7 @@ impl Graph {
         Self {
             message_hierarchies: message_hierarchies
                 .into_iter()
-                .map(|hierarchy| (hierarchy.name.clone(), hierarchy))
+                .map(|hierarchy| (hierarchy.name.clone(), hierarchy.clone()))
                 .collect(),
             identities,
             occurrences,

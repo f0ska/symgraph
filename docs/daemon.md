@@ -1,6 +1,6 @@
 # SymGraph daemon and CLI
 
-Run SymGraph on Linux with an installed executable and the prerequisites in the [CLI specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the CLI’s extraction, lookup and result contracts. `symgraph analyze` and `symgraph references 'template:<name>'` run without the daemon.
+Run SymGraph on Linux with an installed executable and the prerequisites in the [CLI specification](prototype.md). The binary serves as both CLI and daemon. Queries preserve the CLI’s extraction, lookup and result contracts. `symgraph analyze` leaves its data in the daemon, and the following queries answer from it.
 
 ```sh
 symgraph references 'App\EventListener\OrderListener::onOrderCreated'
@@ -20,29 +20,50 @@ Each selection option may appear once, in either `--option value` or `--option=v
 
 ## Cache and working files
 
-The default query starts the daemon on demand. A daemon holds one graph in RAM for its canonical Symfony directory, effective Console arguments and the fixed dev environment. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A matching tree can reuse the graph. Different commits with the same tree can share it.
+Every command except `daemon stop` starts the daemon on demand. A daemon holds one snapshot in RAM for its canonical Symfony directory, effective Console arguments and the fixed dev environment. The snapshot has all PHP, Twig and Console evidence of one build, the graph joined from it and its PHP target. `analyze`, the four queries and the [template query](prototype.md#uses-of-a-template) read nothing else. At admission, the client resolves the committed Git `HEAD^{tree}` independently of the index and working files. A query reuses the snapshot of a matching tree, whatever its PHP target. Different commits with the same tree can share it.
 
-An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached graph. PHP line numbers and byte ranges refer to the indexed files and can drift from the working copy. After local edits, run `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
+An extraction indexes the working files. Subsequent edits, including staged changes, do not invalidate a cached snapshot. PHP line numbers and byte ranges refer to the indexed files and can drift from the working copy. After local edits, run `symgraph analyze` or `symgraph rebuild` to publish the current working files for subsequent queries, or use `--standalone` to index and query them for one invocation. Standalone bypasses Git, daemon coordination and cache state. Rebuild succeeds only after publication.
 
-`symgraph analyze` reads the current working files on every run, so it needs no rebuild after an edit. It extracts PHP, Twig and Console facts in its own process, contacts no daemon, reads no Git state and leaves the cached graph unchanged. `symgraph references 'template:<name>'` works in the same way, because the cached graph has no template names, Twig files or routes. It accepts `--standalone` without effect.
+`symgraph analyze` reads the current working files on every run, so it needs no rebuild after an edit. It replaces the daemon, publishes a new snapshot and reports from exactly this one. It therefore uses the environment of its caller, and so do the queries after it. Its `--php-version` applies to its snapshot. Every other build has the [default target](prototype.md#php-version). An investigation that starts at a finding stays on the data of the finding until one of these events.
 
-Missing Git or an unavailable committed tree, including an unborn HEAD, sends queries through standalone and makes rebuild fail with a sanitized error. This also applies when the admitted tree becomes unavailable at the daemon's recheck. Automatic fallback is reported on successful queries only with `--diagnostics`.
+- `analyze` or `rebuild` runs again.
+- The committed tree changes. The next query then builds from the current files.
+- The daemon ends, for example after its [idle time](#lifecycle). The next query then builds from the current files.
+
+Missing Git or an unavailable committed tree, including an unborn HEAD, sends queries and `analyze` through standalone and makes rebuild fail with a sanitized error. This also applies when the admitted tree becomes unavailable at the daemon's recheck. Automatic fallback is reported on success only with `--diagnostics`.
+
+`analyze` does not depend on the daemon. When the daemon cannot be reached or started, for example because its runtime directory is not permitted, `analyze` runs through standalone, with the reason `daemon_unavailable`. Queries and rebuild fail with a sanitized error in this case, and queries need `--standalone`.
+
+Without a Git tree or a daemon, `analyze` leaves no snapshot, so later queries read the files themselves.
+
+### Changed files
+
+Immediately before an extraction, the daemon records the files under the application directory that Git reports as changed or untracked, each with modification time and size. For each query it asks Git again and counts the files that differ. Only PHP, Twig, YAML and XML files and the Composer manifest of the application count. A staged edit counts like an unstaged one, and staging alone does not count.
+
+When the count is not zero, the answer has the field `changed_files` with it, and the text has a line with the count and the advice to run `symgraph rebuild` or `symgraph analyze`. A failed lookup adds the same advice to its error, because a new class is unknown to the snapshot. Standalone answers and `analyze` read the current files and have neither.
+
+A missing notice proves nothing about these cases.
+
+- Files that Git ignores, such as `vendor`
+- The state of the container and of the environment
+- A file that was already changed at the build and changed again with the same size and modification time
+- A failed Git call
 
 ## Admission and indexing
 
-Matching warm queries run concurrently while no replacement is pending. Cold queries, a changed tree and manual rebuild block new reads until earlier readers finish. The daemon releases the old graph before extraction. It uses its startup environment for Git rechecks and extraction. Keep Git, PATH and Symfony environment variables stable across clients. To change the environment, stop the daemon before running the next command from the new environment.
+Matching warm queries run concurrently while no replacement is pending. Cold queries, a changed tree and manual rebuild block new reads until earlier readers finish. The daemon releases the old snapshot before extraction. After it, the daemon returns the memory that only the extraction needed to the system. Only the GNU C library supports this. The daemon uses its startup environment for Git calls and extraction. Keep Git, PATH and Symfony environment variables stable across clients. To change the environment, run `symgraph analyze` from the new one, or stop the daemon before the next command. The Console command has no terminal, so it must not ask for input such as a password.
 
-Build groups run in admission order. Queries share the last pending or active group when its tree matches. Rebuild joins a matching last group only before that group's pre-extraction tree recheck starts. A rebuild arriving between extraction and publication queues another build. For A/B/A, the final A waits behind B and builds its own graph.
+Build groups run in admission order. Queries share the last pending or active group when its tree matches. Rebuild joins a last group with its tree and PHP target only before that group's pre-extraction tree recheck starts. A rebuild arriving between extraction and publication queues another build. For A/B/A, the final A waits behind B and builds its own graph.
 
-The daemon rechecks the admitted tree after reader drain and graph release, immediately before extraction. Keep trusted working inputs stable from this recheck through extraction. If the tree changed, the group fails with a sanitized error before extraction. A failed build fails all its waiters and leaves the cache empty. Later work can retry. Only a complete graph is published, and lookup failures leave the published graph available.
+The daemon rechecks the admitted tree after reader drain and the release of the old snapshot, immediately before extraction. Keep trusted working inputs stable from this recheck through extraction. If the tree changed, the group fails with a sanitized error before extraction. A failed build fails all its waiters and leaves the cache empty. Later work can retry. Only a complete snapshot is published, and lookup failures leave it available. A failed router or Twig export does not fail a build. It has an effect only on `analyze` and the template query.
 
 ## Lifecycle
 
-A private owner-only runtime directory contains a stable Unix socket endpoint per user, canonical Symfony directory, effective Console arguments and dev environment. The default Console arguments retain the legacy root-only endpoint, including when supplied explicitly. Client coordination serializes startup, comparison, replacement, stop and admission for each selection. The client rechecks the endpoint under coordination and releases coordination before waiting for query or build results.
+A private owner-only runtime directory contains a stable Unix socket endpoint per user, canonical Symfony directory, effective Console arguments and dev environment. The default Console arguments retain the legacy root-only endpoint, including when supplied explicitly. Client coordination serializes startup, comparison, replacement, stop and admission for each selection. The client rechecks the endpoint under coordination, resolves the committed tree again after it has started a daemon, and releases coordination before waiting for query or build results.
 
-The framed protocol begins with a stable compatibility and drain exchange. Both the protocol version and an embedded build ID sensitive to binary, graph, producer, embedded skill, locked dependency and `self-update` feature changes must match before application traffic. On mismatch, one client drains the previous daemon, waits for ownership release, starts the current executable with detached user streams and verifies readiness. Before initiating a mismatch drain or startup, that client verifies that its running executable still matches the installed executable. An inconclusive check fails without taking the lifecycle action. This prevents a delayed client from displacing the daemon after an atomic binary update. Stale endpoint recovery requires establishing that no live daemon owns it.
+The framed protocol begins with a stable compatibility and drain exchange. Both the protocol version and an embedded build ID sensitive to binary, graph, producer, embedded skill, locked dependency and `self-update` feature changes must match before application traffic. On mismatch, and for every `analyze`, one client drains the previous daemon, waits for ownership release, starts the current executable with detached user streams and verifies readiness. Queries and builds that the previous daemon has admitted therefore finish before `analyze` extracts, and two `analyze` runs for one selection follow each other. Before initiating such a drain or a startup, that client verifies that its running executable still matches the installed executable. An inconclusive check fails without taking the lifecycle action, and `analyze` then runs through standalone. This prevents a delayed client from displacing the daemon after an atomic binary update. Stale endpoint recovery requires establishing that no live daemon owns it.
 
-Stop drains the daemon for the selected application and Console command even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched.
+Stop drains the daemon for the selected application and Console command even when Git is unavailable and succeeds if the daemon is absent. Drain closes admission and waits for all admitted work, including queued builds, through response delivery before cleaning up the endpoint. Startup and transport failures return sanitized errors without replaying an operation that may already have been dispatched. Only `analyze` runs through standalone instead when the failure precedes the dispatch.
 
 The daemon exits after 15 continuous minutes of idle time. The interval begins at readiness and starts again after the last admitted work finishes, including queued builds and response delivery attempts. The daemon defers expiry while a client holds coordination for the selection. The next daemon-backed operation starts a new daemon and extracts the current working files.
 
@@ -50,7 +71,7 @@ The CLI is the agent interface. This release excludes service installation, MCP,
 
 ## Command output
 
-Version display, help and argument validation run before project or daemon work. `-h` or `--help` anywhere in the arguments prints the help of the named command, or of the program when none is named, and nothing else is validated or run. Control commands accept the selection options and one optional `--diagnostics` and `--json` flag each. They produce empty stdout. `analyze` accepts the same options and `--php-version X.Y[.Z]`, and rejects query options and operands. The only other command that accepts `--php-version` is `references` with a `template:` subject. Its [report](prototype.md#analyze) goes to stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default, except for the [update notice](#update-check-and-self-update) of a `self-update` build. Successful query diagnostics preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. The client renders the text from the JSON answer, so the daemon and the protocol do not depend on the output format. Query output is identical for the same graph whether the client receives the answer through the socket or produces it standalone.
+Version display, help and argument validation run before project or daemon work. `-h` or `--help` anywhere in the arguments prints the help of the named command, or of the program when none is named, and nothing else is validated or run. Control commands accept the selection options and one optional `--diagnostics` and `--json` flag each. They produce empty stdout. `analyze` accepts the same options and `--php-version X.Y[.Z]`, and rejects query options and operands. No other command accepts `--php-version`. Its [report](prototype.md#analyze) goes to stdout. Query operands, `--limit`, `--offset` and `--standalone` are query-only. Only `callers` accepts `--arg INDEX=VALUE` or `--arg=INDEX=VALUE`. In all execution modes, filtered queries must fit the 1 MiB encoded request limit, accounting for a 64-character Git tree ID. Validation happens before project work. Successful commands are silent on stderr by default, except for the [update notice](#update-check-and-self-update) of a `self-update` build. Successful diagnostics of queries and `analyze` preserve the existing JSON fields and add execution mode, cache outcome and applicable startup, restart or fallback reason. Timings cover only phases that ran, with the client measuring total time. The client renders the text from the JSON answer, so the daemon and the protocol do not depend on the output format. The output is identical for the same snapshot whether the client receives it through the socket or produces it standalone. The only exception is `changed_files`, with its text line and its advice in an error.
 
 ## Update check and self-update
 
@@ -76,6 +97,10 @@ Requests honor the standard proxy variables such as `HTTPS_PROXY`. No option or 
 - Verify root isolation, standalone fallback without Git and stop without Git.
 - Exercise concurrent startup, protocol and build mismatches, single replacement, active work draining and stale endpoint recovery through real local processes and sockets.
 - Delay an old client across atomic binary replacement and verify that it cannot displace the replacement daemon.
-- Stop and restart with a changed environment and verify that Console extraction uses the new environment.
+- Stop and restart, and run `analyze`, with a changed environment and verify that Console extraction and the next query use the new environment.
+- Run `analyze` after an edit and verify that the following queries are cache hits that show the edit.
+- Run `analyze` without a usable daemon and verify the same report. End the daemon during an `analyze` and verify the error.
+- Commit while `analyze` waits for the previous daemon and verify that it reports from the new tree.
+- Change files after a build and verify the count of changed files in answers and errors.
 - Verify silent normal success, exact query stdout, empty control stdout and opt-in diagnostics.
 - Check dependency directions across the binary, graph and producer crates.

@@ -1,7 +1,6 @@
-use super::Project;
+use super::{Project, extract};
 use std::fs;
 use symgraph_graph::{Identity, Kind};
-use symgraph_php::extract;
 
 #[test]
 fn listener_checks_get_first_parameter_classes_and_constructed_classes() {

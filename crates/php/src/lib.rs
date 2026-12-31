@@ -30,40 +30,26 @@ use mago_codex::populator::populate_codebase;
 use mago_codex::scanner::scan_program;
 use mago_database::file::{File, FileType};
 use mago_names::resolver::NameResolver;
-use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_span::Span;
 use mago_syntax::parser::parse_file;
-use symgraph_graph::{Coverage, Evidence, Gap, Locator, Producer, SourceFailure};
+use symgraph_graph::{
+    ConstructorWiring, Coverage, Evidence, Gap, Locator, Producer, SourceFailure,
+};
 
 use declaration_limits::DeclarationLimits;
 pub use inputs::{ConfigurationPaths, configuration_paths, vendor_paths};
 use method_references::MethodReferences;
 pub use target_version::TargetVersion;
 
-pub fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
-    extract_with_wiring(root, &Default::default())
-}
-
-pub fn extract_with_wiring(
+/// Extracts the evidence of the project's PHP, analyzed for `target`. The Composer `autoload-dev`
+/// paths supply only their deprecated uses, the names of Twig templates and declarations that can
+/// disprove an error. `wiring` marks the call targets that it supports and names the dispatchers
+/// and buses of constructor parameters.
+pub fn extract(
     root: &Path,
-    wiring: &symgraph_graph::ConstructorWiring,
-) -> Result<Evidence, SourceFailure> {
-    extract_at(root, wiring, None)
-}
-
-/// Extracts the evidence of [`extract`] for `target` instead of the project version and adds
-/// the deprecated uses at that version, including those in Composer `autoload-dev` paths,
-/// the mapped entity properties, the expressions that certainly throw, and the names of Twig
-/// templates in application, `autoload-dev`, vendor and configuration PHP.
-pub fn extract_for_analysis(root: &Path, target: TargetVersion) -> Result<Evidence, SourceFailure> {
-    extract_at(root, &Default::default(), Some(target))
-}
-
-fn extract_at(
-    root: &Path,
-    wiring: &symgraph_graph::ConstructorWiring,
-    target: Option<TargetVersion>,
+    wiring: &ConstructorWiring,
+    target: TargetVersion,
 ) -> Result<Evidence, SourceFailure> {
     let root = root
         .canonicalize()
@@ -74,20 +60,10 @@ fn extract_at(
         counts: BTreeMap::new(),
         gaps: Vec::new(),
     };
-    let sources = inputs::discover(&root, target.is_some(), &mut coverage)
-        .map_err(|_| failure("php_discovery_failed"))?;
-    let version = target.map_or_else(
-        || {
-            sources
-                .manifest
-                .pointer("/config/platform/php")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|version| version.parse().ok())
-                .unwrap_or(PHPVersion::PHP85)
-        },
-        |target| target.0,
-    );
-    let deprecations = target.map(|target| deprecations::Deprecations::new(target.0));
+    let sources =
+        inputs::discover(&root, &mut coverage).map_err(|_| failure("php_discovery_failed"))?;
+    let version = target.0;
+    let deprecations = deprecations::Deprecations::new(version);
     let Prelude {
         mut metadata,
         mut symbol_references,
@@ -109,16 +85,14 @@ fn extract_at(
         limits.unread();
     }
     let mut template_names = template_names::TemplateNames::default();
-    if target.is_some() {
-        template_names::Configuration {
-            root: &root,
-            directories: &sources.configuration,
-            vendor: &vendor_paths(&root),
-            analyzed: &[&sources.application, &sources.development],
-            analyzed_roots: &sources.php_roots,
-        }
-        .read(&mut template_names);
+    template_names::Configuration {
+        root: &root,
+        directories: &sources.configuration,
+        vendor: &vendor_paths(&root),
+        analyzed: &[&sources.application, &sources.development],
+        analyzed_roots: &sources.php_roots,
     }
+    .read(&mut template_names);
     for (paths_to_scan, file_type) in [
         (sources.vendor, FileType::Vendored),
         (sources.application, FileType::Host),
@@ -141,12 +115,10 @@ fn extract_at(
                 if !wiring.bindings.is_empty() {
                     clone_overrides.scan(program, &names);
                 }
-                if target.is_some() {
-                    limits.declarations(program.statements.as_slice(), &names);
-                }
+                limits.declarations(program.statements.as_slice(), &names);
                 metadata.extend(scan_program(&arena, &file, program, &names, version));
                 let location = SourceLocation::of(&file);
-                if target.is_some() && file_type == FileType::Vendored {
+                if file_type == FileType::Vendored {
                     template_names.vendor(&file, program, &names, &location);
                 }
                 locations.insert(file.id, location);
@@ -196,50 +168,46 @@ fn extract_at(
         let artifacts = analyzer
             .analyze_with_artifacts(program, &mut result)
             .map_err(|_| failure("php_analysis_failed"))?;
-        if let Some(deprecations) = &deprecations {
-            getters.scan(program);
-            evidence.deprecations.extend(deprecations.uses(
-                &arena,
-                &file,
-                (program, &names, &result),
-                &locations[&file.id],
-                scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-            ));
-        }
+        getters.scan(program);
+        evidence.deprecations.extend(deprecations.uses(
+            &arena,
+            &file,
+            (program, &names, &result),
+            &locations[&file.id],
+            scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+        ));
         let editor = artifacts
             .editor_data(&file.contents, &metadata)
             .unwrap_or_default();
         let methods = MethodReferences::new(&editor);
-        if target.is_some() {
-            errors.collect(
-                &certain_errors::AnalyzedFile {
-                    file: &file,
-                    program,
-                    names: &names,
-                    analysis: &result,
-                    methods: &methods,
-                    location: &locations[&file.id],
-                    scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-                },
-                &metadata,
-                &limits,
-                &locations,
-                &evidence.application_files,
-            );
-            template_names.analyzed(
+        errors.collect(
+            &certain_errors::AnalyzedFile {
+                file: &file,
                 program,
-                &names,
-                &locations[&file.id],
-                template_names::Analysis {
-                    file: &file,
-                    artifacts: &artifacts,
-                    methods: &methods,
-                    metadata: &metadata,
-                    scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
-                    version,
-                },
-            );
-        }
+                names: &names,
+                analysis: &result,
+                methods: &methods,
+                location: &locations[&file.id],
+                scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+            },
+            &metadata,
+            &limits,
+            &locations,
+            &evidence.application_files,
+        );
+        template_names.analyzed(
+            program,
+            &names,
+            &locations[&file.id],
+            template_names::Analysis {
+                file: &file,
+                artifacts: &artifacts,
+                methods: &methods,
+                metadata: &metadata,
+                scopes: scopes.get(&file.id).map(Vec::as_slice).unwrap_or_default(),
+                version,
+            },
+        );
         let first_occurrence = evidence.occurrences.len();
         let first_gap = coverage.gaps.len();
         facts::extract_file(
@@ -282,35 +250,32 @@ fn extract_at(
 
     messenger.extend(&mut evidence, &signatures, &metadata);
     origins.extend(&mut evidence, &mut coverage.gaps, &signatures);
-    if let Some(deprecations) = &deprecations {
-        evidence.mapped_properties = entity_nullability::mapped_properties(
-            &metadata,
-            &getters,
-            &locations,
-            &evidence.application_files,
-        );
-        evidence.development_gaps = sources.development_gaps;
-        let loaded = development::extract(
-            &root,
-            sources.development,
-            (version, &plugins, deprecations),
-            (metadata, symbol_references),
-            &mut limits,
-            &mut template_names,
-            &mut evidence,
-        );
-        template_names.vendor_files(&root, &sources.dependency_helpers);
-        template_names.finish(&loaded.0, version, &mut evidence);
-        errors.decide(
-            &root,
-            sources.dependency_helpers,
-            version,
-            loaded,
-            limits,
-            &mut evidence,
-        );
-    }
-
+    evidence.mapped_properties = entity_nullability::mapped_properties(
+        &metadata,
+        &getters,
+        &locations,
+        &evidence.application_files,
+    );
+    evidence.development_gaps = sources.development_gaps;
+    let loaded = development::extract(
+        &root,
+        sources.development,
+        (version, &plugins, &deprecations),
+        (metadata, symbol_references),
+        &mut limits,
+        &mut template_names,
+        &mut evidence,
+    );
+    template_names.vendor_files(&root, &sources.dependency_helpers);
+    template_names.finish(&loaded.0, version, &mut evidence);
+    errors.decide(
+        &root,
+        sources.dependency_helpers,
+        version,
+        loaded,
+        limits,
+        &mut evidence,
+    );
     coverage
         .counts
         .insert("declarations".into(), evidence.declarations.len());

@@ -1,16 +1,18 @@
 //! The command of a query that a report or an answer suggests.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use symgraph_graph::{Query, Suggestion};
 
 /// What a suggested command repeats from the current one, so that it runs unchanged in the same
 /// shell and directory.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Command {
     /// The program as it was called.
     pub(crate) program: String,
-    /// The options that select the application, with the values as they were given.
-    pub(crate) selection: Vec<(&'static str, String)>,
-    pub(crate) php_version: Option<String>,
+    /// The values of the options that select the application, as they were given.
+    pub(crate) project: Option<String>,
+    pub(crate) console: Option<String>,
+    pub(crate) standalone: bool,
 }
 
 /// A suggestion as the output shows it.
@@ -19,15 +21,6 @@ pub(crate) struct Hint<'a> {
     #[serde(flatten)]
     suggestion: &'a Suggestion,
     command: String,
-}
-
-/// A report or an answer with the hints in it.
-#[derive(Serialize)]
-pub(crate) struct WithHints<'a, T> {
-    #[serde(flatten)]
-    pub(crate) result: &'a T,
-    #[serde(rename = "suggestions", skip_serializing_if = "Vec::is_empty")]
-    pub(crate) hints: Vec<Hint<'a>>,
 }
 
 impl Command {
@@ -42,24 +35,23 @@ impl Command {
     }
 
     fn of(&self, suggestion: &Suggestion) -> String {
-        let mut words = vec![self.program.clone()];
-        let mut options = self.selection.clone();
-        if suggestion.query == Query::Callers {
-            words.extend(["callers".into(), suggestion.subject.name.clone()]);
-            // The cached graph ignores local edits, and this output does not.
-            words.push("--standalone".into());
+        let subject = &suggestion.subject;
+        let (query, subject) = if suggestion.query == Query::Callers {
+            ("callers", subject.name.clone())
         } else {
-            let subject = crate::application::template_subject(&suggestion.subject);
-            words.extend(["references".into(), subject]);
-            let version = self.php_version.clone();
-            options.extend(version.map(|version| ("--php-version", version)));
+            ("references", crate::application::template_subject(subject))
+        };
+        let mut words = vec![self.program.clone(), query.to_owned(), subject];
+        if self.standalone {
+            words.push("--standalone".into());
         }
-        for (option, value) in options {
+        for (option, value) in [("--project", &self.project), ("--console", &self.console)] {
+            let Some(value) = value else { continue };
             // The option would not accept such a value as a separate word.
             if value.starts_with('-') {
                 words.push(format!("{option}={value}"));
             } else {
-                words.extend([option.to_owned(), value]);
+                words.extend([option.to_owned(), value.clone()]);
             }
         }
         let words: Vec<_> = words.iter().map(|word| quoted(word)).collect();
@@ -86,15 +78,13 @@ mod tests {
 
     #[test]
     fn command_repeats_the_selection_with_shell_quotes() {
-        let command = Command {
-            program: "./my tools/symgraph".into(),
-            selection: vec![
-                ("--project", "--odd".into()),
-                ("--console", "ssh host 'php bin/console'".into()),
-            ],
-            php_version: Some("8.4".into()),
-        };
-        let words = |query, subject| {
+        let words = |standalone, query, subject| {
+            let command = Command {
+                program: "./my tools/symgraph".into(),
+                project: Some("--odd".into()),
+                console: Some("ssh host 'php bin/console'".into()),
+                standalone,
+            };
             let suggestion = Suggestion {
                 check: None,
                 reason: "reason",
@@ -106,7 +96,7 @@ mod tests {
         };
         let template = Identity::new(Kind::Template, "templates/it's $x.twig");
         assert_eq!(
-            words(Query::References, template),
+            words(false, Query::References, template),
             [
                 "./my tools/symgraph",
                 "references",
@@ -114,12 +104,11 @@ mod tests {
                 "--project=--odd",
                 "--console",
                 "ssh host 'php bin/console'",
-                "--php-version",
-                "8.4",
             ]
         );
         assert_eq!(
             words(
+                true,
                 Query::Callers,
                 Identity::new(Kind::Method, r"App\Mail::send")
             ),

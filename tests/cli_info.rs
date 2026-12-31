@@ -39,7 +39,7 @@ fn every_command_explains_its_arguments_and_options() {
     ];
     const PHP: OptionDefault = ("--php-version", "(default the newest that Mago knows)");
     let commands: &[(&[&str], &str, &[OptionDefault])] = &[
-        (&["references"], SUBJECT, &[PAGE[0], PAGE[1], PAGE[2], PHP]),
+        (&["references"], SUBJECT, &PAGE),
         (&["dependencies"], SUBJECT, &PAGE),
         (&["origins"], CALLABLE, &PAGE),
         (

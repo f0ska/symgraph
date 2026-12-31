@@ -156,8 +156,8 @@ The ordinary, hidden and listener exports were inspected directly. The fixture s
 The acceptance check links the dispatch, event dependencies, listener references and listener callers. Its failure cases use a temporary Console launcher to exercise each source, including the additional dispatcher export, with invalid JSON, unsupported JSON shape or a nonzero status. The synthetic marker must stay out of results and diagnostics.
 
 The daemon scenarios require Linux with `/proc`, PHP, and permission to bind
-local Unix sockets. The temporary projects use synthetic Console exports and a
-fixture executable on `PATH` that answers `git rev-parse --verify HEAD^{tree}`.
+local Unix sockets. The temporary projects use synthetic Console exports or a
+copy of this fixture, and a fixture executable on `PATH` that answers `git rev-parse --verify HEAD^{tree}`.
 Each project daemon is stopped during cleanup. Compatibility tests use a temporary
 executable copy with a different embedded build ID and a Unix socket fixture that
 reports a different protocol version.

@@ -1,22 +1,18 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use symgraph_graph::{
-    Evidence, Gap, Graph, Identity, Kind, LookupError, Producer, SourceFailure, Suggestion,
+    Evidence, Gap, Graph, Identity, Kind, LookupError, Producer, Query, SourceFailure,
 };
 use symgraph_php::TargetVersion;
 
-use crate::hints::{Command, WithHints};
+use crate::hints::Hint;
 use crate::project::Selection;
+use crate::protocol::{Operation, Output};
 
 pub(crate) type Timings = Vec<(&'static str, Duration)>;
-
-pub(crate) struct QueryResult {
-    pub(crate) stdout: String,
-    pub(crate) diagnostics: Option<String>,
-}
 
 fn phase<T>(timings: &mut Timings, name: &'static str, operation: impl FnOnce() -> T) -> T {
     let start = Instant::now();
@@ -36,60 +32,59 @@ fn source_failure(failure: SourceFailure) -> String {
     format!("{source}: {}", failure.reason)
 }
 
-pub(crate) fn build(selection: &Selection, timings: &mut Timings) -> Result<Graph, String> {
-    let (console, wiring) = phase(timings, "console", || {
-        symgraph_console::extract_with_wiring(&selection.root, &selection.console)
-    })
-    .map_err(source_failure)?;
-    let php = phase(timings, "php", || {
-        symgraph_php::extract_with_wiring(&selection.root, &wiring)
-    })
-    .map_err(source_failure)?;
-    Ok(phase(timings, "graph", || Graph::new([php, console])))
-}
-
-/// What the current files and the current configuration show.
-struct Current {
+/// Everything that one build reads from the application files and the Console exports. Every
+/// report and answer comes from a snapshot.
+pub(crate) struct Snapshot {
     evidence: [Evidence; 5],
+    /// The names of the loaded routes.
     routes: Result<BTreeSet<String>, SourceFailure>,
+    /// The joined PHP and container evidence.
+    graph: Graph,
+    target: TargetVersion,
 }
 
-/// Reads the current files and configuration once, with the parts that the cached graph lacks.
-fn read_current(
-    selection: &Selection,
-    target: TargetVersion,
-    timings: &mut Timings,
-) -> Result<Current, String> {
-    let console: Evidence = phase(timings, "console", || {
-        symgraph_console::extract_for_analysis(&selection.root, &selection.console)
-    })
-    .map_err(source_failure)?;
-    let routes = phase(timings, "routes", || {
-        symgraph_console::loaded_routes(&selection.root, &selection.console)
-    });
-    let (routes, router) = match routes {
-        Ok(loaded) => (
-            Ok(loaded.names),
-            Evidence {
-                routes: loaded.routes,
-                template_names: loaded.template_names,
-                ..Evidence::default()
-            },
-        ),
-        Err(failure) => (Err(failure), Evidence::default()),
-    };
-    let vendor = symgraph_php::vendor_paths(&selection.root);
-    let (twig, configuration) = phase(timings, "twig", || {
-        let paths = symgraph_php::configuration_paths(&selection.root);
-        let configuration = symgraph_twig::extract_configuration(&symgraph_twig::Configuration {
-            root: &selection.root,
-            directories: &paths.directories,
-            vendor: &vendor,
-            php_files: &paths.php_files,
-            php_roots: &paths.php_roots,
+impl Snapshot {
+    /// Reads the files and the configuration of the application as they are now. A failed router
+    /// or Twig export does not fail the build.
+    pub(crate) fn build(
+        selection: &Selection,
+        target: TargetVersion,
+        timings: &mut Timings,
+    ) -> Result<Self, String> {
+        let (console, wiring) = phase(timings, "console", || {
+            symgraph_console::extract(&selection.root, &selection.console)
+        })
+        .map_err(source_failure)?;
+        let routes = phase(timings, "routes", || {
+            symgraph_console::loaded_routes(&selection.root, &selection.console)
         });
-        let twig =
-            match symgraph_console::template_roots(&selection.root, &selection.console, &console) {
+        let (routes, router) = match routes {
+            Ok(loaded) => (
+                Ok(loaded.names),
+                Evidence {
+                    routes: loaded.routes,
+                    template_names: loaded.template_names,
+                    ..Evidence::default()
+                },
+            ),
+            Err(failure) => (Err(failure), Evidence::default()),
+        };
+        let vendor = symgraph_php::vendor_paths(&selection.root);
+        let (twig, configuration) = phase(timings, "twig", || {
+            let paths = symgraph_php::configuration_paths(&selection.root);
+            let configuration =
+                symgraph_twig::extract_configuration(&symgraph_twig::Configuration {
+                    root: &selection.root,
+                    directories: &paths.directories,
+                    vendor: &vendor,
+                    php_files: &paths.php_files,
+                    php_roots: &paths.php_roots,
+                });
+            let twig = match symgraph_console::template_roots(
+                &selection.root,
+                &selection.console,
+                &console,
+            ) {
                 Ok(roots) => symgraph_twig::extract(
                     &selection.root,
                     &roots,
@@ -111,78 +106,144 @@ fn read_current(
                     ..Evidence::default()
                 },
             };
-        (twig, configuration)
-    });
-    let php = phase(timings, "php", || {
-        symgraph_php::extract_for_analysis(&selection.root, target)
-    })
-    .map_err(source_failure)?;
-    Ok(Current {
-        evidence: [php, twig, configuration, router, console],
-        routes,
-    })
-}
-
-/// Checks the current files and configuration against each other.
-pub(crate) fn analyze(
-    selection: &Selection,
-    target: TargetVersion,
-    command: &Command,
-    timings: &mut Timings,
-) -> Result<QueryResult, String> {
-    let current = read_current(selection, target, timings)?;
-    let report = phase(timings, "checks", || {
-        symgraph_graph::analyze(&current.evidence, current.routes, target.to_string())
-    });
-    with_hints(&report, &report.suggestions, &report.diagnostics, command)
-}
-
-/// Finds the uses of the template that `subject` selects in the current files.
-pub(crate) fn template_uses(
-    selection: &Selection,
-    target: TargetVersion,
-    (subject, limit, offset): (&str, NonZeroUsize, usize),
-    command: &Command,
-    timings: &mut Timings,
-) -> Result<QueryResult, String> {
-    let current = read_current(selection, target, timings)?;
-    let failure = current
-        .evidence
-        .iter()
-        .find_map(|source| source.twig_failure.clone());
-    if let Some(failure) = failure {
-        return Err(source_failure(failure));
+            (twig, configuration)
+        });
+        let php = phase(timings, "php", || {
+            symgraph_php::extract(&selection.root, &wiring, target)
+        })
+        .map_err(source_failure)?;
+        let graph = phase(timings, "graph", || Graph::new([&php, &console]));
+        Ok(Self {
+            evidence: [php, twig, configuration, router, console],
+            routes,
+            graph,
+            target,
+        })
     }
-    let answer = phase(timings, "query", || {
-        let routes_unavailable = current.routes.is_err();
-        symgraph_graph::template_uses(
-            &current.evidence,
-            routes_unavailable,
-            subject,
-            limit,
-            offset,
-        )
-    })
-    .map_err(|error| lookup_failure(error, "references"))?;
-    with_hints(&answer, &answer.suggestions, &answer.diagnostics, command)
+
+    /// Produces the output of `operation`. `changed_files` counts the files that changed after
+    /// the build.
+    pub(crate) fn run(
+        &self,
+        operation: &Operation,
+        changed_files: u64,
+        timings: &mut Timings,
+    ) -> Output {
+        match operation {
+            Operation::Query {
+                query,
+                subject,
+                limit,
+                offset,
+                argument_filters,
+                diagnostics,
+            } => {
+                let query = (*query).into();
+                phase(timings, "query", || {
+                    self.graph
+                        .answer(query, subject, *limit, *offset, argument_filters)
+                })
+                .map_err(|error| lookup_failure(error, query, changed_files))
+                .and_then(|answer| {
+                    let diagnostics = diagnostics.then(|| self.graph.diagnostics());
+                    output(&answer, Vec::new(), changed_files, diagnostics)
+                })
+            }
+            Operation::TemplateUses {
+                template,
+                limit,
+                offset,
+                command,
+                diagnostics,
+            } => self
+                .twig_failure()
+                .and_then(|()| {
+                    phase(timings, "query", || {
+                        symgraph_graph::template_uses(
+                            &self.evidence,
+                            self.routes.is_err(),
+                            template,
+                            *limit,
+                            *offset,
+                        )
+                    })
+                    .map_err(|error| lookup_failure(error, Query::References, changed_files))
+                })
+                .and_then(|answer| {
+                    let hints = command.hints(&answer.suggestions);
+                    let diagnostics = diagnostics.then_some(&answer.diagnostics);
+                    output(&answer, hints, changed_files, diagnostics)
+                }),
+            Operation::Analyze {
+                command,
+                diagnostics,
+                ..
+            } => {
+                let report = phase(timings, "checks", || {
+                    let target = self.target.to_string();
+                    symgraph_graph::analyze(&self.evidence, self.routes.clone(), target)
+                });
+                let hints = command.hints(&report.suggestions);
+                let diagnostics = diagnostics.then_some(&report.diagnostics);
+                output(&report, hints, changed_files, diagnostics)
+            }
+            Operation::Rebuild => Ok(Output::Rebuilt),
+        }
+        .unwrap_or_else(Output::Failed)
+    }
+
+    /// Fails when no template was read.
+    fn twig_failure(&self) -> Result<(), String> {
+        let mut failures = self
+            .evidence
+            .iter()
+            .filter_map(|source| source.twig_failure.clone());
+        failures
+            .next()
+            .map_or(Ok(()), |failure| Err(source_failure(failure)))
+    }
 }
 
-fn with_hints(
+/// A report or an answer as the output shows it.
+#[derive(Serialize)]
+struct Printed<'a, T> {
+    #[serde(flatten)]
+    result: &'a T,
+    #[serde(rename = "suggestions", skip_serializing_if = "Vec::is_empty")]
+    hints: Vec<Hint<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_files: Option<NonZeroU64>,
+}
+
+fn output(
     result: &impl Serialize,
-    suggestions: &[Suggestion],
-    diagnostics: &impl Serialize,
-    command: &Command,
-) -> Result<QueryResult, String> {
-    let hints = command.hints(suggestions);
-    let mut stdout = serde_json::to_string(&WithHints { result, hints })
-        .map_err(|_| "cannot serialize result")?;
+    hints: Vec<Hint<'_>>,
+    changed_files: u64,
+    diagnostics: Option<impl Serialize>,
+) -> Result<Output, String> {
+    let printed = Printed {
+        result,
+        hints,
+        changed_files: NonZeroU64::new(changed_files),
+    };
+    let mut stdout = serde_json::to_string(&printed).map_err(|_| "cannot serialize result")?;
     stdout.push('\n');
-    let diagnostics =
-        serde_json::to_string(diagnostics).map_err(|_| "cannot serialize diagnostics")?;
-    Ok(QueryResult {
+    let diagnostics = diagnostics
+        .map(|diagnostics| serde_json::to_string(&diagnostics))
+        .transpose()
+        .map_err(|_| "cannot serialize diagnostics")?;
+    Ok(Output::Query {
         stdout,
-        diagnostics: Some(diagnostics),
+        diagnostics,
     })
+}
+
+/// Says how to include files that changed after the build of the snapshot.
+pub(crate) fn changed_files_notice(count: u64) -> String {
+    let files = if count == 1 { "file" } else { "files" };
+    format!(
+        "{count} {files} changed after the snapshot, run symgraph rebuild or symgraph analyze to include them"
+    )
 }
 
 /// The subject that selects exactly this template.
@@ -190,10 +251,17 @@ pub(crate) fn template_subject(template: &Identity) -> String {
     format!("template:./{}", template.name)
 }
 
-fn lookup_failure(error: LookupError, query: &str) -> String {
-    match error {
+fn lookup_failure(error: LookupError, query: Query, changed_files: u64) -> String {
+    let mut message = match error {
         LookupError::Unknown => "unknown subject".to_owned(),
-        LookupError::NotCallable => format!("{query} requires a PHP method or function"),
+        LookupError::NotCallable => {
+            let query = if query == Query::Origins {
+                "origins"
+            } else {
+                "callers"
+            };
+            format!("{query} requires a PHP method or function")
+        }
         LookupError::Ambiguous(candidates) => {
             let candidates: Vec<_> = candidates
                 .iter()
@@ -207,43 +275,11 @@ fn lookup_failure(error: LookupError, query: &str) -> String {
                 .collect();
             format!("ambiguous subject: {}", candidates.join(", "))
         }
-    }
-}
-
-pub(crate) fn query(
-    graph: &Graph,
-    operation: &crate::protocol::Operation,
-    timings: &mut Timings,
-) -> Result<QueryResult, String> {
-    let crate::protocol::Operation::Query {
-        query,
-        subject,
-        limit,
-        offset,
-        argument_filters,
-        diagnostics,
-    } = operation
-    else {
-        unreachable!("query requires a query operation");
     };
-    let answer = phase(timings, "query", || {
-        graph.answer((*query).into(), subject, *limit, *offset, argument_filters)
-    })
-    .map_err(|error| {
-        let query = match query {
-            crate::protocol::Query::Origins => "origins",
-            _ => "callers",
-        };
-        lookup_failure(error, query)
-    })?;
-    let diagnostics = diagnostics
-        .then(|| serde_json::to_string(&graph.diagnostics()))
-        .transpose()
-        .map_err(|_| "cannot serialize diagnostics")?;
-    let mut stdout = serde_json::to_string(&answer).map_err(|_| "cannot serialize query result")?;
-    stdout.push('\n');
-    Ok(QueryResult {
-        stdout,
-        diagnostics,
-    })
+    // The subject can be new.
+    if changed_files > 0 {
+        message.push_str(". ");
+        message.push_str(&changed_files_notice(changed_files));
+    }
+    message
 }

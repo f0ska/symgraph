@@ -16,12 +16,12 @@ mod routes;
 mod template_names;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use symgraph_graph::{ConstructorSlot, ConstructorTarget, ScalarKind};
-use symgraph_graph::{Locator, Relation, Resolution, Role};
-use symgraph_php::extract;
+use symgraph_graph::{ConstructorSlot, ConstructorTarget, ConstructorWiring, ScalarKind};
+use symgraph_graph::{Evidence, Locator, Relation, Resolution, Role, SourceFailure};
+use symgraph_php::TargetVersion;
 
 struct Project(PathBuf);
 
@@ -44,6 +44,15 @@ impl Drop for Project {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+/// Extracts for the default version.
+fn extract_with_wiring(root: &Path, wiring: &ConstructorWiring) -> Result<Evidence, SourceFailure> {
+    symgraph_php::extract(root, wiring, TargetVersion::default())
+}
+
+fn extract(root: &Path) -> Result<Evidence, SourceFailure> {
+    extract_with_wiring(root, &Default::default())
 }
 
 #[test]
@@ -246,7 +255,7 @@ function fromBox(Boxed $box): void {
     );
     fs::write(
         project.0.join("composer.json"),
-        r#"{"config":{"vendor-dir":"deps","platform":{"php":"8.3.0"}}}"#,
+        r#"{"config":{"vendor-dir":"deps"}}"#,
     )
     .unwrap();
     fs::create_dir_all(project.0.join("deps/composer")).unwrap();
@@ -578,7 +587,7 @@ function run(): void {
     let composer = project.0.join("vendor/composer");
     fs::create_dir_all(&composer).unwrap();
     fs::write(composer.join("installed.json"), "[]").unwrap();
-    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let graph = Graph::new([&extract(&project.0).unwrap()]);
     for (query, subject) in [
         (Query::Callers, "Demo\\present"),
         (Query::References, "Demo\\present"),
@@ -596,8 +605,7 @@ function run(): void {
 
 #[test]
 fn constructor_wiring_marks_only_supported_receiver_provenance() {
-    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
-    use symgraph_php::extract_with_wiring;
+    use symgraph_graph::ConstructorBinding;
 
     let source = r#"<?php
 namespace Demo;
@@ -930,11 +938,7 @@ readonly class Child extends Consumer {
 }
 "#;
     let project = Project::new(source);
-    fs::write(
-        project.0.join("composer.json"),
-        r#"{"config":{"platform":{"php":"8.2.0"}}}"#,
-    )
-    .unwrap();
+    fs::write(project.0.join("composer.json"), "{}").unwrap();
     fs::write(
         project.0.join("src/traits.php"),
         r#"<?php
@@ -1093,8 +1097,7 @@ trait InnerCloneTrait {
 
 #[test]
 fn constructor_wiring_preserves_outer_scope_at_anonymous_construction() {
-    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
-    use symgraph_php::extract_with_wiring;
+    use symgraph_graph::ConstructorBinding;
 
     let source = r#"<?php
 namespace Demo;
@@ -1137,8 +1140,7 @@ class Consumer {
 
 #[test]
 fn constructor_wiring_checks_conflicts_through_class_aliases() {
-    use symgraph_graph::{ConstructorBinding, ConstructorWiring};
-    use symgraph_php::extract_with_wiring;
+    use symgraph_graph::ConstructorBinding;
 
     let project = Project::new(
         r#"<?php

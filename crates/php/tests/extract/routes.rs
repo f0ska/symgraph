@@ -1,7 +1,6 @@
-use super::Project;
+use super::{Project, extract};
 use std::fs;
 use symgraph_graph::Locator;
-use symgraph_php::extract;
 
 const STOCK: &str = r#"<?php
 namespace Symfony\Component\Routing\Generator {

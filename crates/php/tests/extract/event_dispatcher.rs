@@ -1,7 +1,9 @@
-use super::{Project, constructor_target};
+use std::cell::Cell;
 use std::fs;
 use symgraph_graph::{ConstructorSlot, Kind, Locator, Relation, Resolution};
-use symgraph_php::extract;
+use symgraph_php::TargetVersion;
+
+use super::{Project, constructor_target, extract, extract_with_wiring};
 
 #[test]
 fn dispatch_contract_resolves_event_candidates_and_ignores_unrelated_method_names() {
@@ -188,7 +190,6 @@ function selected(Exact $dispatcher, Changed $event, bool $flag): void {
 fn event_references_trace_cross_file_wrapper_calls() {
     use std::num::NonZeroUsize;
     use symgraph_graph::{ConstructorBinding, ConstructorWiring, Graph, Query};
-    use symgraph_php::extract_with_wiring;
 
     let callers = r#"<?php
 namespace Demo;
@@ -380,7 +381,7 @@ final class DefaultNotice {
         messenger_buses: Default::default(),
         separate_dispatchers: ["Demo\\ConcreteDispatcher".to_owned()].into(),
     };
-    let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
+    let graph = Graph::new([&extract_with_wiring(&project.0, &wiring).unwrap()]);
     let limit = NonZeroUsize::new(50).unwrap();
     let mixed_total = graph
         .answer(Query::References, "event:Item:removed", limit, 0, &[])
@@ -460,7 +461,7 @@ final class DefaultNotice {
         ),
     ] {
         fs::write(&notices, changed).unwrap();
-        let changed_graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
+        let changed_graph = Graph::new([&extract_with_wiring(&project.0, &wiring).unwrap()]);
         for event in ["demo:Item:added", "Item:added", "Item:override"] {
             assert_eq!(
                 changed_graph
@@ -610,8 +611,13 @@ final class DefaultNotice {
     let event_source = fs::read_to_string(&event_path).unwrap();
     let publisher_path = project.0.join("src/publisher.php");
     let publisher_source = fs::read_to_string(&publisher_path).unwrap();
+    let target = Cell::new(TargetVersion::default());
+    let current_graph = || {
+        let evidence = symgraph_php::extract(&project.0, &Default::default(), target.get());
+        Graph::new([&evidence.unwrap()])
+    };
     let origin_total = || {
-        Graph::new([extract(&project.0).unwrap()])
+        current_graph()
             .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
             .unwrap()
             .total
@@ -725,7 +731,7 @@ final class DefaultNotice {
                 &body,
             );
         fs::write(&publisher_path, &modified).unwrap();
-        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
             .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
@@ -798,7 +804,7 @@ final class DefaultNotice {
             modified = modified.replace("return $event; }", "Notice::$captured = 'changed'; return $event; }");
         }
         fs::write(&publisher_path, modified).unwrap();
-        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
             .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
@@ -980,7 +986,7 @@ final class DefaultNotice {
             .replace(first_dispatch, &format!("$this->dispatcher->dispatch({wrapper_args})"))
             .replace("$this->dispatcher->dispatch($event, 'demo:Item:changed');", &format!("$this->dispatcher->dispatch($event, 'demo:Item:changed'); $this->dispatcher->dispatch({direct_args});")),
         ).unwrap();
-        let direct = Graph::new([extract(&project.0).unwrap()])
+        let direct = Graph::new([&extract(&project.0).unwrap()])
             .answer(Query::References, "event:extended", limit, 0, &[])
             .map_or(0, |answer| answer.total);
         (origin_total(), direct)
@@ -1078,7 +1084,7 @@ final class DefaultNotice {
             "final class Notice { private const JOIN_ARGS = [':', ['whole', 'array']]; private const SEPARATOR = [':']; private const PIECES = ['Item'];",
         );
         fs::write(&event_path, source).unwrap();
-        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let graph = Graph::new([&extract(&project.0).unwrap()]);
         let answer = graph
             .answer(Query::References, &format!("event:{event}"), limit, 0, &[])
             .unwrap();
@@ -1104,7 +1110,7 @@ final class DefaultNotice {
         ),
     )
     .unwrap();
-    let graph = Graph::new([extract(&project.0).unwrap()]);
+    let graph = Graph::new([&extract(&project.0).unwrap()]);
     let fixed = graph
         .answer(Query::References, "event:whole:array", limit, 0, &[])
         .unwrap();
@@ -1134,7 +1140,7 @@ final class DefaultNotice {
     )
     .unwrap();
     assert_eq!(
-        Graph::new([extract(&project.0).unwrap()])
+        current_graph()
             .answer(
                 Query::References,
                 "event:demo:%Item:changed:Item:changed",
@@ -1286,7 +1292,7 @@ final class DefaultNotice {
             .replace("private string $Type;", "private int $Type;"),
     )
     .unwrap();
-    let numeric_getter = Graph::new([extract(&project.0).unwrap()])
+    let numeric_getter = current_graph()
         .answer(Query::References, "event:demo:42:changed", limit, 0, &[])
         .map(|answer| answer.total);
     fs::write(&caller_path, callers).unwrap();
@@ -1352,16 +1358,10 @@ final class DefaultNotice {
         ),
     )
     .unwrap();
-    let set_platform = |version: &str| {
-        fs::write(
-            project.0.join("composer.json"),
-            format!(r#"{{"config":{{"platform":{{"php":"{version}"}}}}}}"#),
-        )
-        .unwrap();
-    };
+    let set_target = |version: &str| target.set(version.parse().unwrap());
     let versioned_totals = ["8.0.0", "8.1.0"].map(|version| {
-        set_platform(version);
-        Graph::new([extract(&project.0).unwrap()])
+        set_target(version);
+        current_graph()
             .answer(
                 Query::References,
                 "event:Item:versioned:added",
@@ -1383,17 +1383,17 @@ final class DefaultNotice {
     fs::write(&publisher_path, versioned_source).unwrap();
     fs::write(&event_path, with_key("implode(...[...['separator' => ':', 'array' => ['demo', $this->category(), $this->action()]]])")).unwrap();
     let spread_totals = ["8.0.0", "8.1.0"].map(|version| {
-        set_platform(version);
+        set_target(version);
         origin_total()
     });
     assert_eq!(spread_totals, [1, 4]);
     fs::write(&event_path, constructor_source).unwrap();
     fs::write(&publisher_path, constructor_publisher).unwrap();
-    let platform_totals = ["8.0.0", "8.1.0"].map(|version| {
-        set_platform(version);
+    let versioned_calls = ["8.0.0", "8.1.0"].map(|version| {
+        set_target(version);
         origin_total()
     });
-    assert_eq!((unpacked, reassigned, platform_totals), (4, 1, [4, 1]));
+    assert_eq!((unpacked, reassigned, versioned_calls), (4, 1, [4, 1]));
     constructor("$unused . 'suffix', $type, $verb");
     let concatenated = origin_total();
     fs::write(&event_path, &event_source).unwrap();
@@ -1453,7 +1453,7 @@ function emit(Publisher $publisher, string $key): void {
     );
     fs::write(&caller_path, callers).unwrap();
     let nested_totals = ["8.0.0", "8.1.0"].map(|version| {
-        set_platform(version);
+        set_target(version);
         constructor("...[...[$type, $verb], $unused]");
         let positional = origin_total();
         constructor("...[...['category' => $type, 'action' => $verb], 'unused' => $unused]");
@@ -1525,7 +1525,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
 "#;
     fs::write(&caller_path, variable_calls).unwrap();
     let event_sites = |source: &str| {
-        let graph = Graph::new([extract(&project.0).unwrap()]);
+        let graph = current_graph();
         let answer = graph
             .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
             .unwrap();
@@ -1544,10 +1544,10 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
     };
     let (_, lines) = event_sites(variable_calls);
     assert_eq!(lines, [5, 7, 9, 22, 23, 24, 25, 27, 32]);
-    set_platform("8.0.0");
+    set_target("8.0.0");
     let (_, lines) = event_sites(variable_calls);
     assert_eq!(lines, [5, 7, 23, 27]);
-    set_platform("8.1.0");
+    set_target("8.1.0");
     let returned_arrays = r#"<?php
 namespace Demo;
 final class Arguments {
@@ -1768,7 +1768,7 @@ function emit(Publisher $publisher, string $unknown, array $extra): void {
         }],
         ..Default::default()
     };
-    let graph = Graph::new([extract_with_wiring(&project.0, &wiring).unwrap()]);
+    let graph = Graph::new([&extract_with_wiring(&project.0, &wiring).unwrap()]);
     let answer = graph
         .answer(Query::References, "event:demo:Item:changed", limit, 0, &[])
         .unwrap();

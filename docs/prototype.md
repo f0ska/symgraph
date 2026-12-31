@@ -43,7 +43,7 @@ Use fully qualified PHP names, exact service IDs and exact event names on the de
 
 ### Symfony Console
 
-Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. `analyze` and the query for the [uses of a template](#uses-of-a-template) also run one [route export](#routes) and, with TwigBundle, one [Twig export](#twig-templates). Other queries and rebuild do not. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
+Run these commands once each per successful build. Run one additional listener export per confirmed additional dispatcher, selected with the command locator key as `--dispatcher=<key>`. Capture stdout and stderr separately. Each build also runs one [route export](#routes) and, with TwigBundle, one [Twig export](#twig-templates). A failure of these two does not fail the build. Merge the ordinary and hidden views by service ID. In [Symfony's JSON descriptor](https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Console/Descriptor/JsonDescriptor.php#L92-L118), `--show-hidden` selects only dot-prefixed IDs.
 
 ```sh
 php bin/console debug:container --env=dev --format=json --no-interaction --no-ansi
@@ -158,11 +158,11 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP, PHP that throws an error whenever it runs and Twig templates that nothing visible uses. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files in its own process, without the daemon or Git. PHP extraction skips constructor wiring because no check uses it.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP, PHP that throws an error whenever it runs and Twig templates that nothing visible uses. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files and leaves its [snapshot](daemon.md#cache-and-working-files) in the daemon, so the next queries answer from the data of the report. Without a readable Git tree or a usable daemon it runs in its own process and leaves no snapshot, so later queries read the files themselves.
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The query for the [uses of a template](#uses-of-a-template) has the same target and accepts the same option. Other queries and `rebuild` keep the project version and collect neither deprecations, entity mappings, certain errors nor template names.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.68.0, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The queries after `analyze` answer from its snapshot and so from its target. Every other build, including `rebuild` and `--standalone`, has the default target, and no other command accepts the option. Without a readable Git tree or a usable daemon, `analyze` leaves no snapshot, so a query that it suggests uses the default target.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
@@ -490,7 +490,7 @@ An unused template can be missing from the findings for these reasons.
 
 A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has a finding or an undecided entry of the check `templates`, and its answer has a place, another template or a route that this finding or entry does not name. There is one suggestion for each reason. `template_not_used` never has one, because its answer is empty.
 
-The command runs unchanged in the shell and directory in which `analyze` ran. It repeats the program as it was called and the given values of `--project`, `--console` and `--php-version`, quoted for a POSIX shell. A report or answer that is passed on therefore contains the `--console` value. Remove the command first when that value is private.
+The command runs unchanged in the shell and directory in which `analyze` ran, and answers from the same snapshot. It has `--standalone` when `analyze` ran without a usable daemon, and then reads the current files. It repeats the program as it was called and the given values of `--project` and `--console`, quoted for a POSIX shell. A report or answer that is passed on therefore contains the `--console` value. Remove the command first when that value is private.
 
 ### Analyze assumptions
 
@@ -528,7 +528,7 @@ The certain error check also relies on the following assumptions.
 
 `symgraph references 'template:<name>'` lists the code that leads to one Twig template, directly or through other templates, with the routes that can run this code. It uses the names and the matching rules of the [template check](#templates), so it has the same [limits](#limits-of-the-template-check). An empty answer does not prove that a template is unused.
 
-The query always extracts the current files in its own process, as `analyze` does. It contacts no daemon, reads no Git state and changes no cached graph. `--standalone` is accepted without effect. Only this query and `analyze` accept `--php-version`. `dependencies`, `callers` and `origins` reject the subject.
+The query answers from the [snapshot of the daemon](daemon.md#cache-and-working-files) like every other query, and with `--standalone` from the current files. `dependencies`, `callers` and `origins` reject the subject.
 
 ### Template subjects
 
@@ -595,12 +595,12 @@ These cases add no route.
 
 ### Suggestions of the answer
 
-The answer has at most one suggestion for each reason. It names the first case in the order of the places and is the same on every page. The [form of the command](#suggested-commands) is that of `analyze`.
+The answer has at most one suggestion for each reason. It names the first case in the order of the places and is the same on every page. The [form of the command](#suggested-commands) is that of `analyze`, with `--standalone` when the current command has it.
 
 | Reason | Case | Command |
 |---|---|---|
 | `vendor_template` | A place is a vendor template that names the next template, and its own answer has a place or template that neither this answer shows nor the subject contains | `references` with the vendor template |
-| `method_without_route` | A place without `routes` lies in a method or function that has a visible call | `callers` with this method or function, and `--standalone` |
+| `method_without_route` | A place without `routes` lies in a method or function that has a visible call | `callers` with this method or function |
 
 ### Limits of the answer
 

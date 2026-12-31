@@ -201,7 +201,35 @@ A closer look took 58 templates: base layouts, templates that only templates nam
 
 No unknown name matched more than 20 templates, and no place had more than 21 routes. That place is one method that composes the names of several pages from what its callers pass. One mail service builds its names in several steps, so each of 20 templates lists every step as a `possible` place.
 
-The query takes as long as `analyze`, because it reads the same inputs. Three runs of each took 13.3–14.5 and 13.7–14.1 seconds on application A, and 8.0–8.7 and 8.2–8.9 seconds on B. Finding the answer itself took 0.3 and 0.1 seconds. The findings, counts and undecided entries of `analyze` stayed identical in all five applications.
+At that time, the query took as long as `analyze`, because it read the same inputs in its own process. Three runs of each took 13.3–14.5 and 13.7–14.1 seconds on application A, and 8.0–8.7 and 8.2–8.9 seconds on B. Finding the answer itself took 0.3 and 0.1 seconds. The findings, counts and undecided entries of `analyze` stayed identical in all five applications.
+
+### One snapshot for `analyze` and queries
+
+On 2026-12-31, `analyze` and all queries moved to one extraction and one cached snapshot. Before that, the queries had an extraction of their own with the constructor wiring and the PHP version of the project, and `analyze` extracted without the wiring in its own process. The old and the new release build ran on the same five applications.
+
+A prototype first compared the graphs. The combined extraction with PHP 8.6 as target gave the same graph as the old one in all five applications: occurrences with call arguments and details, declarations, inherited methods, message hierarchies and gap counts. With the project version 8.3.30 as target, the graph also stayed the same on A and B.
+
+The finished build then gave the same output as the old one.
+
+- The reports and diagnostics of `analyze` are identical in all five applications.
+- 8,636 queries on classes, functions, methods, files, services and events gave the same answers, errors and diagnostics. None of the applications uses Messenger.
+- The answers for the 58 templates of the closer look above differ only in the suggested commands, which no longer have `--standalone`.
+
+The time is the wall time of the command, including the Console exports from a development container over SSH. The memory is the resident memory of the daemon, except for the peak before, which comes from a query with `--standalone`.
+
+| Measurement | A, before | A, now | B, before | B, now |
+| --- | ---: | ---: | ---: | ---: |
+| `analyze`, 4 runs | 14.2–16.7 s | 15.0–15.3 s | 7.8–8.2 s | 8.3–8.7 s |
+| First query without a snapshot, 3 runs | 10.4–10.5 s | 14.1–14.5 s | 6.3–6.8 s | 8.0–8.3 s |
+| `callers` from the snapshot, median of 15 | 0.02 s | 0.04 s | 0.02 s | 0.02 s |
+| Template query from the snapshot, median of 15 | as `analyze` | 0.33 s | as `analyze` | 0.15 s |
+| Memory after the build | 1,431 MB | 777 MB | 993 MB | 394 MB |
+| Peak memory of the build | 1,522 MB | 1,703 MB | 1,018 MB | 1,069 MB |
+
+- A first query and `rebuild` now cost as much as an extraction for `analyze`. A session pays this once for each committed tree.
+- The snapshot needs about half of the peak. The daemon returns the rest with `malloc_trim(0)`, which took at most 65 ms. Without this call the resident memory stays near the peak.
+- The graph alone needed 558 MB on A and 302 MB on B. The rest of the snapshot is the evidence for the checks and the template query.
+- The call of `git status` that finds changed files took 0.02 s on A and at most 0.01 s on B.
 
 ## Agent trials
 

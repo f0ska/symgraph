@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 from pathlib import Path
@@ -24,6 +25,8 @@ MARKER = "SYNTHETIC_PRIVATE_CONSOLE_VALUE"
 
 # Every started process inherits this: a `self-update` build then sends no request and adds no notice.
 os.environ["SYMGRAPH_NO_UPDATE_CHECK"] = "1"
+# Git finds no tree for the fixture itself, so every command on it runs in its own process.
+os.environ["GIT_CEILING_DIRECTORIES"] = str(FIXTURE.parent)
 
 
 def names(occurrence):
@@ -324,7 +327,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
             self.assertTrue(source["counts"])
             self.assertEqual(len(source["gaps"]), min(50, source["gap_count"]))
         self.assertEqual({line.split()[1] for line in lines if line.startswith("timing ")},
-                         {"php", "console", "graph", "query", "total"})
+                         {"console", "routes", "twig", "php", "graph", "query", "total"})
 
     def test_unresolved_method_does_not_limit_named_function_callers(self):
         result = self.run_cli("callers", r"Fixture\helper")
@@ -624,7 +627,7 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
         self.assertEqual(self.source_text(undecided), "$urls->generate($name)")
         self.assertEqual(template["locator"], twig[0]["locator"])
         self.assertEqual({line.split()[1] for line in lines if line.startswith("timing ")},
-                         {"console", "routes", "twig", "php", "checks", "total"})
+                         {"console", "routes", "twig", "php", "graph", "checks", "total"})
 
     def test_analyze_workflows(self):
         run = self.analyze()
@@ -788,64 +791,6 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                       diagnosed.stderr)
         self.assertIn("execution_mode=standalone", diagnosed.stderr)
 
-    def test_suggested_commands_run_unchanged(self):
-        def shell(command, cwd):
-            run = subprocess.run(["sh", "-c", f"{command} --json"], cwd=cwd, capture_output=True)
-            self.assertEqual((run.returncode, run.stderr), (0, b""), command)
-            return json.loads(run.stdout)
-
-        def commands(result):
-            return {entry["reason"]: entry["command"] for entry in result["suggestions"]}
-
-        with TemporaryDirectory() as directory:
-            root = Path(directory) / "it's $HOME"
-            shutil.copytree(FIXTURE, root, symlinks=True, ignore=shutil.ignore_patterns("var"))
-            console = """sh -c 'exec php "$0" "$@"' bin/console"""
-            selection = ("--project", root.name, "--console", console, "--php-version", "8.5")
-            report = json.loads(self.analyze(*selection, cwd=directory).stdout)
-            self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in report["suggestions"]],
-                             [("templates", "vendor_template_overridden", 1),
-                              ("templates", "template_name_dynamic", 2)])
-            for command, path in zip(commands(report).values(),
-                                     ("email/default/notification/body.txt.twig", "mail/order.html.twig")):
-                self.assertTrue(command.endswith(" --php-version 8.5"), command)
-                answer = shell(command, directory)
-                self.assertEqual(answer["subject"]["name"], f"templates/{path}")
-                self.assertGreater(answer["total"], 1)
-
-            # Edits that are not committed: a template that only a vendor template names, and a
-            # method without a route with its caller.
-            content = "email/zurb_2/notification/content_markdown.html.twig"
-            target = root / "templates" / content
-            target.parent.mkdir(parents=True)
-            target.write_text("")
-            (root / "src/Report.php").write_text(
-                "<?php namespace Fixture; final class Report {\n"
-                "function name(): string { return 'pages/contact.html.twig'; }\n"
-                "function send(): string { return $this->name(); } }\n"
-            )
-            markdown = self.uses(content, *selection, cwd=directory)
-            body = "vendor/symfony/twig-bridge/Resources/views/Email/zurb_2/notification/body.html.twig"
-            self.assertIn(("loading_site", body),
-                          [(place["group"], place["locator"]["path"]) for place in markdown["places"]])
-            above = shell(commands(markdown)["vendor_template"], directory)
-            self.assertEqual(above["subject"], {"kind": "template", "name": body})
-            self.assertIn("vendor/symfony/twig-bridge/Mime/NotificationEmail.php",
-                          [place["locator"]["path"] for place in above["places"]])
-
-            contact = self.uses("pages/contact.html.twig", *selection, cwd=directory)
-            self.assertIn(("named", r"Fixture\Report::name"),
-                          [(place["group"], place["source"]["name"]) for place in contact["places"]])
-            command = commands(contact)["method_without_route"]
-            self.assertNotIn("--php-version", command)
-            callers = shell(command, directory)
-            self.assertEqual([entry["source"]["name"] for entry in callers["occurrences"]],
-                             [r"Fixture\Report::send"])
-
-            stopped = subprocess.run([self.binary, "daemon", "stop", *selection[:4], "--diagnostics", "--json"],
-                                     cwd=directory, capture_output=True, text=True)
-            self.assertIn('"daemon_status":"absent"', stopped.stderr)
-
     def test_template_uses_without_an_export(self):
         for command, status, payload in (
             ("debug:router", 7, MARKER), ("debug:twig", 7, MARKER), ("debug:twig", 0, json.dumps([MARKER])),
@@ -854,6 +799,8 @@ debug:event-dispatcher /fixture.named/0: event:fixture.named listened_by Fixture
                 root = Path(directory)
                 self.write_failing_source(root, command, "", status, payload)
                 shutil.copytree(FIXTURE / "templates", root / "templates")
+                callers = self.run_cli("callers", SAVE, cwd=root)
+                self.assertEqual(callers.stdout, self.run_cli("callers", SAVE).stdout)
                 run = subprocess.run([self.binary, "references", "template:pages/home.html.twig", "--json"],
                                      cwd=root, capture_output=True)
                 if command == "debug:twig":
@@ -948,7 +895,7 @@ class DaemonAcceptance(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.path = self.directory / "path"
         self.path.mkdir()
-        for tool in ("php", "mkdir", "sleep"):
+        for tool in ("php", "mkdir", "sleep", "sh"):
             (self.path / tool).symlink_to(shutil.which(tool))
         git = self.path / "git"
         git.write_text("""#!/bin/sh
@@ -965,12 +912,9 @@ if [ "${FIXTURE_DELAY_GIT:-}" = 1 ] && mkdir delayed 2>/dev/null; then
 fi
 if [ -f slow-git ]; then sleep 6; fi
 if [ -f fail-recheck ]; then
-    if [ -f checked-twice ]; then exit 1; fi
-    if [ -f checked-once ]; then
-        : > checked-twice
-    else
-        : > checked-once
-    fi
+    IFS= read -r successes < fail-recheck
+    [ "$successes" -gt 0 ] || exit 1
+    echo "$((successes - 1))" > fail-recheck
 fi
 IFS= read -r tree < tree-id || exit 1
 printf '%s\n' "$tree"
@@ -1061,11 +1005,11 @@ echo json_encode(['definitions' => ['fixture.service' => [
             time.sleep(0.01)
         self.fail("Timed out waiting for fixture process state")
 
-    def daemon_endpoint(self):
+    def daemon_endpoint(self, root=None):
         # Match the temporary project cwd before reading daemon descriptors.
         for process in Path("/proc").glob("[0-9]*"):
             try:
-                if (process / "cwd").readlink() != self.root:
+                if (process / "cwd").readlink() != (root or self.root):
                     continue
                 if b"--internal-daemon\0" not in (process / "cmdline").read_bytes():
                     continue
@@ -1075,6 +1019,14 @@ echo json_encode(['definitions' => ['fixture.service' => [
                         return path.with_name("daemon.sock")
             except OSError:
                 continue
+
+    def refuses_connections(self, endpoint):
+        with socket.socket(socket.AF_UNIX) as stream:
+            try:
+                stream.connect(str(endpoint))
+            except ConnectionRefusedError:
+                return True
+        return False
 
     def exchange(self, stream, message):
         payload = json.dumps(message).encode()
@@ -1293,11 +1245,14 @@ if ($argv[1] === 'debug:router') {
         def report():
             return json.loads(self.success(self.cli("analyze")))
 
-        before = self.success(self.cli("callers", callers))
         self.assertEqual(report()["findings"], [])
+        self.assertIsNotNone(self.daemon_endpoint())
         links.write_text("\n" + source % "gone")
         finding, = report()["findings"]
         self.assertEqual((finding["subject"]["name"], finding["locator"]["line"]), ("gone", 3))
+        cached = self.cli("callers", callers, "--diagnostics")
+        self.assertEqual(self.diagnostics(cached)["cache_outcome"], "hit")
+        self.assertEqual([call["locator"]["line"] for call in json.loads(cached.stdout)["occurrences"]], [3])
 
         links.write_text("<?php function count_up(mixed $value) { return (integer) $value; }")
         for options, version, levels in (
@@ -1315,14 +1270,206 @@ if ($argv[1] === 'debug:router') {
         self.assertEqual(current["findings"], [])
         self.assertEqual(current["checks"][0]["undecided"], [{"reason": "php_parse_error", "count": 1}])
 
-        cached = self.cli("callers", callers, "--diagnostics")
-        self.assertEqual(self.diagnostics(cached)["cache_outcome"], "hit")
-        self.assertEqual(cached.stdout, before)
-
         self.stop(self.root)
         (self.root / "tree-id").unlink()
         self.assertEqual(report(), current)
         self.assertIsNone(self.daemon_endpoint())
+
+    def test_analyze_without_a_usable_daemon(self):
+        report = self.success(self.cli("analyze"))
+        endpoint = self.wait_for(self.daemon_endpoint)
+        self.stop(self.root)
+
+        def forbidden_directory():
+            endpoint.parent.chmod(0o755)
+            return lambda: endpoint.parent.chmod(0o700)
+
+        def blocked_socket():
+            endpoint.mkdir()
+            return endpoint.rmdir
+
+        for obstacle, error in ((forbidden_directory, b"cannot coordinate daemon\n"),
+                                (blocked_socket, b"cannot locate daemon\n")):
+            with self.subTest(obstacle=obstacle.__name__):
+                remove = obstacle()
+                try:
+                    run = self.cli("analyze", "--diagnostics")
+                    self.assertEqual(run.stdout, report, run.stderr)
+                    self.assertLessEqual({"execution_mode": "standalone", "reason": "daemon_unavailable"}.items(),
+                                         self.diagnostics(run).items())
+                    for command in (("rebuild",), ("callers", SAVE), ("references", "template:a.html.twig")):
+                        failed = self.cli(*command)
+                        self.assertEqual((failed.returncode, failed.stdout, failed.stderr), (1, b"", error))
+                finally:
+                    remove()
+
+        # The daemon has the request, so the client does not repeat it.
+        (self.root / "block").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                lost = pool.submit(self.cli, "analyze")
+                self.wait_for((self.root / "entered").exists)
+                with socket.socket(socket.AF_UNIX) as stream:
+                    stream.connect(str(endpoint))
+                    process, = struct.unpack("i8x", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                os.kill(process, signal.SIGKILL)
+                result = lost.result()
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, b"", b"daemon response failed\n"))
+            finally:
+                (self.root / "release").touch()
+
+    def test_commit_while_analyze_waits_for_the_daemon(self):
+        self.success(self.cli("rebuild"))
+        (self.root / "block").touch()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                rebuild = pool.submit(self.cli, "rebuild")
+                self.wait_for((self.root / "entered").exists)
+                endpoint = self.wait_for(self.daemon_endpoint)
+                analyze = pool.submit(self.cli, "analyze", "--diagnostics")
+                self.wait_for(lambda: self.refuses_connections(endpoint))
+                self.write_tree(self.root, "b")
+                (self.root / "release").touch()
+                self.success(rebuild.result())
+                self.assertEqual(self.diagnostics(analyze.result())["cache_outcome"], "built")
+            finally:
+                (self.root / "release").touch()
+        self.assertEqual(self.diagnostics(self.callers("--diagnostics"))["cache_outcome"], "hit")
+
+    def test_template_query_after_analyze_and_an_edit(self):
+        # The real Git finds the changed files.
+        root = self.directory / "repository"
+        shutil.copytree(FIXTURE, root, symlinks=True, ignore=shutil.ignore_patterns("var"))
+        environment = dict(self.environment, PATH=os.environ["PATH"])
+        for command in (("init", "--quiet"), ("add", "."),
+                        ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                         "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "--no-gpg-sign", "-m", "Fixture")):
+            subprocess.run(["git", *command], cwd=root, env=environment, check=True)
+        self.addCleanup(self.stop, root)
+        query = ("references", "template:pages/contact.html.twig")
+
+        def answer(*options):
+            return json.loads(self.success(self.cli(*query, *options, root=root, env=environment)))
+
+        self.success(self.cli("analyze", root=root, env=environment))
+        before = answer()
+        self.assertNotIn("changed_files", before)
+        (root / "src/Report.php").write_text(
+            "<?php namespace Fixture; final class Report {\n"
+            "function name(): string { return 'pages/contact.html.twig'; } }\n"
+        )
+        self.assertEqual(answer(), dict(before, changed_files=1))
+        self.assertEqual(answer("--standalone")["total"], before["total"] + 1)
+
+    def test_php_target(self):
+        # Before PHP 8.1, a named argument after an unpacked one is an error.
+        (self.root / "src/Versioned.php").write_text(
+            "<?php namespace Symfony\\Contracts\\EventDispatcher;\n"
+            "interface EventDispatcherInterface"
+            " { public function dispatch(object $event, ?string $eventName = null): object; }\n"
+            "function versioned(EventDispatcherInterface $dispatcher): void"
+            " { $dispatcher->dispatch(...[new \\stdClass()], eventName: 'fixture.versioned'); }\n"
+        )
+        query = ("references", "event:fixture.versioned", "--diagnostics")
+        self.success(self.cli("analyze", "--php-version=8.0"))
+        self.assertIn(b"unknown subject", self.cli(*query).stderr)
+        self.assertEqual(self.success(self.cli("rebuild")), b"")
+        answer = self.cli(*query)
+        self.assertEqual(self.diagnostics(answer)["cache_outcome"], "hit")
+        self.assertEqual(json.loads(answer.stdout)["total"], 1)
+
+    def test_queries_use_the_snapshot_of_analyze(self):
+        # The daemon of the fixture copy finds the fake Git tree.
+        root = self.directory / "it's $HOME"
+        shutil.copytree(FIXTURE, root, symlinks=True, ignore=shutil.ignore_patterns("var"))
+        self.write_tree(root, "a")
+        selection = ("--project", root.name, "--console", """sh -c 'exec php "$0" "$@"' bin/console""")
+        self.addCleanup(lambda: self.success(self.cli("daemon", "stop", *selection, root=self.directory)))
+
+        def cli(*args, **expected):
+            result = self.cli(*args, *selection, "--diagnostics", root=self.directory)
+            self.assertLessEqual(expected.items(), self.diagnostics(result).items(), args)
+            return json.loads(result.stdout) if result.stdout else None
+
+        def suggested(result, **expected):
+            """Runs each suggested command as it stands."""
+            answers = {}
+            for entry in result["suggestions"]:
+                self.assertEqual("--standalone" in entry["command"], expected["execution_mode"] == "standalone")
+                run = subprocess.run(["sh", "-c", f"{entry['command']} --json --diagnostics"], cwd=self.directory,
+                                     env=self.environment, capture_output=True)
+                self.assertLessEqual(expected.items(), self.diagnostics(run).items(), entry["command"])
+                answers[entry["reason"]] = json.loads(run.stdout)
+            return answers
+
+        built = {"execution_mode": "daemon", "cache_outcome": "built"}
+        hit = {"execution_mode": "daemon", "cache_outcome": "hit"}
+        cli("callers", SAVE, reason="started", **built)
+        home = cli("references", "template:pages/home.html.twig", **hit)
+        self.assertEqual(home["total"], 1)
+
+        report = cli("analyze", "--php-version", "8.5", reason="restarted", **built)
+        self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in report["suggestions"]],
+                         [("templates", "vendor_template_overridden", 1),
+                          ("templates", "template_name_dynamic", 2)])
+        answers = suggested(report, **hit)
+        for reason, path in (("vendor_template_overridden", "email/default/notification/body.txt.twig"),
+                             ("template_name_dynamic", "mail/order.html.twig")):
+            self.assertEqual(answers[reason]["subject"]["name"], f"templates/{path}")
+            self.assertGreater(answers[reason]["total"], 1)
+
+        # Edits that are not committed: a template that only a vendor template names, and a
+        # method without a route with its caller.
+        content = "email/zurb_2/notification/content_markdown.html.twig"
+        target = root / "templates" / content
+        target.parent.mkdir(parents=True)
+        target.write_text("")
+        (root / "src/Report.php").write_text(
+            "<?php namespace Fixture; final class Report {\n"
+            "function name(): string { return 'pages/contact.html.twig'; }\n"
+            "function send(): string { return $this->name(); } }\n"
+        )
+        self.assertNotEqual(self.cli("callers", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
+        edited = cli("analyze", reason="restarted", **built)
+        self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 1)
+        self.assertEqual(cli("callers", r"Fixture\Report::name", **hit)["total"], 1)
+        for options, mode in (((), hit), (("--standalone",), {"execution_mode": "standalone"})):
+            with self.subTest(options=options):
+                markdown = cli("references", f"template:{content}", *options, **mode)
+                body = "vendor/symfony/twig-bridge/Resources/views/Email/zurb_2/notification/body.html.twig"
+                self.assertIn(("loading_site", body),
+                              [(place["group"], place["locator"]["path"]) for place in markdown["places"]])
+                above = suggested(markdown, **mode)["vendor_template"]
+                self.assertEqual(above["subject"], {"kind": "template", "name": body})
+                self.assertIn("vendor/symfony/twig-bridge/Mime/NotificationEmail.php",
+                              [place["locator"]["path"] for place in above["places"]])
+
+                contact = cli("references", "template:pages/contact.html.twig", *options, **mode)
+                self.assertIn(("named", r"Fixture\Report::name"),
+                              [(place["group"], place["source"]["name"]) for place in contact["places"]])
+                callers = suggested(contact, **mode)["method_without_route"]
+                self.assertEqual([entry["source"]["name"] for entry in callers["occurrences"]],
+                                 [r"Fixture\Report::send"])
+
+        # The process without a daemon gives the same output, suggested commands included.
+        contact = cli("references", "template:pages/contact.html.twig", **hit)
+        endpoint = self.daemon_endpoint(root)
+        (root / "tree-id").unlink()
+        fallback = {"execution_mode": "standalone", "reason": "git_tree_unavailable"}
+        self.assertEqual(cli("references", "template:pages/contact.html.twig", **fallback), contact)
+        self.assertEqual(cli("analyze", **fallback), edited)
+
+        # Without a usable daemon, the suggested commands do not need one either.
+        self.write_tree(root, "a")
+        self.success(self.cli("daemon", "stop", *selection, root=self.directory))
+        endpoint.mkdir()
+        try:
+            report = cli("analyze", execution_mode="standalone", reason="daemon_unavailable")
+            self.assertEqual(report["findings"], edited["findings"])
+            self.assertTrue(suggested(report, execution_mode="standalone"))
+        finally:
+            endpoint.rmdir()
 
     def test_isolation_and_git_fallback(self):
         other = self.project("other")
@@ -1426,12 +1573,14 @@ require 'bin/console';
         self.assertEqual(self.diagnostics(fallback)["reason"], "git_tree_unavailable")
 
         self.write_tree(self.root, "a")
-        (self.root / "fail-recheck").touch()
-        recheck_fallback = self.callers(*prefix, "--diagnostics", root=self.directory)
-        self.assertEqual(self.diagnostics(recheck_fallback)["reason"], "git_tree_unavailable")
-        self.assertEqual(self.diagnostics(self.cli(
-            "daemon", "stop", *prefix, "--diagnostics", root=self.directory,
-        ))["daemon_status"], "stopped")
+        # The tree disappears for the client of the new daemon, then for the daemon itself.
+        for successes in (2, 3):
+            (self.root / "fail-recheck").write_text(f"{successes}\n")
+            recheck_fallback = self.callers(*prefix, "--diagnostics", root=self.directory)
+            self.assertEqual(self.diagnostics(recheck_fallback)["reason"], "git_tree_unavailable")
+            self.assertEqual(self.diagnostics(self.cli(
+                "daemon", "stop", *prefix, "--diagnostics", root=self.directory,
+            ))["daemon_status"], "stopped")
 
         (self.root / "fail-recheck").unlink()
         daemon = self.callers(*prefix, "--diagnostics", root=self.directory)
@@ -1446,10 +1595,10 @@ require 'bin/console';
             [str(self.root), ["literal path", "$HOME", "$(touch marker)", label,
                               "--env=dev", "--format=json", *options, "--no-interaction", "--no-ansi"]]
             for label, options in (("debug:container", []), ("debug:container", ["--show-hidden"]),
-                                   ("debug:event-dispatcher", []))
+                                   ("debug:event-dispatcher", []), ("debug:router", ["--show-aliases"]))
         ]
         self.assertEqual([json.loads(line) for line in (self.root / "exports").read_text().splitlines()],
-                         exports * 4)
+                         exports * 5)
         self.assertFalse((self.root / "marker").exists())
         for private in (command, str(self.root)):
             self.assertNotIn(private.encode(), fallback.stdout + fallback.stderr)
@@ -1558,14 +1707,6 @@ require 'bin/console';
 
         old_environment = dict(self.environment, FIXTURE_DELAY_GIT="1")
 
-        def drain_closed():
-            with socket.socket(socket.AF_UNIX) as stream:
-                try:
-                    stream.connect(str(endpoint))
-                except ConnectionRefusedError:
-                    return True
-            return False
-
         (self.root / "block").touch()
         with ThreadPoolExecutor(max_workers=5) as pool:
             try:
@@ -1580,7 +1721,7 @@ require 'bin/console';
                 replacement.replace(installed)
                 clients = [pool.submit(self.callers, "--diagnostics", binary=installed)
                            for _ in range(3)]
-                self.wait_for(drain_closed)
+                self.wait_for(lambda: self.refuses_connections(endpoint))
                 self.assertFalse(active.done())
                 self.assertTrue(all(not client.done() for client in clients))
                 (self.root / "release").touch()
@@ -1601,15 +1742,20 @@ require 'bin/console';
                 (self.root / "continue").touch()
 
     def test_environment_refresh(self):
-        def service(environment):
-            env = dict(self.environment, FIXTURE_CLASS=environment)
-            result = self.cli("dependencies", "service:fixture.service", env=env)
+        def environment(value):
+            return dict(self.environment, FIXTURE_CLASS=value)
+
+        def service(value):
+            result = self.cli("dependencies", "service:fixture.service", env=environment(value))
             binding, = json.loads(self.success(result))["occurrences"]
             return names(binding)
 
         self.assertEqual(service(r"Fixture\Store"), {r"Fixture\Store"})
         self.stop(self.root)
         self.assertEqual(service(r"Fixture\Other"), {r"Fixture\Other"})
+        self.assertEqual(service(r"Fixture\Third"), {r"Fixture\Other"})
+        self.success(self.cli("analyze", env=environment(r"Fixture\Third")))
+        self.assertEqual(service(r"Fixture\Store"), {r"Fixture\Third"})
 
 
 def shard(text):

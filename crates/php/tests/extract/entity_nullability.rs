@@ -1,7 +1,6 @@
-use super::Project;
+use super::{Project, extract};
 use std::fs;
 use symgraph_graph::{Evidence, Locator, MappedProperty, NullRejection};
-use symgraph_php::{TargetVersion, extract, extract_for_analysis};
 
 /// The Doctrine constructors in the order of ORM 3.x. ORM 2.20 has no `deferrable` parameter.
 const DOCTRINE: &str = r#"<?php
@@ -151,19 +150,14 @@ class E {
         ("E::$owningNull", "property"),
         ("E::$inverseUnknown", unknown),
     ];
-    let target = TargetVersion::default();
-    let evidence = extract_for_analysis(&project.0, target).unwrap();
+    let evidence = extract(&project.0).unwrap();
     assert_outcomes(source, &evidence, &expected);
-    assert!(
-        extract(&project.0).unwrap().mapped_properties.is_empty(),
-        "queries do not collect mappings"
-    );
 
     // The fourth argument is `nullable` in ORM 2.20.
     let older = DOCTRINE.replace("        ?bool $deferrable = null,\n", "");
     fs::write(project.0.join("vendor/doctrine/mapping.php"), older).unwrap();
     expected[15].1 = "accepted";
-    let evidence = extract_for_analysis(&project.0, target).unwrap();
+    let evidence = extract(&project.0).unwrap();
     assert_outcomes(source, &evidence, &expected);
 
     // Positions have no meaning without the attribute class.
@@ -172,7 +166,7 @@ class E {
     // The constant is declared next to the attribute classes.
     expected[7].1 = "property";
     expected[15].1 = unknown;
-    let evidence = extract_for_analysis(&project.0, target).unwrap();
+    let evidence = extract(&project.0).unwrap();
     let mut expected = expected.to_vec();
     expected.insert(18, ("E::$inversePositional", unknown));
     assert_outcomes(source, &evidence, &expected);
@@ -225,7 +219,7 @@ class E extends Base {
 }
 "#;
     let project = project(source);
-    let evidence = extract_for_analysis(&project.0, TargetVersion::default()).unwrap();
+    let evidence = extract(&project.0).unwrap();
     assert_outcomes(
         source,
         &evidence,
@@ -274,7 +268,7 @@ class Child extends Middle {
 }
 "#;
     let project = project(source);
-    let evidence = extract_for_analysis(&project.0, TargetVersion::default()).unwrap();
+    let evidence = extract(&project.0).unwrap();
     assert_outcomes(
         source,
         &evidence,

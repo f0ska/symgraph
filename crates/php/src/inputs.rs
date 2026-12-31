@@ -10,7 +10,6 @@ use symgraph_graph::{Coverage, Gap, Locator};
 pub(crate) struct Inputs {
     pub application: BTreeSet<PathBuf>,
     pub vendor: BTreeSet<PathBuf>,
-    pub manifest: Value,
     /// Gaps that can leave application PHP outside `application`.
     pub application_gaps: Vec<Gap>,
     /// PHP of the root package's `autoload-dev` paths that is not in `application`.
@@ -19,21 +18,16 @@ pub(crate) struct Inputs {
     /// PHP of the `autoload-dev` paths inside the vendor directory that is not in `vendor`.
     pub dependency_helpers: BTreeSet<PathBuf>,
     /// Whether an input exists that none of these sets contains, including package inputs and
-    /// the `autoload-dev` paths. Set only with the `development` inputs.
+    /// the `autoload-dev` paths.
     pub unread: bool,
-    /// The canonical `directories` of [`configuration_paths`]. Set only with the `development`
-    /// inputs.
+    /// The canonical `directories` of [`configuration_paths`].
     pub configuration: Vec<PathBuf>,
     /// The canonical roots of `application` and `development`.
     pub php_roots: BTreeSet<PathBuf>,
 }
 
-/// Finds the PHP of the project. The `development` inputs stay empty unless requested.
-pub(crate) fn discover(
-    root: &Path,
-    with_development: bool,
-    coverage: &mut Coverage,
-) -> io::Result<Inputs> {
+/// Finds the PHP of the project.
+pub(crate) fn discover(root: &Path, coverage: &mut Coverage) -> io::Result<Inputs> {
     let mut vendor = BTreeSet::new();
     let manifest = json(&root.join("composer.json")).unwrap_or(Value::Null);
     if manifest.is_null() {
@@ -96,11 +90,8 @@ pub(crate) fn discover(
     unread |= coverage.gaps.len() > first_root_gap;
     application_gaps.extend_from_slice(&coverage.gaps[first_root_gap..]);
     vendor.retain(|path| !application.contains(path));
-    let mut development = Development::default();
-    if with_development {
-        development = discovery.collect_development(&manifest);
-        links.append(&mut development.links);
-    }
+    let mut development = discovery.collect_development(&manifest);
+    links.append(&mut development.links);
     development
         .files
         .retain(|path| !application.contains(path) && !vendor.contains(path));
@@ -108,27 +99,21 @@ pub(crate) fn discover(
         !application.contains(path) && !vendor.contains(path) && !development.files.contains(path)
     });
     unread |= development.unread;
-    if with_development {
-        let is_read = |path: &PathBuf| {
-            [
-                &application,
-                &vendor,
-                &development.files,
-                &development.helpers,
-            ]
-            .iter()
-            .any(|files| files.contains(path))
-        };
-        unread = unread || !links_are_read(links, is_read);
-    }
+    let is_read = |path: &PathBuf| {
+        [
+            &application,
+            &vendor,
+            &development.files,
+            &development.helpers,
+        ]
+        .iter()
+        .any(|files| files.contains(path))
+    };
+    unread = unread || !links_are_read(links, is_read);
     if vendor_root.is_some() {
         coverage.counts.insert("vendor_files".into(), vendor.len());
     }
-    let configuration = if with_development {
-        discovery.configuration(&roots)
-    } else {
-        Vec::new()
-    };
+    let configuration = discovery.configuration(&roots);
     let mut php_roots = roots;
     php_roots.append(&mut development.roots);
     coverage
@@ -137,7 +122,6 @@ pub(crate) fn discover(
     Ok(Inputs {
         application,
         vendor,
-        manifest,
         application_gaps,
         development: development.files,
         development_gaps: development.gaps,

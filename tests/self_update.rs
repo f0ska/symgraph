@@ -224,6 +224,8 @@ esac
                 .command(&["analyze", "--json", "--console", "./console", "--project"])
                 .arg(&project)
                 .env("SYMGRAPH_NO_UPDATE_CHECK", disabled)
+                // Without the tree of the checkout, the command starts no daemon.
+                .env("GIT_CEILING_DIRECTORIES", &sandbox.directory)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");

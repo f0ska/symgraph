@@ -2,7 +2,7 @@ use super::Project;
 use std::collections::BTreeSet;
 use std::fs;
 use symgraph_graph::{Evidence, Identity, Locator, NameOrigin, NamePart, Template, TemplateName};
-use symgraph_php::{configuration_paths, extract, extract_for_analysis};
+use symgraph_php::configuration_paths;
 
 const STOCK: &str = r#"<?php
 namespace Twig {
@@ -29,7 +29,7 @@ namespace Symfony\Bridge\Twig\Attribute {
 "#;
 
 fn analyze(project: &Project) -> Evidence {
-    extract_for_analysis(&project.0, "8.4".parse().unwrap()).unwrap()
+    symgraph_php::extract(&project.0, &Default::default(), "8.4".parse().unwrap()).unwrap()
 }
 
 /// `?` stands for an unknown part.
@@ -200,7 +200,6 @@ class Page {
         expected.iter().map(|name| (*name).to_owned()).collect()
     );
     assert!(evidence.undecided_template_names.is_empty());
-    assert!(extract(&project.0).unwrap().template_names.is_empty());
 }
 
 #[test]

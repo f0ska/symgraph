@@ -20,7 +20,7 @@ Use the same selection for every command.
   symgraph analyze                  Check current files for broken links, entity null mismatches,
                                     certain PHP errors, deprecated PHP and unused Twig templates
 
-  symgraph rebuild                  Refresh the graph from current files
+  symgraph rebuild                  Replace the snapshot with one of the current files
   symgraph daemon stop              Finish pending work and stop the daemon
 
 Run symgraph <command> --help for the arguments and options of one command.
@@ -36,7 +36,6 @@ Messenger facts describe dispatch sites and configuration. Runtime delivery requ
 Use the PHP callable name to find dispatch sites for a listener or message handler.
   symgraph origins 'App\EventListener\OrderListener::onOrderCreated'
   symgraph callers 'App\Repository\OrderRepository::save' --limit 10
-A 'template:<name>' query reads current files in its own process, as analyze does.
   symgraph references 'template:emails/order.html.twig'
 
 Query options
@@ -60,11 +59,13 @@ A filtered result excludes sites where a required positional string is unknown.
 
 const CHECKS: &str = r#"
 Checks
-  analyze reads current files in its own process and takes no subject or query options.
+  analyze always reads current files and takes no subject or query options.
+  The following queries answer from the data of its report.
   A hint line in its text names a query that says more about a finding or an undecided template.
 "#;
 
 const PHP_VERSION: &str = r#"  --php-version X.Y[.Z]  Analyze PHP for this version (default the newest that Mago knows)
+                         The following queries use it too, unless analyze runs without a daemon
 "#;
 
 const CHECK_DETAILS: &str = r#"  The route check covers PHP calls and the path and url functions in Twig templates.
@@ -82,7 +83,8 @@ const CHECK_DETAILS: &str = r#"  The route check covers PHP calls and the path a
 "#;
 
 const CLOSING: &str = r#"
-The daemon starts on demand. Local edits do not refresh the graph.
+The daemon starts on demand and keeps the snapshot of the last analyze, rebuild or first query.
+Local edits do not refresh it. An answer says how many files changed after it.
 
   -h, --help      Show this help, or the help of a command
   --version       Show version information
@@ -115,9 +117,8 @@ Arguments
   symgraph references 'template:emails/order.html.twig'
   symgraph references 'template:./templates/emails/order.html.twig'
 
-A template query always reads current files in its own process, as analyze does. It uses neither the
-daemon nor its graph, and only this query accepts --php-version. --limit and --offset apply to
-its places and to its places in project templates.
+In a template query, --limit and --offset apply to its places and to its places in project
+templates.
 "#;
 
 const DEPENDENCIES: &str = r#"Usage: symgraph dependencies <subject> [options]
@@ -156,14 +157,15 @@ Arguments
 const ANALYZE: &str = r#"Usage: symgraph analyze [options]
 
 Check current files for broken links, entity null mismatches, certain PHP errors,
-deprecated PHP and unused Twig templates, and print a report. Reads the files without the daemon.
+deprecated PHP and unused Twig templates, and print a report. The following queries answer from
+the same data.
 
 Arguments: none
 "#;
 
 const REBUILD: &str = r#"Usage: symgraph rebuild [options]
 
-Refresh the graph of the daemon from current files. Prints nothing on success.
+Replace the snapshot of the daemon with one of the current files. Prints nothing on success.
 
 Arguments: none
 "#;
@@ -224,15 +226,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             #[cfg(feature = "self-update")]
             UPDATES,
         ],
-        Some("references") => &[
-            REFERENCES,
-            OPTIONS,
-            PAGE,
-            PHP_VERSION,
-            SELECTION,
-            OUTPUT,
-            EXIT_STATUS,
-        ],
+        Some("references") => &query(REFERENCES),
         Some("dependencies") => &query(DEPENDENCIES),
         Some("origins") => &query(ORIGINS),
         Some("callers") => &[

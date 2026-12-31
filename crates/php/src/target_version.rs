@@ -1,4 +1,4 @@
-//! The PHP version that `analyze` checks application code for.
+//! The PHP version that application code is analyzed for.
 
 use std::fmt;
 use std::str::FromStr;

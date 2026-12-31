@@ -17,6 +17,17 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum Execution {
     Daemon(Response, Option<&'static str>),
     TreeUnavailable,
+    /// No daemon received an `analyze`, which does not depend on one.
+    DaemonUnavailable,
+}
+
+/// A daemon that waits for a request.
+struct Ready {
+    stream: UnixStream,
+    tree: String,
+    reason: Option<&'static str>,
+    /// Holds client coordination.
+    clients: File,
 }
 
 fn connect(endpoint: &Endpoint) -> io::Result<UnixStream> {
@@ -77,7 +88,7 @@ fn launch(
     endpoint: &Endpoint,
     owner: &File,
     installed: Option<&Path>,
-) -> io::Result<UnixStream> {
+) -> io::Result<()> {
     verify_executable(installed)?;
     let ticket = process::id().to_string();
     owner.lock()?;
@@ -97,7 +108,7 @@ fn launch(
     loop {
         if let Ok(mut stream) = connect(endpoint) {
             if compatible(&mut stream)? {
-                return Ok(stream);
+                return Ok(());
             }
             return Err(io::Error::other("unexpected daemon identity"));
         }
@@ -108,13 +119,12 @@ fn launch(
     }
 }
 
-pub(crate) fn execute(
-    selection: &Selection,
-    operation: Operation,
-) -> Result<Execution, &'static str> {
+/// Finds a compatible daemon or starts one, always with `renew`. Without a committed tree, there
+/// is none.
+fn prepare(selection: &Selection, renew: bool) -> Result<Option<Ready>, &'static str> {
     let installed = std::env::current_exe().ok();
     if project::tree(&selection.root).is_none() {
-        return Ok(Execution::TreeUnavailable);
+        return Ok(None);
     }
     let coordinate = || -> io::Result<_> {
         let endpoint = Endpoint::for_selection(selection)?;
@@ -126,32 +136,63 @@ pub(crate) fn execute(
     let (endpoint, clients, owner) = coordinate().map_err(|_| "cannot coordinate daemon")?;
     // Resolve under admission coordination before starting the timed socket exchange.
     let Some(tree) = project::tree(&selection.root) else {
-        return Ok(Execution::TreeUnavailable);
+        return Ok(None);
     };
     let current = existing(&endpoint, &owner).map_err(|_| "cannot locate daemon")?;
-    let (mut stream, reason) = if let Some(mut stream) = current {
-        if compatible(&mut stream).map_err(|_| "daemon compatibility exchange failed")? {
-            (stream, None)
-        } else {
-            drop(stream);
-            verify_executable(installed.as_deref()).map_err(|_| "installed executable changed")?;
-            drain(
-                connect(&endpoint).map_err(|_| "cannot connect for daemon drain")?,
-                &owner,
-            )
-            .map_err(|_| "cannot drain daemon")?;
-            (
-                launch(selection, &endpoint, &owner, installed.as_deref())
-                    .map_err(|_| "cannot start daemon")?,
-                Some("restarted"),
-            )
+    let reason = if let Some(mut stream) = current {
+        if compatible(&mut stream).map_err(|_| "daemon compatibility exchange failed")? && !renew {
+            return Ok(Some(Ready {
+                stream,
+                tree,
+                reason: None,
+                clients,
+            }));
         }
-    } else {
-        (
-            launch(selection, &endpoint, &owner, installed.as_deref())
-                .map_err(|_| "cannot start daemon")?,
-            Some("started"),
+        drop(stream);
+        verify_executable(installed.as_deref()).map_err(|_| "installed executable changed")?;
+        drain(
+            connect(&endpoint).map_err(|_| "cannot connect for daemon drain")?,
+            &owner,
         )
+        .map_err(|_| "cannot drain daemon")?;
+        "restarted"
+    } else {
+        "started"
+    };
+    launch(selection, &endpoint, &owner, installed.as_deref())
+        .map_err(|_| "cannot start daemon")?;
+    // A commit can have come during the wait for the previous daemon.
+    let Some(tree) = project::tree(&selection.root) else {
+        return Ok(None);
+    };
+    let mut stream = connect(&endpoint).map_err(|_| "cannot start daemon")?;
+    if !compatible(&mut stream).map_err(|_| "daemon compatibility exchange failed")? {
+        return Err("cannot start daemon");
+    }
+    Ok(Some(Ready {
+        stream,
+        tree,
+        reason: Some(reason),
+        clients,
+    }))
+}
+
+pub(crate) fn execute(
+    selection: &Selection,
+    operation: Operation,
+) -> Result<Execution, &'static str> {
+    // A new daemon has the environment of this process.
+    let analyze = matches!(operation, Operation::Analyze { .. });
+    let Ready {
+        mut stream,
+        tree,
+        reason,
+        clients,
+    } = match prepare(selection, analyze) {
+        Ok(Some(ready)) => ready,
+        Ok(None) => return Ok(Execution::TreeUnavailable),
+        Err(_) if analyze => return Ok(Execution::DaemonUnavailable),
+        Err(error) => return Err(error),
     };
     protocol::send(&mut stream, &Request::new(tree, operation))
         .map_err(|_| "daemon request failed")?;

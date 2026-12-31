@@ -1,9 +1,8 @@
-use super::Project;
+use super::{Project, extract};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use symgraph_graph::{Evidence, Locator, MagoIssue};
-use symgraph_php::{TargetVersion, extract, extract_for_analysis};
 
 fn write(project: &Project, path: &str, source: &str) {
     let path = project.0.join(path);
@@ -35,7 +34,7 @@ fn installed(project: &Project, packages: &str) {
 }
 
 fn analyzed(project: &Project) -> Evidence {
-    extract_for_analysis(&project.0, TargetVersion::default()).unwrap()
+    extract(&project.0).unwrap()
 }
 
 fn line(locator: &Locator) -> usize {
@@ -118,7 +117,6 @@ class Api {
         evidence.certain_errors.last().unwrap().message,
         r"Class, interface, enum, or trait `Gone\Status` not found."
     );
-    assert!(extract(&project.0).unwrap().certain_errors.is_empty());
 }
 
 /// The caller can rule out the missing case.

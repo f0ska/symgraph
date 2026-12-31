@@ -1,12 +1,10 @@
-use super::Project;
+use super::{Project, extract, extract_with_wiring};
 use std::fs;
 use symgraph_graph::{ConstructorSlot, ConstructorTarget, Kind, Locator, Relation, Resolution};
-use symgraph_php::extract;
 
 #[test]
 fn messenger_dispatches_use_declared_parameters_and_confirmed_bus_ids() {
     use symgraph_graph::{ConstructorBinding, ConstructorWiring};
-    use symgraph_php::extract_with_wiring;
 
     let source = r#"<?php
 namespace Symfony\Component\Messenger {

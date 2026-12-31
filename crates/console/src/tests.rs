@@ -780,7 +780,7 @@ fn listener_priority_gaps_follow_the_registered_callable_and_declaration() {
         None,
     )
     .unwrap();
-    let graph = Graph::new([evidence]);
+    let graph = Graph::new([&evidence]);
     for (subject, incomplete) in [
         ("Example\\Other::handle", false),
         ("Example\\Handler::handle", true),
@@ -1292,7 +1292,7 @@ fn partial_configured_methods_constrain_reference_gaps() {
                 &mut evidence,
             )
             .unwrap();
-            let graph = Graph::new([evidence]);
+            let graph = Graph::new([&evidence]);
             for (subject, incomplete) in [
                 ("Base::original", true),
                 ("Other::different", class.is_none() && method.is_none()),

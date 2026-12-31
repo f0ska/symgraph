@@ -60,7 +60,7 @@ fn groups_sites_and_filters_direct_invocations_before_limiting() {
     first.call_arguments = vec![Some("record".into()), Some("before".into())];
     let mut second = occurrence(source.clone(), Relation::Calls, 30, other);
     second.call_arguments = vec![Some("Record".into()), Some("after".into()), None];
-    let graph = Graph::new([Evidence {
+    let graph = Graph::new([&Evidence {
         declarations: vec![Declaration {
             identity: method.clone(),
             locator: Some(site(1)),
@@ -183,7 +183,7 @@ fn distinguishes_ambiguous_unknown_and_known_empty_subjects() {
         locator: None,
     })
     .collect();
-    let graph = Graph::new([Evidence {
+    let graph = Graph::new([&Evidence {
         declarations,
         ..Evidence::default()
     }]);
@@ -241,7 +241,7 @@ fn callable_configuration_gaps_are_scoped_by_owner_and_php_target_kind() {
         (Relation::CreatedBy, Kind::Function, false, true),
         (Relation::ConfiguredCall, Kind::Method, true, false),
     ] {
-        let graph = Graph::new([Evidence {
+        let graph = Graph::new([&Evidence {
             declarations: declarations.clone(),
             coverage: vec![Coverage {
                 producer: Producer::Container,
@@ -311,7 +311,7 @@ fn scopes_incomplete_sources_before_sampling() {
         target_kind: None,
         possible_targets: None,
     });
-    let graph = Graph::new([Evidence {
+    let graph = Graph::new([&Evidence {
         declarations,
         coverage: vec![Coverage {
             producer: Producer::EventDispatcher,
@@ -434,7 +434,7 @@ fn inherited_listener_references_keep_the_registered_method() {
         };
         configured.occurrences.push(configured_use);
     }
-    let configured_graph = Graph::new([php(), configured]);
+    let configured_graph = Graph::new([&php(), &configured]);
     for (subject, query) in [
         (&base.name, Query::References),
         (&child.name, Query::References),
@@ -468,8 +468,8 @@ fn inherited_listener_references_keep_the_registered_method() {
     );
 
     for graph in [
-        Graph::new([console(), php()]),
-        Graph::new([php(), console()]),
+        Graph::new([&console(), &php()]),
+        Graph::new([&php(), &console()]),
     ] {
         let references = graph
             .answer(Query::References, &base.name, limit(10), 0, &[])
@@ -527,7 +527,7 @@ fn inherited_listener_references_keep_the_registered_method() {
         assert_eq!((inherited.subject, inherited.total), (&base, 1));
     }
 
-    let unregistered = Graph::new([php()]);
+    let unregistered = Graph::new([&php()]);
     for query in [Query::Callers, Query::References] {
         for subject in [&child.name, r"\\CHILD::Handle"] {
             let answer = unregistered
@@ -615,7 +615,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         .collect(),
         ..Evidence::default()
     };
-    let graph = Graph::new([evidence(
+    let graph = Graph::new([&evidence(
         gap(Relation::Dispatches, &[&later]),
         gap(Relation::ListenedBy, &[&another]),
     )]);
@@ -678,7 +678,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
     unresolved.details.separate_dispatcher = true;
     cross_scope.coverage[0].gaps[0].locator = Some(site(40));
     cross_scope.coverage[0].gaps[0].possible_targets = None;
-    let scoped = Graph::new([cross_scope]);
+    let scoped = Graph::new([&cross_scope]);
     let separate = scoped
         .answer(Query::Origins, &another.name, limit(1), 1, &[])
         .unwrap();
@@ -715,7 +715,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
             gap.locator = Some(site(50));
             input.coverage[0].gaps.push(gap);
         }
-        let graph = Graph::new([input]);
+        let graph = Graph::new([&input]);
         let dependencies = graph
             .answer(Query::Dependencies, &dispatching.name, limit(20), 0, &[])
             .unwrap();
@@ -736,7 +736,7 @@ fn origins_join_exact_events_and_page_dispatches_before_attaching_registrations(
         }
     }
 
-    let graph = Graph::new([evidence(
+    let graph = Graph::new([&evidence(
         gap(Relation::Dispatches, &[&different_case]),
         gap(Relation::ListenedBy, &[&listener]),
     )]);
@@ -873,7 +873,7 @@ fn messenger_joins_inherited_handlers_by_message_hierarchy_and_bus() {
     }
     let mut unknown = edge(&publisher, Relation::DispatchesMessage, 40, &[&job], None);
     unknown.details.dispatch_path = wrapped.details.dispatch_path.clone();
-    let graph = Graph::new([Evidence {
+    let graph = Graph::new([&Evidence {
         messenger_senders: Some(
             [
                 ("unused".to_owned(), Some("override.service".to_owned())),
@@ -1217,7 +1217,7 @@ fn namespace_wildcard_coverage_tracks_nonconcrete_dispatches_by_bus() {
         }
         item
     };
-    let graph = Graph::new([Evidence {
+    let graph = Graph::new([&Evidence {
         message_hierarchies: [
             MessageHierarchy {
                 name: job.name.clone(),

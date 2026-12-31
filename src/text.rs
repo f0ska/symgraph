@@ -5,6 +5,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::application::changed_files_notice;
+
 /// Renders a query answer or an `analyze` report. `offset` is the one of the query.
 pub(crate) fn result(value: &Value, offset: usize) -> String {
     if value.get("findings").is_some() {
@@ -38,6 +40,7 @@ fn answer(answer: &Value, offset: usize) -> String {
         word(&answer["query"]),
         identity(subject),
     ));
+    text.changed_files(answer);
     let end = offset.saturating_add(occurrences.len());
     if occurrences.is_empty() && total > 0 {
         text.line(&format!("--offset {offset} is past the last occurrence"));
@@ -170,6 +173,7 @@ fn template_uses(answer: &Value, offset: usize) -> String {
         counted(total, "place", "places"),
         counted(template_total, "place", "places"),
     ));
+    text.changed_files(answer);
     let shown = places.len().max(templates.len());
     let end = offset.saturating_add(shown);
     let range = |list: &[Value]| match list.len() {
@@ -432,6 +436,14 @@ impl Text {
         }
     }
 
+    /// Appends one line when files changed after the build that the answer comes from.
+    fn changed_files(&mut self, answer: &Value) {
+        let changed = count(&answer["changed_files"]);
+        if changed > 0 {
+            self.line(&changed_files_notice(changed));
+        }
+    }
+
     /// Appends one line for each suggested command, which ends the line unchanged.
     fn hints(&mut self, record: &Value) {
         for suggestion in list(&record["suggestions"]) {
@@ -628,11 +640,11 @@ src/run.php:4: App\\run calls App\\Store::save, App\\DbStore::save (src/DbStore.
         );
         let empty = json!({
             "query": "callers", "subject": subject, "occurrences": [],
-            "unresolved_count": 0, "total": 3, "truncated": false,
+            "unresolved_count": 0, "total": 3, "truncated": false, "changed_files": 2,
         });
         assert_eq!(
             result(&empty, 9),
-            "callers App\\Store::save: 3 total\n--offset 9 is past the last occurrence\n"
+            "callers App\\Store::save: 3 total\n2 files changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n--offset 9 is past the last occurrence\n"
         );
     }
 
@@ -715,10 +727,11 @@ templates/c.twig:1: possible; name=a*.twig; template possibly unused
             "query": "references", "subject": subject, "places": [], "total": 0,
             "groups": {"loading_site": 0, "named": 0, "possible": 0},
             "templates": [], "template_total": 0, "undecided": [], "truncated": false,
+            "changed_files": 1,
         });
         assert_eq!(
             result(&empty, 7),
-            "references template:./templates/a.twig: 0 places, 0 places in project templates\n"
+            "references template:./templates/a.twig: 0 places, 0 places in project templates\n1 file changed after the snapshot, run symgraph rebuild or symgraph analyze to include them\n"
         );
     }
 

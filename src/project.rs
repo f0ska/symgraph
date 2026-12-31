@@ -45,9 +45,10 @@ fn has_other_interpreter(script: &Path) -> bool {
         .any(|name| name.starts_with(b"php"))
 }
 
-pub(crate) fn tree(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD^{tree}"])
+/// Starts the definition of a Git command that finds the repository from `root` alone.
+pub(crate) fn git(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -60,7 +61,13 @@ pub(crate) fn tree(root: &Path) -> Option<String> {
         .env_remove("GIT_REPLACE_REF_BASE")
         .current_dir(root)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+pub(crate) fn tree(root: &Path) -> Option<String> {
+    let output = git(root)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"])
         .output()
         .ok()?;
     let tree = String::from_utf8(output.stdout).ok()?;

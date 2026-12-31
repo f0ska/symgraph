@@ -94,7 +94,7 @@ description: >-
 
 ### How do I find what renders a template?
 
-- Run `symgraph references 'template:<name>'`. It always reads the current files and needs neither `rebuild` nor `--standalone`.
+- Run `symgraph references 'template:<name>'`.
 - `loading_site` → every link of the chain gives the name to Symfony or Twig to load it. It does not prove that the code runs.
 - `named` → the name is written in the code, and its load is not proved. Read where the code passes it.
 - `possible` → a part of the name is unknown, or the place has a `reason` instead of a name. Read the code before claiming a use.
@@ -130,6 +130,7 @@ description: >-
 - Edited PHP, Twig templates, routes, workflows or other Symfony configuration → run `symgraph analyze` before the project's own quality tools.
 - `analyze` reads current files on every run.
 - Next command is `symgraph analyze` → skip `symgraph rebuild`.
+- Queries and hints after `analyze` answer from the data of the report.
 - `analyze` takes no subject and no query options.
 - The route check covers names passed in PHP to the Symfony URL generator, `generateUrl` and `redirectToRoute`.
 - The route check covers names passed in Twig templates to the functions `path` and `url`.
@@ -209,10 +210,14 @@ description: >-
 
 ### Which snapshot should I query?
 
-- Last indexed files suffice → use the default query mode.
-- Readable Git tree and one query needs local edits since indexing → add `--standalone`.
-- Readable Git tree and multiple queries need local edits since indexing → run `symgraph rebuild` to refresh the shared graph.
-- Git tree unavailable → use ordinary queries for automatic standalone execution.
+- `analyze` and `rebuild` read the current files into a snapshot, and later queries answer from it. The first query builds one when none exists.
+- Code edited after that is not in the answers until a commit, after which the next query builds again from the current files.
+- Answers have to include the edits earlier → run `symgraph analyze` or `symgraph rebuild` again.
+- `--standalone` reads the current files for one query and keeps the snapshot.
+- An answer from the snapshot names the number of changed files when Git shows any. Changes in files that Git ignores, such as `vendor`, and in the container are not counted.
+- After 15 minutes without a command the snapshot ends, and the next query builds again.
+- Without a readable Git tree, every query and `analyze` read the current files.
+- Without a usable daemon, `analyze` still reports and leaves no snapshot, and queries need `--standalone`.
 
 ### What does the result establish?
 
@@ -256,6 +261,6 @@ description: >-
 - The total in the first line counts matching occurrences across all pages.
 - `--offset` defaults to 0.
 - `--limit` defaults to 50 occurrences.
-- Keep the graph stable across pages.
+- Keep the snapshot stable across pages.
 - `next page: --offset N` and more matches needed → repeat the query with that option.
-- Graph changed → restart pagination at offset zero.
+- Snapshot changed → restart pagination at offset zero.

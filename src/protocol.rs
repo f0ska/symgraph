@@ -3,6 +3,10 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use symgraph_php::TargetVersion;
+
+use crate::hints::Command;
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Query {
     References,
@@ -22,7 +26,7 @@ impl From<Query> for symgraph_graph::Query {
     }
 }
 
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 pub(crate) const BUILD: &str = env!("SYMGRAPH_BUILD_ID");
 
 #[derive(Serialize, Deserialize)]
@@ -47,7 +51,57 @@ pub(crate) enum Operation {
         argument_filters: Vec<(usize, String)>,
         diagnostics: bool,
     },
+    /// Finds the uses of a Twig template.
+    TemplateUses {
+        /// The text after `template:`.
+        template: String,
+        limit: NonZeroUsize,
+        offset: usize,
+        /// The current command, which a suggested one repeats.
+        command: Command,
+        diagnostics: bool,
+    },
+    Analyze {
+        #[serde(with = "version_text")]
+        target: TargetVersion,
+        /// The current command, which a suggested one repeats.
+        command: Command,
+        diagnostics: bool,
+    },
     Rebuild,
+}
+
+impl Operation {
+    /// The PHP target of the new snapshot that the operation needs. None accepts a snapshot that
+    /// exists, with any target.
+    pub(crate) fn fresh_target(&self) -> Option<TargetVersion> {
+        match self {
+            Self::Analyze { target, .. } => Some(*target),
+            Self::Rebuild => Some(TargetVersion::default()),
+            Self::Query { .. } | Self::TemplateUses { .. } => None,
+        }
+    }
+}
+
+mod version_text {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use symgraph_php::TargetVersion;
+
+    pub(super) fn serialize<S: Serializer>(
+        target: &TargetVersion,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(target)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TargetVersion, D::Error> {
+        let version = String::deserialize(deserializer)?;
+        version
+            .parse()
+            .map_err(|()| D::Error::custom("invalid PHP version"))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

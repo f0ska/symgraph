@@ -1,9 +1,9 @@
-use super::Project;
+use super::{Project, extract};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use symgraph_graph::{Evidence, Locator};
-use symgraph_php::{TargetVersion, extract, extract_for_analysis};
+use symgraph_php::TargetVersion;
 
 /// The code, the source text and the enclosing symbol of every deprecated use.
 fn deprecations<'a>(source: &'a str, evidence: &'a Evidence) -> Vec<(&'a str, &'a str, &'a str)> {
@@ -158,7 +158,7 @@ function unreachable(int $case): void {
         ("8.3".parse().unwrap(), "8.3"),
         ("8.0".parse().unwrap(), "8.0"),
     ] {
-        let evidence = extract_for_analysis(&project.0, target).unwrap();
+        let evidence = symgraph_php::extract(&project.0, &Default::default(), target).unwrap();
         let expected: Vec<_> = expected
             .iter()
             .filter(|(first, ..)| first.is_none_or(|first| first <= since))
@@ -166,7 +166,6 @@ function unreachable(int $case): void {
             .collect();
         assert_eq!(deprecations(source, &evidence), expected, "{target}");
     }
-    assert!(extract(&project.0).unwrap().deprecations.is_empty());
 }
 
 #[test]
@@ -190,7 +189,7 @@ function run(Api $api, mixed $value, int $case): void {
 }
 "#;
     let project = Project::new(source);
-    let evidence = extract_for_analysis(&project.0, TargetVersion::default()).unwrap();
+    let evidence = extract(&project.0).unwrap();
     assert_eq!(
         deprecations(source, &evidence),
         [("deprecated-method", "$api->old()", r"Demo\run")]
@@ -245,10 +244,9 @@ class ApiDouble extends \Demo\Api { public function run(): void { $this->old(); 
     let mode = |path: &str, mode| {
         fs::set_permissions(project.0.join(path), fs::Permissions::from_mode(mode)).unwrap();
     };
-    let target = TargetVersion::default();
 
     manifest("{}");
-    let without = extract_for_analysis(&project.0, target).unwrap();
+    let without = extract(&project.0).unwrap();
     assert!(without.deprecations.is_empty());
     assert_eq!(without.development_files, 0);
 
@@ -257,7 +255,7 @@ class ApiDouble extends \Demo\Api { public function run(): void { $this->old(); 
     );
     mode("tests/Unreadable.php", 0o000);
     mode("tests/closed", 0o000);
-    let with = extract_for_analysis(&project.0, target);
+    let with = extract(&project.0);
     mode("tests/closed", 0o700);
     let with = with.unwrap();
     let uses: Vec<_> = with
@@ -320,8 +318,4 @@ class ApiDouble extends \Demo\Api { public function run(): void { $this->old(); 
         method.receiver.name == r"Demo\Api::rename"
             && method.declaration.name == r"Demo\Naming::rename"
     }));
-
-    let query = extract(&project.0).unwrap();
-    assert_eq!(query.development_files, 0);
-    assert!(query.development_gaps.is_empty());
 }

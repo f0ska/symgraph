@@ -3,21 +3,24 @@ use crate::application::Timings;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
-pub(super) struct Cache<G> {
-    state: Mutex<State<G>>,
+use symgraph_php::TargetVersion;
+
+pub(super) struct Cache<S> {
+    state: Mutex<State<S>>,
     changed: Condvar,
 }
 
-struct State<G> {
-    graph: Option<(String, Arc<G>)>,
+struct State<S> {
+    snapshot: Option<(String, Arc<S>)>,
     readers: usize,
-    groups: VecDeque<Group<G>>,
+    groups: VecDeque<Group<S>>,
 }
 
-struct Group<G> {
+struct Group<S> {
     tree: String,
+    target: TargetVersion,
     started: bool,
-    waiters: Vec<(bool, mpsc::Sender<Access<G>>)>,
+    waiters: Vec<mpsc::Sender<Access<S>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,35 +30,35 @@ pub(super) enum BuildError {
     Source(String),
 }
 
-pub(super) type Access<G> = (Result<(Option<Read<G>>, &'static str), BuildError>, Timings);
+pub(super) type Access<S> = (Result<(Read<S>, &'static str), BuildError>, Timings);
 
-pub(super) struct Read<G> {
-    graph: Option<Arc<G>>,
-    cache: Arc<Cache<G>>,
+pub(super) struct Read<S> {
+    snapshot: Option<Arc<S>>,
+    cache: Arc<Cache<S>>,
 }
 
-impl<G> Read<G> {
-    pub(super) fn graph(&self) -> &G {
-        self.graph.as_deref().unwrap()
+impl<S> Read<S> {
+    pub(super) fn snapshot(&self) -> &S {
+        self.snapshot.as_deref().unwrap()
     }
 }
 
-impl<G> Drop for Read<G> {
+impl<S> Drop for Read<S> {
     fn drop(&mut self) {
-        if self.graph.is_none() {
+        if self.snapshot.is_none() {
             return;
         }
-        drop(self.graph.take());
+        drop(self.snapshot.take());
         self.cache.state.lock().unwrap().readers -= 1;
         self.cache.changed.notify_one();
     }
 }
 
-impl<G> Cache<G> {
+impl<S> Cache<S> {
     pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(State {
-                graph: None,
+                snapshot: None,
                 readers: 0,
                 groups: VecDeque::new(),
             }),
@@ -63,39 +66,42 @@ impl<G> Cache<G> {
         }
     }
 
+    /// Without `fresh`, a cached or pending snapshot of `tree` with any PHP target serves the
+    /// request. Otherwise it needs an extraction for this target that has not started.
     pub(super) fn admit(
         self: &Arc<Self>,
         tree: String,
-        rebuild: bool,
-    ) -> (mpsc::Receiver<Access<G>>, bool) {
+        fresh: Option<TargetVersion>,
+    ) -> (mpsc::Receiver<Access<S>>, bool) {
         let (send, receive) = mpsc::channel();
         let mut state = self.state.lock().unwrap();
         if state.groups.is_empty()
-            && !rebuild
-            && let Some((cached, graph)) = &state.graph
+            && fresh.is_none()
+            && let Some((cached, snapshot)) = &state.snapshot
             && *cached == tree
         {
-            let graph = Arc::clone(graph);
+            let snapshot = Arc::clone(snapshot);
             state.readers += 1;
             let read = Read {
-                graph: Some(graph),
+                snapshot: Some(snapshot),
                 cache: Arc::clone(self),
             };
             drop(state);
-            let _ = send.send((Ok((Some(read), "hit")), Vec::new()));
+            let _ = send.send((Ok((read, "hit")), Vec::new()));
             return (receive, false);
         }
         let start_builder = state.groups.is_empty();
         if let Some(group) = state.groups.back_mut()
             && group.tree == tree
-            && (!rebuild || !group.started)
+            && fresh.is_none_or(|target| !group.started && group.target == target)
         {
-            group.waiters.push((rebuild, send));
+            group.waiters.push(send);
         } else {
             state.groups.push_back(Group {
                 tree,
+                target: fresh.unwrap_or_default(),
                 started: false,
-                waiters: vec![(rebuild, send)],
+                waiters: vec![send],
             });
         }
         (receive, start_builder)
@@ -104,7 +110,7 @@ impl<G> Cache<G> {
     pub(super) fn build_pending(
         self: &Arc<Self>,
         mut tree_at_extraction: impl FnMut() -> Option<String>,
-        mut extract: impl FnMut(&mut Timings) -> Result<G, String>,
+        mut extract: impl FnMut(TargetVersion, &mut Timings) -> Result<S, String>,
     ) {
         loop {
             let mut state = self.state.lock().unwrap();
@@ -115,47 +121,46 @@ impl<G> Cache<G> {
                 .changed
                 .wait_while(state, |state| state.readers != 0)
                 .unwrap();
-            let old_graph = state.graph.take();
+            let old_snapshot = state.snapshot.take();
             drop(state);
-            drop(old_graph);
+            drop(old_snapshot);
             let mut state = self.state.lock().unwrap();
             let group = state.groups.front_mut().unwrap();
             group.started = true;
             let tree = group.tree.clone();
+            let target = group.target;
             drop(state);
 
             let mut timings = Vec::new();
             let result = match tree_at_extraction() {
                 None => Err(BuildError::TreeUnavailable),
                 Some(current) if current != tree => Err(BuildError::TreeChanged),
-                Some(_) => extract(&mut timings)
+                Some(_) => extract(target, &mut timings)
                     .map(Arc::new)
                     .map_err(BuildError::Source),
             };
             let mut state = self.state.lock().unwrap();
             let group = state.groups.pop_front().unwrap();
-            if let Ok(graph) = &result {
-                state.graph = Some((tree, Arc::clone(graph)));
+            if let Ok(snapshot) = &result {
+                state.snapshot = Some((tree, Arc::clone(snapshot)));
             }
-            for (index, (rebuild, send)) in group.waiters.into_iter().enumerate() {
+            for (index, send) in group.waiters.into_iter().enumerate() {
                 let access = result
                     .as_ref()
-                    .map(|graph| {
-                        let read = (!rebuild).then(|| {
-                            state.readers += 1;
-                            Read {
-                                graph: Some(Arc::clone(graph)),
-                                cache: Arc::clone(self),
-                            }
-                        });
+                    .map(|snapshot| {
+                        state.readers += 1;
+                        let read = Read {
+                            snapshot: Some(Arc::clone(snapshot)),
+                            cache: Arc::clone(self),
+                        };
                         let outcome = if index == 0 { "built" } else { "shared" };
                         (read, outcome)
                     })
                     .map_err(Clone::clone);
-                if let Err(mpsc::SendError((Ok((Some(mut read), _)), _))) =
+                if let Err(mpsc::SendError((Ok((mut read, _)), _))) =
                     send.send((access, timings.clone()))
                 {
-                    drop(read.graph.take());
+                    drop(read.snapshot.take());
                     state.readers -= 1;
                 }
             }

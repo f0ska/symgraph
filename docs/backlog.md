@@ -54,7 +54,7 @@ Two defects in those sessions were found by other means. A return type named a c
 
 The [CLI specification](prototype.md) describes the supported queries, checks and coverage limits.
 
-- [x] **Analyze command** — Check current files in one process and report findings, undecided references and unavailable checks.
+- [x] **Analyze command** — Check current files and report findings, undecided references and unavailable checks.
 - [x] **PHP route references** — Report route names passed to the Symfony URL generator and controller helpers that are missing from the loaded routes.
 - [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
@@ -84,7 +84,8 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Command help** — Explain the arguments, options and exit status of every command through `-h` or `--help`, without an application.
 - [x] **Console failures** — Name the exit status or signal of a failed Console command and the arguments that reproduce it, without showing its output.
 - [x] **Text output** — Print answers, reports and diagnostics as text with one record per line and the totals first, and as JSON with `--json`.
-- [x] **CLI and daemon** — Run graph queries and reuse cached graphs through the [daemon](daemon.md).
+- [x] **CLI and daemon** — Run graph queries and reuse cached snapshots through the [daemon](daemon.md).
+- [x] **Queries on the data of analyze** — Build one snapshot for every check and query, leave the one of `analyze` in the daemon, and answer the following queries from it, including `references 'template:<name>'`. Return the memory of the extraction to the system, and say in an answer how many files changed after the build.
 - [x] **PHP source coordinates** — Return one-based source lines alongside project-relative paths and byte ranges.
 - [x] **Symfony query guidance** — Map PHP, service, event and Messenger questions to CLI commands and explain how to read their evidence.
 - [x] **AI agents** — Expose the embedded [SymGraph skill](../skills/symgraph/SKILL.md) through `--skill`.
@@ -122,8 +123,8 @@ In trials on a representative application, agents without SymGraph answered 12 o
 
 ### Performance
 
-- [ ] Measure how much memory the published graph retains separately from temporary PHP analysis allocations.
-- [ ] Compare in-process indexing with a short-lived child process that builds and transfers the graph. Measure indexing time, transfer overhead, combined peak memory and idle daemon memory on the same inputs.
+- [ ] Reduce the [memory of a snapshot](experiment.md#one-snapshot-for-analyze-and-queries). It holds PHP and container occurrences and declarations twice, in the evidence and in the graph.
+- [ ] Compare in-process indexing with a short-lived child process that builds and transfers the snapshot. Measure indexing time, transfer overhead, combined peak memory and idle daemon memory on the same inputs.
 - [ ] Measure concurrent project usage before deciding whether a shared daemon or a memory limit is warranted.
 
 ### Correctness and deprecations

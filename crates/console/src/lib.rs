@@ -16,8 +16,8 @@ use std::{
 
 use serde_json::Value;
 use symgraph_graph::{
-    Coverage, Declaration, Details, Evidence, Gap, Identity, Kind, Locator, Occurrence, Producer,
-    Relation, Resolution, SourceFailure, Target,
+    ConstructorWiring, Coverage, Declaration, Details, Evidence, Gap, Identity, Kind, Locator,
+    Occurrence, Producer, Relation, Resolution, SourceFailure, Target,
 };
 
 pub use routes::{LoadedRoutes, loaded_routes};
@@ -133,27 +133,12 @@ fn exit_failure(status: ExitStatus) -> String {
     format!("Console command failed with exit status {code}{meaning}")
 }
 
-/// Extracts the evidence of [`extract_with_wiring`] and adds the names of Twig templates in the
-/// container.
-pub fn extract_for_analysis(root: &Path, command: &[String]) -> Result<Evidence, SourceFailure> {
-    let (mut evidence, _, [ordinary, hidden]) = read_exports(root, command)?;
-    template_names::read_container(&ordinary, CONTAINER, &mut evidence);
-    template_names::read_container(&hidden, HIDDEN_CONTAINER, &mut evidence);
-    Ok(evidence)
-}
-
-pub fn extract_with_wiring(
+/// Extracts the evidence of the container and of its event dispatchers, with the constructor
+/// wiring that the container defines.
+pub fn extract(
     root: &Path,
     command: &[String],
-) -> Result<(Evidence, symgraph_graph::ConstructorWiring), SourceFailure> {
-    read_exports(root, command).map(|(evidence, wiring, _)| (evidence, wiring))
-}
-
-/// Returns the evidence with the ordinary and the hidden container export.
-fn read_exports(
-    root: &Path,
-    command: &[String],
-) -> Result<(Evidence, symgraph_graph::ConstructorWiring, [Value; 2]), SourceFailure> {
+) -> Result<(Evidence, ConstructorWiring), SourceFailure> {
     let mut evidence = Evidence::default();
     let ordinary = CONTAINER.read(root, command)?;
     let hidden = HIDDEN_CONTAINER.read(root, command)?;
@@ -182,7 +167,9 @@ fn read_exports(
             Some(&dispatcher),
         )?;
     }
-    Ok((evidence, wiring, [ordinary, hidden]))
+    template_names::read_container(&ordinary, CONTAINER, &mut evidence);
+    template_names::read_container(&hidden, HIDDEN_CONTAINER, &mut evidence);
+    Ok((evidence, wiring))
 }
 
 struct Collector<'a> {
@@ -403,7 +390,7 @@ fn read_containers(
     ordinary: &Value,
     hidden: &Value,
     evidence: &mut Evidence,
-) -> Result<(symgraph_graph::ConstructorWiring, BTreeMap<String, String>), SourceFailure> {
+) -> Result<(ConstructorWiring, BTreeMap<String, String>), SourceFailure> {
     let mut ordinary = ContainerRecords::parse(ordinary, CONTAINER)?;
     let mut hidden = ContainerRecords::parse(hidden, HIDDEN_CONTAINER)?;
     ordinary.exclude_duplicates(&hidden.ids(), false);
