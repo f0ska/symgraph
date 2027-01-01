@@ -71,6 +71,14 @@ fn workspace_dependencies_point_inward() {
                 "symgraph-php" => {
                     dependency_name.starts_with("mago-") || dependency_name == "serde_json"
                 }
+                "symgraph-twig" => matches!(
+                    dependency_name,
+                    "serde"
+                        | "serde_json"
+                        | "mago-database"
+                        | "mago-syntax-core"
+                        | "mago-twig-syntax"
+                ),
                 _ => matches!(dependency_name, "serde" | "serde_json"),
             };
             assert!(

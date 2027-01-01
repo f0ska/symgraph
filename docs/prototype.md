@@ -253,18 +253,23 @@ The other fields are ignored, because the export includes the values of Twig glo
 
 SymGraph reads each `*.twig` file under these roots once, even when several roots contain it. Roots and links inside the Composer vendor tree are skipped.
 
-A Twig reference is a call to the function `path` or `url` in template code, including expressions interpolated into strings. Comments, `verbatim` blocks, plain text, string contents, filters, attribute access and macro declarations contain no reference. The reader follows the Twig 3 lexer with the default delimiters.
+Mago 1.74.1 tokenizes project and vendor templates with the default Twig delimiters. SymGraph applies Twig 3 literal-mode boundaries. A complete `verbatim` tag starts literal text, and the first complete `endverbatim` tag closes it. Other tags, including `raw` and `verbatim` with arguments, are read as template code. In string literals and interpolated text, physical CRLF and CR become LF before escapes are interpreted. The same newline rules determine one-based line numbers.
+
+A Twig route reference is a call to the stock function `path` or `url` in template code, including expressions interpolated into strings. Plain text, comments, literal text and literal string contents are skipped. Filters, including the heads of `apply` pipelines, attribute access, macro declarations and calls to visible macros imported with `from` are excluded as route targets. Calls nested in arguments are checked independently.
+
+An imported macro takes effect at subsequent calls using its local name, including an alias, in the current scope or a visible template scope. Blocks and macros have local scopes and an embedded template has its own template scope. Within a `guard` branch, an import binds subsequent calls in its scope. At `else`, imports from the first branch may also be visible. After `endguard`, a call is ambiguous when the name is bound to a macro in only some outcomes. The Twig export does not identify which branch runs.
 
 The name is the `name` argument, positional or named. It is decided only when it is one complete string literal. Twig references use the same loaded names and the same finding as PHP references. These cases are undecided.
 
 | Reason | Case |
 |---|---|
 | `route_name_unknown` | The name is not one complete string literal, or the literal has a control or numeric escape. |
+| `twig_guard_unknown` | A call may target a macro imported in a `guard` branch instead of the stock route function. |
 | `twig_export_unavailable` | The Twig export failed or had an unsupported schema. PHP references still report. The unavailable check `templates` holds the reason. |
 | `twig_root_unavailable` | A root, or a template link under it, is missing or unreadable in the local project. |
 | `twig_root_outside_project` | A root, or a link under it, leads outside the project and the vendor tree. |
 | `twig_file_unreadable` | A template cannot be read. |
-| `twig_syntax_error` | A template has an unclosed tag, comment, string or bracket. None of its references are checked. |
+| `twig_syntax_error` | A template cannot be tokenized, for example because a tag, comment, string, bracket or `verbatim` block is unclosed. The file contributes no route or template name evidence. |
 
 ### Workflow subscriptions
 
@@ -474,6 +479,7 @@ Vendor code contributes no other incomplete name. Generators would otherwise mat
 | Reason | Case |
 |---|---|
 | `template_name_unknown` | A stock call, tag or attribute loads a template, and at least one of its possible names has no text that can name a template. Such a name is incomplete, does not end in `.twig` and has no letter or digit in its known text. Other possible names of the same place can be known. It changes the result of no template, because a string counts where it is written. |
+| `twig_guard_unknown` | A call with a potential template argument may target a macro imported in a `guard` branch. Complete names are ordinary name evidence and can yield a `named` link. Incomplete patterns eligible at the stock site can yield a `possible` link for a whole-name match. |
 | `configuration_import_unread` | A configuration file names a file or pattern that is not read. |
 | `configuration_directory_unreadable`, `configuration_file_unreadable`, `configuration_syntax_error` | A configuration input cannot be read. |
 | `router_export_unavailable` | The router export failed, so the names in route defaults are missing. |
@@ -652,7 +658,7 @@ Use a small controlled Symfony fixture with a manually verified answer key, then
 
 | Check | Passing evidence |
 |---|---|
-| Architectural dependency directions | Automated checks enforce an independent graph core, isolated adapters depending inward on graph contracts, and Mago confined to the PHP adapter. |
+| Architectural dependency directions | Automated checks enforce an independent graph core, isolated adapters depending inward on graph contracts, and direct Mago dependencies confined to the PHP and Twig adapters. The Twig adapter may use only `mago-database`, `mago-syntax-core` and `mago-twig-syntax` from Mago. |
 | Service visibility | The same build includes ordinary and hidden service definitions without duplicate occurrences from overlapping exports. |
 | Two calls to the same method | Both locations appear under `calls` in the usages. A first-class callable expression adds no invocation. |
 | Interface, inherited and union calls | The declared target and possible implementations remain distinguishable. A dynamic selector with insufficient evidence stays unresolved. |

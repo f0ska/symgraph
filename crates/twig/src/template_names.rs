@@ -22,13 +22,19 @@ pub(crate) struct Site {
     pub values: Vec<NameText>,
     /// The expression is the template argument of a stock tag or function.
     pub loading: bool,
+    pub ambiguous: bool,
 }
 
 /// Reads every string outside comments and text, without a list of tags or functions.
-pub(crate) fn sites(tokens: &[Located<'_>]) -> Vec<Site> {
+pub(crate) fn sites<'a>(
+    tokens: &'a [Located<'a>],
+    calls: &'a [Option<calls::Call<'a>>],
+) -> (Vec<Site>, Vec<u32>) {
     let mut reader = Reader {
         tokens,
+        calls,
         sites: Vec::new(),
+        ambiguous_calls: Vec::new(),
     };
     let starts: Vec<_> = (0..tokens.len())
         .filter(|&index| matches!(tokens[index].token, Token::Block | Token::Variable))
@@ -42,12 +48,14 @@ pub(crate) fn sites(tokens: &[Located<'_>]) -> Vec<Site> {
             reader.scan(content);
         }
     }
-    reader.sites
+    (reader.sites, reader.ambiguous_calls)
 }
 
 struct Reader<'a> {
     tokens: &'a [Located<'a>],
+    calls: &'a [Option<calls::Call<'a>>],
     sites: Vec<Site>,
+    ambiguous_calls: Vec<u32>,
 }
 
 /// `a ? b : c`, `a ?: b` or `a ? b`.
@@ -100,14 +108,21 @@ impl<'a> Reader<'a> {
         let keywords: &[&[u8]] = match *tag {
             b"include" | b"embed" => &[b"ignore", b"with", b"only"],
             b"import" => &[b"as"],
-            b"from" => &[b"import"],
+            b"from" => {
+                let source = start..content.end;
+                if let Some(end) = calls::from_import_delimiter(self.tokens, source.clone()) {
+                    self.load(start..end, false);
+                    return self.scan(end..content.end);
+                }
+                return self.scan(source);
+            }
             b"use" => &[b"with"],
             b"extends" => &[],
             b"form_theme" => return self.form_theme(start..content.end),
             _ => return self.scan(start..content.end),
         };
         let end = self.keyword(start..content.end, keywords);
-        self.load(start..end);
+        self.load(start..end, false);
         self.scan(end..content.end);
     }
 
@@ -126,37 +141,42 @@ impl<'a> Reader<'a> {
         if with < content.end {
             self.scan(content.start..with);
             let only = self.keyword(with + 1..content.end, &[b"only"]);
-            return self.load(with + 1..only);
+            return self.load(with + 1..only, false);
         }
         let mut start = self.chain(content.clone());
         self.scan(content.start..start);
         while start < content.end {
             let end = self.chain(start..content.end).max(start + 1);
-            self.load(start..end);
+            self.load(start..end, false);
             start = end;
         }
     }
 
     /// Records the template argument of a stock tag or function.
-    fn load(&mut self, mut range: Range<usize>) {
+    fn load(&mut self, mut range: Range<usize>, ambiguous: bool) {
         while let Some(inner) = self.group(&range, b'(') {
             range = inner;
         }
         if let Some(list) = self.group(&range, b'[') {
             for element in calls::elements(self.tokens, list) {
-                self.load(element);
+                self.load(element, ambiguous);
             }
         } else if !range.is_empty() {
-            self.record(range.clone(), true);
-            self.scan_text(range);
+            self.record(range.clone(), true, ambiguous);
+            if ambiguous {
+                self.scan(range);
+            } else {
+                self.scan_text(range);
+            }
         }
     }
 
-    fn record(&mut self, range: Range<usize>, loading: bool) {
+    fn record(&mut self, range: Range<usize>, loading: bool, ambiguous: bool) {
         self.sites.push(Site {
             line: self.tokens[range.start].line,
             values: self.values(range).into_iter().map(NameText::new).collect(),
             loading,
+            ambiguous,
         });
     }
 
@@ -169,7 +189,7 @@ impl<'a> Reader<'a> {
                 .find(chain.clone(), |index| self.is(index, &Token::Concat))
                 .is_some()
             {
-                self.record(chain.clone(), false);
+                self.record(chain.clone(), false, false);
                 self.scan_text(chain.clone());
                 index = chain.end;
                 continue;
@@ -177,14 +197,14 @@ impl<'a> Reader<'a> {
             index = match self.token(index) {
                 Some(Token::String(_)) => {
                     let text = index..self.format(index).unwrap_or(index + 1);
-                    self.record(text.clone(), false);
+                    self.record(text.clone(), false, false);
                     self.scan_text(text.clone());
                     text.end
                 }
                 Some(Token::Open(bracket)) => {
                     let group = index..calls::close(self.tokens, index) + 1;
                     if *bracket == b'"' {
-                        self.record(group.clone(), false);
+                        self.record(group.clone(), false, false);
                         self.scan_text(group.clone());
                     } else {
                         self.scan(index + 1..group.end - 1);
@@ -199,7 +219,8 @@ impl<'a> Reader<'a> {
 
     /// Reads a call of a function that loads a template and returns its end.
     fn call(&mut self, index: usize) -> Option<usize> {
-        let (position, name): (_, &[u8]) = match calls::function(self.tokens, index)? {
+        let call = self.calls[index]?;
+        let (position, name): (_, &[u8]) = match call.name {
             b"include" | b"include_only" => (0, b"template"),
             b"source" => (0, b"name"),
             b"block" => (1, b"template"),
@@ -208,9 +229,14 @@ impl<'a> Reader<'a> {
         let end = calls::close(self.tokens, index + 1);
         let arguments = calls::elements(self.tokens, index + 2..end);
         let template = calls::argument(self.tokens, &arguments, position, name);
+        if template.is_some() && call.ambiguous {
+            self.ambiguous_calls.push(self.tokens[index].line);
+        }
         for argument in arguments {
             match &template {
-                Some(template) if template.end == argument.end => self.load(template.clone()),
+                Some(template) if template.end == argument.end => {
+                    self.load(template.clone(), call.ambiguous)
+                }
                 _ => self.scan(argument),
             }
         }

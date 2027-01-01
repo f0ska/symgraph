@@ -180,6 +180,20 @@ The entries `template_name_unknown` changed from 41 to 43 in application A, from
 
 On application A, a run took 12.7–13.9 seconds and 1.56–1.60 GB of peak memory, compared with 12.1–12.4 seconds and 1.50 GB before the change. The other applications took 4.3–7.7 seconds.
 
+### Twig lexer migration
+
+The Twig extractor at `c957304` and the candidate extractor backed by the Mago 1.74.1 lexer ran on identical local mirrors of the five applications. The candidate uses Twig 3 literal-mode boundaries and shares Mago tokens between the route and template-name readers. The inventory covered regular `*.twig` files recursively, including `src`, skipping compiled `var/cache` output and symlinks. Each run used the project directory as a loader root and its top-level `vendor/` as a vendor root, without component configuration. This exercises vendor template names with the vendor filtering rules. Route checks and project diagnostics use the project partition.
+
+| Application | Project files and returned templates | Vendor files and returned templates | Route references | Gaps | Template names | Undecided names |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 1,138 | 222 | 998 | 0 | 2,322 | 34 |
+| B | 520 | 198 | 778 | 0 | 1,260 | 15 |
+| C | 66 | 183 | 76 | 0 | 374 | 0 |
+| D | 53 | 150 | 56 | 0 | 359 | 0 |
+| E | 163 | 193 | 123 | 0 | 585 | 1 |
+
+Both returned template counts matched their respective partitions in every application, including templates that supplied no calls. The sorted extractor evidence matched for each application, including project and vendor template paths and names, route references, locators, loading-site status, gaps and undecided names. One project subtree in application C was inaccessible and is outside these counts and the equality result.
+
 ### Uses of one template
 
 On 2026-12-31, the query `references 'template:<name>'` was compared with a text search in the same five applications. The search looked for the file name and the path below the template root in application PHP, Twig, YAML and XML. The table covers all 1,940 templates and counts pairs of a template and a line.

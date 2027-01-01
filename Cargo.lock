@@ -888,6 +888,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mago-twig-syntax"
+version = "1.74.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c8f7c6631721343198cc286600596f6917b93188ec39cfc9e67260a76c79945"
+dependencies = [
+ "mago-allocator",
+ "mago-database",
+ "mago-span",
+ "mago-syntax-core",
+ "memchr",
+ "paste",
+ "strum",
+]
+
+[[package]]
 name = "mago-word"
 version = "1.74.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1549,6 +1564,9 @@ dependencies = [
 name = "symgraph-twig"
 version = "0.3.0"
 dependencies = [
+ "mago-database",
+ "mago-syntax-core",
+ "mago-twig-syntax",
  "symgraph-graph",
 ]
 

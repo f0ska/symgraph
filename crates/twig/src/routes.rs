@@ -6,13 +6,23 @@ use crate::{
 };
 
 /// Returns the line of each call with its route name, or the reason the name is unknown.
-pub(crate) fn references(
-    tokens: &[Located<'_>],
-) -> impl Iterator<Item = (u32, Result<String, &'static str>)> {
-    (0..tokens.len())
-        .filter(|&index| matches!(calls::function(tokens, index), Some(b"path" | b"url")))
-        .map(|index| {
-            let name = route_name(tokens, index + 1).ok_or("route_name_unknown");
+pub(crate) fn references<'a>(
+    tokens: &'a [Located<'a>],
+    calls: &'a [Option<calls::Call<'a>>],
+) -> impl Iterator<Item = (u32, Result<String, &'static str>)> + 'a {
+    calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| {
+            call.filter(|call| matches!(call.name, b"path" | b"url"))
+                .map(|call| (index, call))
+        })
+        .map(|(index, call)| {
+            let name = if call.ambiguous {
+                Err("twig_guard_unknown")
+            } else {
+                route_name(tokens, index + 1).ok_or("route_name_unknown")
+            };
             (tokens[index].line, name)
         })
 }

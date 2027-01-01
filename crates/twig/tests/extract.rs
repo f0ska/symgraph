@@ -63,6 +63,8 @@ fn read(source: &str) -> Result<Vec<Reference>, (&'static str, u32)> {
     };
     if let [gap] = evidence.route_gaps.as_slice() {
         assert!(evidence.route_references.is_empty());
+        assert!(evidence.template_names.is_empty());
+        assert!(evidence.undecided_template_names.is_empty());
         return Err((gap.reason, line(gap.locator.as_ref().unwrap())));
     }
     Ok(evidence
@@ -84,6 +86,7 @@ fn only_calls_in_template_code_are_references() {
         "{{ value|path('filter') }}{{ value | url('filter') }}",
         "{{ routes.path('attribute') }}{{ routes?.url('attribute') }}{{ _self.path('macro') }}",
         "{% macro path(name) %}{% endmacro %}",
+        "{% apply path('filter') %}{% endapply %}",
         "{{ path }}{{ ('group') }}{{ {path: ('group')} }}{{ Path('case') }}{{ my_path('other') }}",
         "{{ 1 # path('inline comment')\n }}",
     ] {
@@ -96,6 +99,14 @@ fn a_name_is_decided_by_one_complete_literal() {
     let known = |line, name: &str| (line, Ok(name.to_owned()));
     let unknown = |line| (line, Err("route_name_unknown"));
     for (source, expected) in [
+        (
+            "{{ path('a\r\nb\rc') }}\r{{ url('after-cr') }}\r\n{{ path('after-crlf') }}",
+            vec![
+                known(1, "a\nb\nc"),
+                known(4, "after-cr"),
+                known(5, "after-crlf"),
+            ],
+        ),
         (
             "{{ path('a') }}\n{{- url ( \"b\", {id: 1} ) -}}\r\n{%~ if path('c') == 'x' ~%}",
             vec![known(1, "a"), known(2, "b"), known(3, "c")],
@@ -126,6 +137,23 @@ fn a_name_is_decided_by_one_complete_literal() {
             "{% verbatim %}{% endverbatim %}{# x\n #}{{ path('a') }}{{ {a: {b: '}}'}} }}{{ path('b') }}",
             vec![known(2, "a"), known(2, "b")],
         ),
+        (
+            "{% apply path('filter', url('nested')) | url('filter') %}{{ path('body') }}{% endapply %}",
+            vec![known(1, "nested"), known(1, "body")],
+        ),
+        (
+            "{% raw %}{{ path('paired') }}{% endraw %}{% raw 'header.twig' %}{{ path('inside') }}{% endraw %}{{ path('after') }}{% verbatim x %}{{ path('argument') }}",
+            vec![
+                known(1, "paired"),
+                known(1, "inside"),
+                known(1, "after"),
+                known(1, "argument"),
+            ],
+        ),
+        (
+            "{%- verbatim ~%}\r{% endverbatim example %}{{ path('hidden') }}\r\n{%~ endverbatim -%}{{ path('visible') }}",
+            vec![known(3, "visible")],
+        ),
         ("{{ path(path('a')) }}", vec![unknown(1), known(1, "a")]),
         (
             "{{ path(\"a#{b}\") }}{{ path('a' ~ b) }}{{ path(a ? 'b' : 'c') }}{{ path(name) }}\n{{ path() }}{{ path(...a) }}{{ path(parameters: {}) }}{{ path('a'|b) }}{{ path('\\x41') }}",
@@ -137,6 +165,87 @@ fn a_name_is_decided_by_one_complete_literal() {
 }
 
 #[test]
+fn from_imports_shadow_stock_calls() {
+    for source in [
+        "{{ path('before') }}{% from 'macros.twig' import link as path, url %}{{ path('macro') }}{{ url('macro') }}",
+        "{{ path('before') }}{% from primary ?? import import link as path %}{{ path('missing') }}",
+        "{{ path('before') }}{% from as import as as path, link as import, import as url %}{{ path('macro') }}{{ url('macro') }}",
+    ] {
+        assert_eq!(read(source), Ok(vec![(1, Ok("before".into()))]), "{source}");
+    }
+}
+
+#[test]
+fn imported_macros_obey_twig_scopes() {
+    for (source, expected) in [
+        (
+            concat!(
+                "{% block content %}{% from 'm.twig' import path %}",
+                "{{ path(url('nested')) }}{% block inner %}{{ path('inner') }}{% endblock %}",
+                "{{ path('local') }}{% endblock %}{{ path('after') }}",
+            ),
+            vec!["nested", "inner", "after"],
+        ),
+        (
+            concat!(
+                "{% from 'm.twig' import path %}",
+                "{% macro render() %}{{ path('global') }}{% from 'm.twig' import url %}{{ url('local') }}{% endmacro %}",
+                "{{ url('after') }}{% embed 'base.twig' %}{{ path('embedded') }}{% endembed %}{{ path('global') }}",
+            ),
+            vec!["after", "embedded"],
+        ),
+        (
+            concat!(
+                "{% block content %}{% from 'm.twig' import path %}",
+                "{% block title path('short-block') %}{{ path('restored') }}{% endblock %}",
+            ),
+            vec!["short-block"],
+        ),
+    ] {
+        assert_eq!(
+            read(source),
+            Ok(expected
+                .into_iter()
+                .map(|name| (1, Ok(name.into())))
+                .collect()),
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn guards_can_change_which_function_a_bare_call_targets() {
+    for guard in ["guard function include", "guard filter invoke"] {
+        let source = format!(
+            "{{% {guard} %}}\n{{% else %}}\n{{% from 'm.twig' import path %}}\n{{{{ path('same-branch') }}}}\n{{% endguard %}}{{{{ path('ambiguous') }}}}{{{{ url('unaffected') }}}}\n{{% from 'm.twig' import path %}}{{{{ path('certain-macro') }}}}"
+        );
+        assert_eq!(
+            read(&source),
+            Ok(vec![
+                (5, Err("twig_guard_unknown")),
+                (5, Ok("unaffected".into())),
+            ]),
+            "{guard}",
+        );
+    }
+    assert_eq!(
+        read(concat!(
+            "{% guard function include %}\n",
+            "{% from 'm.twig' import path %}{{ path('first-branch') }}\n",
+            "{% guard filter invoke %}{{ path('nested') }}{% endguard %}\n",
+            "{% else %}{{ path('ambiguous') }}\n",
+            "{% for x in xs %}{% else %}{% endfor %}{{ path('still-ambiguous') }}\n",
+            "{% from 'n.twig' import path %}{{ path('second-branch') }}\n",
+            "{% endguard %}{{ path('both-branches') }}",
+        )),
+        Ok(vec![
+            (4, Err("twig_guard_unknown")),
+            (5, Err("twig_guard_unknown"))
+        ]),
+    );
+}
+
+#[test]
 fn an_unfinished_template_is_one_gap() {
     for source in [
         "{{ path('a') }}\n{{ path('b'",
@@ -145,6 +254,7 @@ fn an_unfinished_template_is_one_gap() {
         "{{ path('a') }}\n{{ \"#{path('b')\" }}",
         "{{ path('a') }}\n{# {{ path('b') }}",
         "{{ path('a') }}\n{% verbatim %}{{ path('b') }}",
+        "{{ path('a') }}{{ include('a.twig') }}{{ include(dynamic) }}\r{% verbatim %}{% endverbatim example %}{{ path('b') }}",
     ] {
         assert_eq!(read(source), Err(("twig_syntax_error", 2)), "{source}");
     }
@@ -302,6 +412,41 @@ fn every_string_in_template_code_can_name_a_template() {
             &[],
             false,
         ),
+        (
+            "{% raw 'header.twig' %}{{ include('inside.twig') }}{% endraw %}{{ include('after.twig') }}",
+            &["!after.twig", "!inside.twig", "header.twig"],
+            false,
+        ),
+        (
+            "{% raw %}{{ include('paired.twig') }}{% endraw %}{% verbatim 'argument.twig' %}{{ include('visible.twig') }}",
+            &["!paired.twig", "!visible.twig", "argument.twig"],
+            false,
+        ),
+        (
+            "{% verbatim %}{% endverbatim example %}{{ include('hidden.twig') }}{% endverbatim %}{{ include('visible.twig') }}",
+            &["!visible.twig"],
+            false,
+        ),
+        (
+            "{% apply include('filter.twig', source('nested.twig')) %}{% include 'body.twig' %}{% endapply %}",
+            &["!body.twig", "!nested.twig", "filter.twig"],
+            false,
+        ),
+        (
+            "{% from 'macros.twig' import render as include %}{{ include('macro.twig', source('nested.twig')) }}",
+            &["!macros.twig", "!nested.twig", "macro.twig"],
+            false,
+        ),
+        (
+            "{% from 'dir/' ~ import ~ '.twig' import render as include %}{{ include('ordinary.twig') }}",
+            &["!dir/?.twig", "ordinary.twig"],
+            false,
+        ),
+        (
+            "{{ include(\"a\r\n#{'b\rc'}.twig\") }}",
+            &["!a\nb\nc.twig"],
+            false,
+        ),
         // Composed names.
         (
             "{{ include('a/' ~ x.y|lower ~ '/' ~ 1 ~ '.twig') }}{% set z = \"b/#{x ~ 'c'}.twig\" %}",
@@ -362,6 +507,53 @@ fn every_string_in_template_code_can_name_a_template() {
             assert_eq!(entry.source.as_ref().unwrap().name, "templates/a.html.twig");
         }
     }
+}
+
+#[test]
+fn ambiguous_template_calls_keep_names_and_possible_patterns() {
+    let project = Directory::new();
+    project.write(
+        "templates/a.html.twig",
+        concat!(
+            "{% guard filter invoke %}\n",
+            "{% from 'm.twig' import load as include %}{{ include('first.twig') }}\n",
+            "{% else %}{{ include('ambiguous.twig') }}\n",
+            "{% from 'n.twig' import load as include %}{{ include('second.twig') }}\n",
+            "{% endguard %}{{ include('both.twig') }}\n",
+            "{% guard function path %}{% else %}{% from 'm.twig' import source %}{% endguard %}\n",
+            "{{ source('receipt-' ~ id) }}\n",
+            "{{ source('no-extension') }}",
+        ),
+    );
+    let evidence = extract(&project.0, &["templates"]);
+    assert!(evidence.route_gaps.is_empty());
+    assert_eq!(
+        names(&evidence),
+        [
+            "!m.twig",
+            "!m.twig",
+            "!n.twig",
+            "!receipt-?",
+            "ambiguous.twig",
+            "both.twig",
+            "first.twig",
+            "no-extension",
+            "second.twig"
+        ],
+    );
+    let diagnostics: Vec<_> = evidence
+        .undecided_template_names
+        .iter()
+        .map(|entry| (entry.reason, place(entry.locator.as_ref().unwrap()).1))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            ("twig_guard_unknown", 3),
+            ("twig_guard_unknown", 7),
+            ("twig_guard_unknown", 8)
+        ]
+    );
 }
 
 #[test]
@@ -814,5 +1006,73 @@ fn configuration_is_read_with_the_files_that_it_names() {
             ("configuration_syntax_error", ("config/broken.xml", 2)),
             ("configuration_syntax_error", ("config/broken.yaml", 2)),
         ]
+    );
+}
+
+#[test]
+fn del_in_twig_identifiers_preserves_file_evidence() {
+    let project = Directory::new();
+    let source = concat!(
+        "{% set \x7fstart = 1 %}\n",
+        "{% set end\x7f = 2 %}{{ path('route\x7f') }}\n",
+        "{{ include(\"dir/\x7f#{end\x7f}.twig\") }}{{ include('literal\x7f.twig') }}",
+    );
+    project.write("templates/a.html.twig", source);
+    let evidence = extract(&project.0, &["templates"]);
+    assert!(evidence.route_gaps.is_empty(), "{:?}", evidence.route_gaps);
+    assert_eq!(names(&evidence), ["!dir/\x7f?.twig", "!literal\x7f.twig"]);
+    assert_eq!(read(source), Ok(vec![(2, Ok("route\x7f".into()))]));
+}
+
+#[test]
+fn mago_del_identifier_behavior_matches_the_input_correction() {
+    use mago_database::file::FileId;
+    use mago_syntax_core::input::Input;
+    use mago_twig_syntax::{error::SyntaxError, lexer::TwigLexer, settings::LexerSettings};
+
+    for source in [b"{{ \x7fstart }}".as_slice(), b"{{ end\x7f }}"] {
+        let mut lexer = TwigLexer::new(Input::new(FileId::zero(), source), LexerSettings);
+        let result = std::iter::from_fn(|| lexer.advance()).collect::<Result<Vec<_>, _>>();
+        assert!(
+            matches!(result, Err(SyntaxError::UnexpectedCharacter(_, 0x7f, _))),
+            "Reassess the DEL identifier correction for {source:?} against the extraction expectations",
+        );
+    }
+}
+
+#[test]
+fn mago_literal_mode_matches_the_assumptions_of_the_delimiter_corrections() {
+    use mago_database::file::FileId;
+    use mago_syntax_core::input::Input;
+    use mago_twig_syntax::{
+        error::SyntaxError, lexer::TwigLexer, settings::LexerSettings, token::TwigTokenKind,
+    };
+
+    let lex = |source: &'static [u8]| {
+        let mut lexer = TwigLexer::new(Input::new(FileId::zero(), source), LexerSettings);
+        std::iter::from_fn(|| lexer.advance().map(|token| token.map(|token| token.kind)))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    assert!(
+        lex(b"{% raw %}{{ path('hidden') }}{% endraw %}")
+            .unwrap()
+            .contains(&TwigTokenKind::VerbatimText),
+        "Reassess the raw opener correction against the extraction expectations",
+    );
+    for source in [b"{% raw 'arg' %}".as_slice(), b"{% verbatim arg %}"] {
+        assert!(
+            matches!(
+                lex(source),
+                Err(SyntaxError::UnclosedTag(_, "verbatim tag", _))
+            ),
+            "Reassess the correction for literal openers with arguments against the extraction expectations",
+        );
+    }
+    assert!(
+        matches!(
+            lex(b"{% verbatim %}{% endverbatim extra %}{{ x }}{% endverbatim %}"),
+            Err(SyntaxError::UnclosedTag(_, "verbatim tag", _))
+        ),
+        "Reassess the endverbatim closer correction against the extraction expectations",
     );
 }

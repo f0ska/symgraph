@@ -57,6 +57,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Analyze command** — Check current files and report findings, undecided references and unavailable checks.
 - [x] **PHP route references** — Report route names passed to the Symfony URL generator and controller helpers that are missing from the loaded routes.
 - [x] **Twig route references** — Report route names passed to the Twig functions `path` and `url` that are missing from the loaded routes.
+- [x] **Twig lexing with Mago** — Tokenize templates with Mago 1.74.1. Exclude `apply` filter heads and visible imported macros from stock calls, keep ambiguous guarded imports undecided and normalize CRLF and CR in string text. Recheck Twig literal-mode corrections on Mago upgrades. The [extractor comparison](experiment.md#twig-lexer-migration) covers the observable templates in all five applications.
 - [x] **Workflow subscriptions** — Report application listeners for workflows, places or transitions that are not configured, on the default and additional dispatchers.
 - [x] **Event classes** — Report application listeners whose application event class is never constructed, as `possible` findings.
 - [x] **PHP deprecations** — Report deprecated symbols, functions and syntax in application PHP and Composer `autoload-dev` paths at the newest PHP version that Mago knows or at a chosen one, using Mago’s analyzer and linter rules.

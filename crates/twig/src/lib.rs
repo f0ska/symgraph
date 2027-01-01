@@ -68,17 +68,18 @@ pub fn extract(
         };
         match lexer::tokenize(&source) {
             Ok(tokens) => {
+                let calls = calls::classify(&tokens);
                 evidence
                     .route_references
-                    .extend(
-                        routes::references(&tokens).map(|(line, name)| RouteReference {
+                    .extend(routes::references(&tokens, &calls).map(|(line, name)| {
+                        RouteReference {
                             name,
                             source: Identity::new(Kind::File, path.clone()),
                             locator: locator(line),
                             routers: [RouterSource::Service("router".to_owned())].into(),
-                        }),
-                    );
-                add_names(&tokens, &path, false, &mut evidence);
+                        }
+                    }));
+                add_names(&tokens, &calls, &path, false, &mut evidence);
             }
             Err(line) => evidence
                 .route_gaps
@@ -98,7 +99,13 @@ pub fn extract(
         if let Ok(source) = fs::read(file)
             && let Ok(tokens) = lexer::tokenize(&source)
         {
-            add_names(&tokens, &path, true, &mut evidence);
+            add_names(
+                &tokens,
+                &calls::classify(&tokens),
+                &path,
+                true,
+                &mut evidence,
+            );
         }
     }
     evidence
@@ -115,8 +122,27 @@ fn is_component(name: &str, directory: &str) -> bool {
 }
 
 /// Records what the code of one template can name.
-fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: &mut Evidence) {
-    for site in template_names::sites(tokens) {
+fn add_names(
+    tokens: &[lexer::Located<'_>],
+    calls: &[Option<calls::Call<'_>>],
+    path: &str,
+    vendor: bool,
+    evidence: &mut Evidence,
+) {
+    let (sites, ambiguous_calls) = template_names::sites(tokens, calls);
+    if !vendor {
+        for line in ambiguous_calls {
+            evidence.undecided_template_names.insert(Undecided {
+                reason: "twig_guard_unknown",
+                locator: Some(Locator::Twig {
+                    path: path.to_owned(),
+                    line,
+                }),
+                source: Some(Identity::new(Kind::File, path)),
+            });
+        }
+    }
+    for site in sites {
         let locator = Locator::Twig {
             path: path.to_owned(),
             line: site.line,
@@ -131,15 +157,15 @@ fn add_names(tokens: &[lexer::Located<'_>], path: &str, vendor: bool, evidence: 
             is_undecided |= !usable;
             if usable {
                 evidence.template_names.insert(TemplateName {
+                    loading_site: site.loading && (!site.ambiguous || text.complete().is_none()),
                     text,
                     locator: locator.clone(),
-                    loading_site: site.loading,
                     exact: vendor,
                     origin: NameOrigin::Place,
                 });
             }
         }
-        if site.loading && is_undecided && !vendor {
+        if site.loading && !site.ambiguous && is_undecided && !vendor {
             evidence.undecided_template_names.insert(Undecided {
                 reason: "template_name_unknown",
                 locator: Some(locator),

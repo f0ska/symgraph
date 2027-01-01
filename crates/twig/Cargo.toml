@@ -6,3 +6,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 symgraph-graph = { path = "../graph" }
+mago-database = "=1.74.1"
+mago-syntax-core = "=1.74.1"
+mago-twig-syntax = "=1.74.1"

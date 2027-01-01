@@ -166,7 +166,8 @@ pub struct ComponentTemplates {
 pub struct TemplateName {
     pub text: NameText,
     pub locator: Locator,
-    /// The name is the template argument of a stock Symfony or Twig call or attribute.
+    /// Complete names are template arguments of stock Symfony or Twig calls or attributes.
+    /// Incomplete names may also come from potential loading sites and match the whole name.
     pub loading_site: bool,
     /// A complete text names only the template with exactly this name, never one that merely
     /// ends with it. Set for vendor code, YAML, XML and Console exports.
