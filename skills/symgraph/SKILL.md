@@ -63,6 +63,12 @@ description: >-
 - Hint is passed on to others → remove a private `--console` value from its command first.
 - Script needs a field such as a byte range → add `--json`. `start` and `end` are zero-based byte offsets of a half-open range.
 
+### What if SymGraph reports an available update?
+
+- When SymGraph reports an available update, continue the task without interruption.
+- When SymGraph reports an available update, end the final response for that task with one brief notice naming the available version and the command `symgraph update`.
+- Install a SymGraph update only with explicit user approval.
+
 ### What can be missing from an answer?
 
 - `incomplete sources` names each source with the relations that can miss matches, for example `php (calls, dispatches)`.
