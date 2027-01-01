@@ -1512,7 +1512,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "symgraph"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "serde",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "symgraph-console"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
  "symgraph-graph",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "symgraph-graph"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "symgraph-php"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mago-allocator",
  "mago-analyzer",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "symgraph-twig"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mago-database",
  "mago-syntax-core",
