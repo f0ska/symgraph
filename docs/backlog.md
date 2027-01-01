@@ -12,8 +12,20 @@ No known defect is open.
 
 ### Add new features
 
-1. [ ] **New findings since a commit** — Report which findings a change introduced. Agents now compare finding locations with the list of changed files, and one application repeats 90 old findings in every run. That filter is unsafe, because a changed method signature breaks a call in an unchanged file. Compare the findings of two states instead.
-2. [ ] **Saved project options** — Keep the Console command of a project, so that each session does not have to find it again. A command read from a repository would run on the user's machine, so decide first where a trusted value may be stored.
+1. [ ] **Analysis history and comparison** — Automatically save each report that `symgraph analyze` produces. One application repeats 90 old findings on every run. Filtering by changed files misses a call in an unchanged file when a method signature changes. Compare saved reports without preparing a baseline, checking out a commit, rebuilding the Symfony cache or repeating the analysis.
+   - Keep the full structured report without the graph in a private per-user directory such as `/tmp/symgraph-history-<uid>/<project-hash>/<id>.json`. Hash the canonical project path to separate worktrees. Keep runs with different effective Console commands separate within each worktree.
+   - Keep a bounded history across daemon restarts, initially around 50 runs per project. Clearing temporary storage may erase it.
+   - Record the run ID, time, worktree, branch, commit and local change status when available, PHP target and SymGraph version. Give concurrent runs distinct IDs and return the ID with each saved analysis.
+   - Show the canonical project path in the heading. List runs newest first with the ID, time, branch at the time of analysis and counts by finding level in each row. Keep the commit in the metadata.
+   - Let users read a saved report or compare any two runs in text or JSON. Default the comparison to the latest two runs for the current selection so agents need no IDs in the usual case.
+   - Show new and disappeared findings and count unchanged ones. Match findings across line shifts. Flag changes in check coverage so a check becoming unavailable cannot make its findings look fixed.
+   - Possible commands are `symgraph history` to list runs, `symgraph history 4` to read one, `symgraph history --diff` to compare the latest two and `symgraph history 5 3` to show changes from run 3 to run 5.
+2. [ ] **Saved project options** — Let users save a project's Symfony Console command so each session can reuse it.
+   - Save only an explicit `--console` value when the user passes `--save-config` and the command succeeds.
+   - Store it in `~/.config/symgraph/<project-hash>.json` with permissions `0600`. Hash the canonical path of the selected project, as for analysis history, so worktrees never inherit each other's settings.
+   - An explicit `--console` overrides the saved command. Use `--no-config` to ignore saved settings for one run. Fall back to `php bin/console` when neither supplies a command.
+   - Keep `--php-version` local to each invocation. Default to the newest PHP version Mago supports so deprecations in upcoming versions stay visible.
+   - Remind agents in the SymGraph skill to check that Console reads the same working tree as the local analysis. A shared container may still use the main checkout.
 3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
 4. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
