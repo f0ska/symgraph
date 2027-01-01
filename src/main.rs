@@ -17,6 +17,7 @@ mod daemon;
 mod help;
 mod hints;
 mod project;
+mod project_config;
 mod protocol;
 mod runtime;
 mod text;
@@ -49,7 +50,9 @@ enum Command {
 struct Invocation {
     command: Command,
     project: PathBuf,
-    console: Vec<String>,
+    console: Option<Vec<String>>,
+    save_console: Option<String>,
+    no_config: bool,
     presentation: Presentation,
 }
 
@@ -77,6 +80,8 @@ fn arguments(
     let mut project = None;
     let mut console = None;
     let mut php_version = None;
+    let mut save_config = false;
+    let mut no_config = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let (option, inline) = arg.split_once('=').unwrap_or((&arg, ""));
@@ -164,6 +169,16 @@ fn arguments(
                 return Err("duplicate --json");
             }
             json = true;
+        } else if arg == "--save-config" {
+            if save_config {
+                return Err("duplicate --save-config");
+            }
+            save_config = true;
+        } else if arg == "--no-config" {
+            if no_config {
+                return Err("duplicate --no-config");
+            }
+            no_config = true;
         } else if arg == "--standalone" {
             if standalone {
                 return Err("duplicate --standalone");
@@ -185,14 +200,17 @@ fn arguments(
         project: project.clone(),
         console: console.clone(),
         standalone,
+        no_config,
     };
     let project = PathBuf::from(project.as_deref().unwrap_or("."));
-    let console = match console {
-        Some(value) => shlex::split(&value)
-            .filter(|words| words.first().is_some_and(|word| !word.is_empty()))
-            .ok_or("invalid --console command")?,
-        None => DEFAULT_CONSOLE.map(str::to_owned).into(),
-    };
+    if save_config && console.is_none() {
+        return Err("--save-config requires explicit --console");
+    }
+    let parsed_console = console
+        .as_deref()
+        .map(|value| project::parse_console(value).ok_or("invalid --console command"))
+        .transpose()?;
+    let save_console = console.filter(|_| save_config);
     let target = php_version
         .as_deref()
         .map(str::parse::<TargetVersion>)
@@ -230,7 +248,9 @@ fn arguments(
         return Ok(Invocation {
             command,
             project,
-            console,
+            console: parsed_console,
+            save_console,
+            no_config,
             presentation,
         });
     }
@@ -294,7 +314,9 @@ fn arguments(
             standalone,
         },
         project,
-        console,
+        console: parsed_console,
+        save_console,
+        no_config,
         presentation,
     })
 }
@@ -377,74 +399,100 @@ fn run(start: Instant) -> Result<(), String> {
         command,
         project,
         console,
+        save_console,
+        no_config,
         presentation,
     } = arguments(program, args)?;
     let diagnostics = presentation.diagnostics;
     #[cfg(feature = "self-update")]
     update::on_launch();
-    let result = (|| {
+    let result = (|| -> Result<_, String> {
         let root = project
             .canonicalize()
             .map_err(|_| "application root unavailable")?;
         if !root.is_dir() {
             return Err("application root unavailable".into());
         }
+        let console = match console {
+            Some(explicit) => explicit,
+            None => {
+                let saved = if no_config {
+                    None
+                } else {
+                    project_config::load(&root)?
+                };
+                saved.unwrap_or_else(|| DEFAULT_CONSOLE.map(str::to_owned).into())
+            }
+        };
         let console = project::console_command(&root, console);
         let selection = Selection { root, console };
-        match command {
-            Command::Run {
-                operation,
-                standalone: true,
-            } => run_standalone(&selection, &operation, presentation, None),
-            Command::Run {
-                mut operation,
-                standalone: false,
-            } => {
-                let reason = match client::execute(&selection, operation.clone())? {
-                    client::Execution::Daemon(response, reason)
-                        if !matches!(response.output, Output::TreeUnavailable) =>
-                    {
-                        return present(
-                            response.output,
-                            response.timings,
-                            presentation,
-                            "daemon",
-                            response.cache.as_deref(),
-                            reason,
-                        );
-                    }
-                    client::Execution::DaemonUnavailable => {
-                        // The suggested queries cannot use a daemon either.
-                        if let Operation::Analyze { command, .. } = &mut operation {
-                            command.standalone = true;
-                        }
-                        "daemon_unavailable"
-                    }
-                    _ if matches!(operation, Operation::Rebuild) => {
-                        return Err("committed Git tree unavailable".into());
-                    }
-                    _ => "git_tree_unavailable",
-                };
-                run_standalone(&selection, &operation, presentation, Some(reason))
-            }
-            Command::Stop => {
-                let status = client::stop(&selection)?;
-                if diagnostics {
-                    print_diagnostics(
-                        json!({ "execution_mode": "daemon", "daemon_status": status }),
-                        presentation,
-                        None,
-                        None,
-                    );
-                }
-                Ok(())
-            }
-        }
+        execute(command, &selection, presentation)?;
+        Ok(selection.root)
     })();
     if diagnostics {
         timing("total", start.elapsed());
     }
-    result
+    let root = result?;
+    if let Some(value) = save_console {
+        project_config::save(&root, &value)?;
+    }
+    Ok(())
+}
+
+fn execute(
+    command: Command,
+    selection: &Selection,
+    presentation: Presentation,
+) -> Result<(), String> {
+    match command {
+        Command::Run {
+            operation,
+            standalone: true,
+        } => run_standalone(selection, &operation, presentation, None),
+        Command::Run {
+            mut operation,
+            standalone: false,
+        } => {
+            let reason = match client::execute(selection, operation.clone())? {
+                client::Execution::Daemon(response, reason)
+                    if !matches!(response.output, Output::TreeUnavailable) =>
+                {
+                    return present(
+                        response.output,
+                        response.timings,
+                        presentation,
+                        "daemon",
+                        response.cache.as_deref(),
+                        reason,
+                    );
+                }
+                client::Execution::DaemonUnavailable => {
+                    // The suggested queries cannot use a daemon either.
+                    if let Operation::Analyze { command, .. } = &mut operation {
+                        command.standalone = true;
+                    }
+                    "daemon_unavailable"
+                }
+                _ if matches!(operation, Operation::Rebuild) => {
+                    return Err("committed Git tree unavailable".into());
+                }
+                _ => "git_tree_unavailable",
+            };
+            run_standalone(selection, &operation, presentation, Some(reason))
+        }
+        Command::Stop => {
+            let status = client::stop(selection)?;
+            if presentation.diagnostics {
+                print_diagnostics(
+                    json!({ "execution_mode": "daemon", "daemon_status": status }),
+                    presentation,
+                    None,
+                    None,
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Runs `operation` in this process on a snapshot of its own.

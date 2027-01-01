@@ -41,10 +41,15 @@ description: >-
 ### How do I select the application?
 
 - Run the command in the Symfony application directory, or pass it with `--project DIR`. It can be the Git repository root or a subdirectory.
-- The default Console command is `php bin/console`. It has to run in the dev environment.
+- An explicit `--console` overrides the command saved for the selected worktree.
+- Use `--no-config` to skip saved settings for one run.
+- SymGraph uses `php bin/console` when neither an explicit command nor an applicable saved command supplies the selection.
+- Console runs in the dev environment.
 - Another Console → pass a trusted script path or command prefix to `--console` as one argument, for example `--console 'docker exec container php /app/bin/console'` or `--console "'bin/custom console'"`.
+- Verify that Console reads the selected working tree, including when a shared container may still use the main checkout.
 - The PHP files and the Composer dependencies are read from the local directory.
-- Use the same `--project` and `--console` for every query, `analyze`, `rebuild` and `daemon stop`.
+- Add `--save-config` with an explicit trusted `--console` to save it after the command succeeds.
+- Use the same effective project and Console selection for queries, `analyze`, `rebuild` and `daemon stop`.
 
 ### How do I read the output?
 
@@ -60,6 +65,7 @@ description: >-
 - `[unresolved]` → read the site for a target that the graph could not identify.
 - `[other targets possible]` → the named target is resolved, and the same call can reach others. `symgraph dependencies` on the source shows them.
 - Line that starts with `hint:` → run the command at its end as it stands to go one step further. The chain ends when a subject repeats.
+- Before replaying a hint that depends on saved settings, verify that those settings still select the same Console command.
 - Hint is passed on to others → remove a private `--console` value from its command first.
 - Script needs a field such as a byte range → add `--json`. `start` and `end` are zero-based byte offsets of a half-open range.
 
@@ -119,13 +125,12 @@ description: >-
 ### When do I run the checks?
 
 - Edited PHP, Twig templates, routes, workflows or other Symfony configuration → run `symgraph analyze` before the project's own quality tools. It reads the current files.
-- Queries and hints after `analyze` answer from the data of the report.
 - The entity nullability check reads Doctrine attributes, and no XML, PHP or annotation mappings.
 - The certain error check covers four shapes in application PHP: a constant of a missing class, a missing argument, a literal `null` argument and a method call on null.
 - The template check counts a template that only the `autoload-dev` paths name as used.
 - The deprecation check covers the `autoload-dev` paths too. The other checks skip them.
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
-- Another target PHP version → add `--php-version X.Y`.
+- Another target PHP version → add `--php-version X.Y` for this analysis and its snapshot.
 - Other PHP type errors, missing templates and other Twig errors → use the project's own tools.
 
 ### How do I act on an analyze report?
@@ -180,7 +185,9 @@ description: >-
 
 ### Which snapshot should I query?
 
-- `analyze` and `rebuild` read the current files into a snapshot, and later queries answer from it. The first query builds one when none exists.
+- `analyze` and `rebuild` read the current files into a snapshot.
+- Later daemon-backed queries can reuse the snapshot while the effective project and Console selection stays the same.
+- The first daemon-backed query builds a snapshot when none exists for its selection.
 - Code edited after that is not in the answers until a commit, after which the next query builds again from the current files.
 - Answers have to include the edits earlier → run `symgraph analyze` or `symgraph rebuild` again.
 - A new snapshot between two pages can change the list, so the pages start again at offset 0.

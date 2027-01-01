@@ -10,6 +10,11 @@ pub(crate) struct Selection {
     pub(crate) console: Vec<String>,
 }
 
+pub(crate) fn parse_console(value: &str) -> Option<Vec<String>> {
+    shlex::split(value)
+        .filter(|words| words.first().is_some_and(|word| !word.is_empty()) && !value.contains('\0'))
+}
+
 /// Runs a lone script path with PHP unless its shebang line names another interpreter.
 pub(crate) fn console_command(root: &Path, mut words: Vec<String>) -> Vec<String> {
     if let [script] = words.as_slice()

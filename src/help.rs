@@ -6,7 +6,9 @@ Select the local Symfony application directory and its trusted Console command.
 "#;
 
 const SELECTION: &str = r#"  --project DIR   Symfony application directory (default current directory)
-  --console CMD   Quoted script path or command prefix (default "php bin/console")
+  --console CMD   Override the saved script path or command prefix (default "php bin/console")
+  --no-config     Ignore the saved Console command for this invocation
+  --save-config   Save the explicit --console value after success
 "#;
 
 const COMMANDS: &str = r#"
@@ -87,8 +89,8 @@ const CHECK_DETAILS: &str = r#"  The route check covers PHP calls and the path a
   A confirmed finding names something absent from the dev exports or throws whenever it runs.
   A possible finding needs a search before you act on it.
   A deprecated finding works now and must change in a later PHP migration.
-  The exit status is zero whenever a report is produced, with or without findings,
-  and nonzero when no report is produced.
+  The exit status is zero on success, with or without findings. A failed save can
+  cause a nonzero status after the report is produced.
 "#;
 
 const CLOSING: &str = r#"
@@ -195,7 +197,8 @@ With --check it is zero when GitHub answers, also when a newer release exists.
 const OPTIONS: &str = "\nOptions\n";
 
 const EXIT_STATUS: &str = r#"
-The exit status is zero when an answer is produced, even an empty one, and nonzero on an error.
+The exit status is zero on success, including for an empty answer. An unsuccessful save can
+fail the command after the answer is produced.
 "#;
 
 const CONTROL_EXIT_STATUS: &str = r#"

@@ -13,6 +13,7 @@ pub(crate) struct Command {
     pub(crate) project: Option<String>,
     pub(crate) console: Option<String>,
     pub(crate) standalone: bool,
+    pub(crate) no_config: bool,
 }
 
 /// A suggestion as the output shows it.
@@ -43,6 +44,9 @@ impl Command {
         let mut words = vec![self.program.clone(), "usages".into(), subject];
         if self.standalone {
             words.push("--standalone".into());
+        }
+        if self.no_config {
+            words.push("--no-config".into());
         }
         for (option, value) in [("--project", &self.project), ("--console", &self.console)] {
             let Some(value) = value else { continue };
@@ -83,6 +87,7 @@ mod tests {
                 project: Some("--odd".into()),
                 console: Some("ssh host 'php bin/console'".into()),
                 standalone,
+                no_config: standalone,
             };
             let suggestion = Suggestion {
                 check: None,
@@ -111,6 +116,7 @@ mod tests {
                 "usages",
                 r"App\Mail::send",
                 "--standalone",
+                "--no-config",
                 "--project=--odd",
                 "--console",
                 "ssh host 'php bin/console'",

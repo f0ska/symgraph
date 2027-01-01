@@ -20,19 +20,13 @@ No known defect is open.
    - Let users read a saved report or compare any two runs in text or JSON. Default the comparison to the latest two runs for the current selection so agents need no IDs in the usual case.
    - Show new and disappeared findings and count unchanged ones. Match findings across line shifts. Flag changes in check coverage so a check becoming unavailable cannot make its findings look fixed.
    - Possible commands are `symgraph history` to list runs, `symgraph history 4` to read one, `symgraph history --diff` to compare the latest two and `symgraph history 5 3` to show changes from run 3 to run 5.
-2. [ ] **Saved project options** — Let users save a project's Symfony Console command so each session can reuse it.
-   - Save only an explicit `--console` value when the user passes `--save-config` and the command succeeds.
-   - Store it in `~/.config/symgraph/<project-hash>.json` with permissions `0600`. Hash the canonical path of the selected project, as for analysis history, so worktrees never inherit each other's settings.
-   - An explicit `--console` overrides the saved command. Use `--no-config` to ignore saved settings for one run. Fall back to `php bin/console` when neither supplies a command.
-   - Keep `--php-version` local to each invocation. Default to the newest PHP version Mago supports so deprecations in upcoming versions stay visible.
-   - Remind agents in the SymGraph skill to check that Console reads the same working tree as the local analysis. A shared container may still use the main checkout.
-3. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
-4. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
+2. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
+3. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
    - A property of an entity that a PHP method passes to a mail template name, 20 templates
    - A route parameter in PHP, 4 templates
    - A parameter of a public PHP method, 3 templates. The calls of a method are never taken as complete. No call that names one of the three templates was found, so they are probably unused.
-5. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
+4. [ ] **Template names followed to their load** — Decide first whether this is worth its cost. A string that names a template counts as a use without proof that it is loaded. Of 1,649 used templates in the five applications, 477 would lose their use if only the names at stock calls, tags and attributes counted. Most of them are named by setters of a bundle that includes the name later, so proving these uses means following a string through setters, properties and Twig attributes.
 
 ### Maintain the checks
 
@@ -96,6 +90,7 @@ The [CLI specification](prototype.md) describes the supported queries, checks an
 - [x] **Polymorphic Messenger routing** — Match parent classes, interfaces, namespace wildcards and the global wildcard.
 - [x] **Graph query decomposition** — Separate subject resolution, matching, selection, pagination and completeness behind `Graph::answer`.
 - [x] **Query subjects** — Accept doubled namespace separators on lookup misses while preserving exact Symfony keys, and resolve a method that a class inherits from a parent or a trait.
+- [x] **Saved project options** — Save an explicit trusted Console command after success. Reuse it per canonical worktree with a one-run override or bypass. Leave the PHP target local to each analysis and its snapshot. See [application selection](daemon.md#application-selection).
 - [x] **Console wrapper scripts** — Execute a script passed to `--console` directly when its shebang names an interpreter other than PHP.
 - [x] **Command help** — Explain the arguments, options and exit status of every command through `-h` or `--help`, without an application.
 - [x] **Console failures** — Name the exit status or signal of a failed Console command and the arguments that reproduce it, without showing its output.

@@ -56,6 +56,7 @@ fn workspace_dependencies_point_inward() {
                 BTreeSet::from([
                     ("blake3", None, false),
                     ("blake3", Some("build"), false),
+                    ("libc", None, false),
                     ("serde", None, false),
                     ("serde_json", None, false),
                     ("sha2", None, true),

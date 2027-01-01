@@ -8,6 +8,8 @@ Run from the application root with installed Composer dependencies, working PHP 
 
 The original cold experiment built an in-memory graph for each invocation and discarded it on exit. The [daemon and CLI specification](daemon.md) defines the default daemon execution and the standalone mode for reproducing the original behavior. Do not install packages into the application, change its configuration, read container dumps directly or require a bundle, custom PHP collector or Mago worker.
 
+Both queries accept the [application selection options](daemon.md#application-selection), including `--console`, `--no-config` and `--save-config`. Saving requires an explicit `--console`.
+
 ### Example invocations
 
 ```sh
@@ -117,7 +119,7 @@ Messenger message identities use exact, case-sensitive keys across buses. Use `m
 
 ## Output
 
-Every command prints text by default. `--json` prints one JSON object instead. This specification names the JSON fields, and the text is derived from them.
+Every command prints text by default. `--json` prints one JSON object instead. This specification names the JSON fields, and the text is derived from them. A failed [save of project settings](daemon.md#application-selection) returns a nonzero exit status even after successful output.
 
 ### Text
 
@@ -176,11 +178,11 @@ Order results by relation, target, source and locator, with deterministic tie br
 
 ## Analyze
 
-`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP, PHP that throws an error whenever it runs and Twig templates that nothing visible uses. It accepts `--project`, `--console`, `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files and leaves its [snapshot](daemon.md#cache-and-working-files) in the daemon, so the next queries answer from the data of the report. Without a readable Git tree or a usable daemon it runs in its own process and leaves no snapshot, so later queries read the files themselves.
+`symgraph analyze` compares references in application code and its registered listeners with the loaded Symfony configuration, compares entity mappings with PHP types, and reports deprecated PHP, PHP that throws an error whenever it runs and Twig templates that nothing visible uses. It accepts the [application selection options](daemon.md#application-selection), including `--no-config` and `--save-config`, plus `--diagnostics`, `--json` and `--php-version`. Every run extracts the current files and leaves its [snapshot](daemon.md#cache-and-working-files) in the daemon, so the next queries answer from the data of the report. Without a readable Git tree or a usable daemon it runs in its own process and leaves no snapshot, so later queries read the files themselves.
 
 ### PHP version
 
-One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.74.1, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The queries after `analyze` answer from its snapshot and so from its target. Every other build, including `rebuild` and `--standalone`, has the default target, and no other command accepts the option. Without a readable Git tree or a usable daemon, `analyze` leaves no snapshot, so a query that it suggests uses the default target.
+One PHP analysis serves every check. Its target is the newest stable PHP version that the pinned Mago knows, 8.6 in Mago 1.74.1, and not the version in the Composer manifest. `--php-version X.Y[.Z]` sets another target, which can be below the version of the project. The target applies to this analysis and queries that reuse its snapshot. Saved project settings contain only the Console command. Every other build, including `rebuild` and `--standalone`, has the default target, and no other command accepts the option. Without a readable Git tree or a usable daemon, `analyze` leaves no snapshot, so a query that it suggests uses the default target.
 
 The target also decides how the other checks bind arguments. A route name that binds only in a newer PHP is still compared with the loaded routes.
 
@@ -213,7 +215,7 @@ Application PHP that extraction could not read counts as undecided in every chec
 
 `--diagnostics` keeps stdout identical. It adds diagnostics on stderr that list at most 50 undecided locators per check, without the undecided templates that the report lists. Separate lines report phase timings.
 
-The exit status is zero when a report is produced, with or without findings. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
+The exit status is zero after a successful analysis and any requested settings save, with or without findings. A save failure returns a nonzero status even if the report was already delivered. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
 
 ### Routes
 
@@ -518,7 +520,7 @@ An unused template can be missing from the findings for these reasons.
 
 A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has the finding `template_used_only_by_unused` and another template than the `subject` of the finding names it or can name it. There is one suggestion for all of them. An undecided template has none, because the report lists it with the place that prevents the decision.
 
-The command runs unchanged in the shell and directory in which `analyze` ran, and answers from the same snapshot. It has `--standalone` when `analyze` ran without a usable daemon, and then reads the current files. It repeats the program as it was called and the given values of `--project` and `--console`, quoted for a POSIX shell. A report or answer that is passed on therefore contains the `--console` value. Remove the command first when that value is private.
+Run the command in the shell and directory in which `analyze` ran. It answers from the same snapshot while that snapshot is available and the effective selection stays the same. A command that depends on saved settings requires the same effective saved selection on replay. If `analyze` ran without a usable daemon, its suggestion has `--standalone` and reads the current files. Suggestions repeat the program as it was called and explicit `--project` and `--console` values, quoted for a POSIX shell. They carry `--no-config` when given and omit `--save-config` and implicitly loaded Console values. Before sharing a report or answer, remove any suggestion that contains a private explicit `--console` value.
 
 ### Analyze assumptions
 

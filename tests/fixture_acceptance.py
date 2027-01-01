@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 from pathlib import Path
 import subprocess
@@ -938,7 +940,9 @@ IFS= read -r tree < tree-id || exit 1
 printf '%s\n' "$tree"
 """)
         git.chmod(0o700)
-        self.environment = dict(os.environ, PATH=str(self.path))
+        self.home = self.directory / "home"
+        self.home.mkdir()
+        self.environment = dict(os.environ, PATH=str(self.path), HOME=str(self.home))
         self.environment.pop("FIXTURE_DELAY_GIT", None)
         self.root = self.project("app")
 
@@ -1007,7 +1011,7 @@ echo json_encode(['definitions' => ['fixture.service' => [
         ))
 
     def stop(self, root):
-        self.assertEqual(self.success(self.cli("daemon", "stop", root=root)), b"")
+        self.assertEqual(self.success(self.cli("daemon", "stop", "--no-config", root=root)), b"")
 
     def callers(self, *args, **kwargs):
         return self.cli(*args, "usages", SAVE, **kwargs)
@@ -1392,12 +1396,18 @@ if ($argv[1] === 'debug:router') {
             " { $dispatcher->dispatch(...[new \\stdClass()], eventName: 'fixture.versioned'); }\n"
         )
         query = ("usages", "event:fixture.versioned", "--diagnostics")
-        self.success(self.cli("analyze", "--php-version=8.0"))
+        self.success(self.cli(
+            "analyze", "--php-version=8.0", "--console=php bin/console", "--save-config",
+        ))
+        settings, = (self.home / ".config/symgraph").iterdir()
+        self.assertEqual(json.loads(settings.read_text()), {"console": "php bin/console"})
         self.assertIn(b"unknown subject", self.cli(*query).stderr)
         self.assertEqual(self.success(self.cli("rebuild")), b"")
         answer = self.cli(*query)
         self.assertEqual(self.diagnostics(answer)["cache_outcome"], "hit")
         self.assertEqual(json.loads(answer.stdout)["total"], 1)
+        implicit = json.loads(self.success(self.cli("analyze")))
+        self.assertEqual(implicit["php_version"], "8.6.0")
 
     def test_queries_use_the_snapshot_of_analyze(self):
         # The daemon of the fixture copy finds the fake Git tree.
@@ -1412,11 +1422,15 @@ if ($argv[1] === 'debug:router') {
             self.assertLessEqual(expected.items(), self.diagnostics(result).items(), args)
             return json.loads(result.stdout) if result.stdout else None
 
-        def suggested(result, **expected):
+        def suggested(result, *, explicit=True, no_config=False, **expected):
             """Runs each suggested command as it stands."""
             answers = {}
             for entry in result["suggestions"]:
-                self.assertEqual("--standalone" in entry["command"], expected["execution_mode"] == "standalone")
+                words = shlex.split(entry["command"])
+                self.assertEqual("--console" in words, explicit)
+                self.assertEqual("--no-config" in words, no_config)
+                self.assertNotIn("--save-config", words)
+                self.assertEqual("--standalone" in words, expected["execution_mode"] == "standalone")
                 run = subprocess.run(["sh", "-c", f"{entry['command']} --json --diagnostics"], cwd=self.directory,
                                      env=self.environment, capture_output=True)
                 self.assertLessEqual(expected.items(), self.diagnostics(run).items(), entry["command"])
@@ -1445,7 +1459,7 @@ if ($argv[1] === 'debug:router') {
             "function send(): string { return $this->name(); } }\n"
         )
         self.assertNotEqual(self.cli("usages", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
-        edited = cli("analyze", reason="restarted", **built)
+        edited = cli("analyze", "--save-config", reason="restarted", **built)
         self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 2)
         self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in edited["suggestions"]],
                          [("templates", "template_used_only_by_unused", 1)])
@@ -1471,6 +1485,24 @@ if ($argv[1] === 'debug:router') {
                 callers = suggested(contact, **mode)["method_without_route"]
                 self.assertEqual([entry["source"]["name"] for entry in callers["occurrences"]],
                                  [r"Fixture\Report::send"])
+
+        implicit = self.cli("analyze", *selection[:2], "--diagnostics", root=self.directory)
+        self.assertEqual(self.diagnostics(implicit)["reason"], "restarted")
+        self.assertNotIn(selection[-1].encode(), implicit.stdout + implicit.stderr)
+        self.assertEqual(suggested(json.loads(implicit.stdout), explicit=False, **hit)
+                         ["template_used_only_by_unused"], row)
+
+        # A bypassed template query must produce a runnable suggestion even with an invalid saved value.
+        settings, = (self.home / ".config/symgraph").iterdir()
+        saved = settings.read_bytes()
+        settings.write_bytes(b"invalid settings")
+        bypassed = self.cli("usages", "template:pages/contact.html.twig", *selection[:2],
+                            "--standalone", "--no-config", root=self.directory)
+        callers = suggested(json.loads(self.success(bypassed)), explicit=False, no_config=True,
+                            execution_mode="standalone")["method_without_route"]
+        self.assertEqual([entry["source"]["name"] for entry in callers["occurrences"]],
+                         [r"Fixture\Report::send"])
+        settings.write_bytes(saved)
 
         # The process without a daemon gives the same output, suggested commands included.
         contact = cli("usages", "template:pages/contact.html.twig", **hit)
@@ -1588,8 +1620,12 @@ require 'bin/console';
         self.addCleanup(lambda: self.success(self.cli(
             "daemon", "stop", *prefix, root=self.directory,
         )))
-        self.assertEqual(self.count(self.callers(*prefix, "--standalone", root=self.directory)), 1)
-        fallback = self.callers(*prefix, "--diagnostics", root=self.directory)
+        self.assertEqual(self.count(self.callers(
+            *prefix, "--standalone", "--save-config", root=self.directory,
+        )), 1)
+        settings, = (self.home / ".config/symgraph").iterdir()
+        self.assertEqual(json.loads(settings.read_bytes()), {"console": command})
+        fallback = self.callers(*prefix[:2], "--diagnostics", root=self.directory)
         self.assertEqual(self.diagnostics(fallback)["reason"], "git_tree_unavailable")
 
         self.write_tree(self.root, "a")
@@ -1650,6 +1686,9 @@ require 'bin/console';
             (("--console=   ",), b"invalid --console"),
             (("--console='' php",), b"invalid --console"),
             (("--project=missing", "--console='"), b"invalid --console"),
+            (("--project=missing", "--save-config"), b"requires explicit --console"),
+            (("--no-config", "--no-config"), b"duplicate --no-config"),
+            (("--save-config", "--save-config"), b"duplicate --save-config"),
         ):
             with self.subTest(options=options):
                 result = self.cli("usages", SAVE, *options)
@@ -1661,6 +1700,119 @@ require 'bin/console';
         for command in (("usages", SAVE), ("rebuild",), ("daemon", "stop")):
             result = self.cli(*command, "--php-version=8.5", "--project=missing")
             self.assertIn(b"only accepted by analyze", result.stderr)
+
+    def test_saved_console_selection(self):
+        alias = self.directory / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        other = self.project("other")
+        script = self.root / "bin/saved console"
+        script.write_text((self.root / "bin/console").read_text())
+        command = "'bin/saved console'"
+        config = self.home / ".config/symgraph"
+        self.addCleanup(lambda: self.success(self.cli("daemon", "stop", "--console", command)))
+
+        default = self.callers("--diagnostics")
+        self.assertEqual(self.diagnostics(default)["reason"], "started")
+        self.assertFalse(config.exists())
+        legacy_key = self.daemon_endpoint().parent.name.rsplit("-", 1)[-1]
+        self.write_source(self.root, 2)
+        explicit = self.callers("--console", command, "--diagnostics")
+        self.assertEqual(self.diagnostics(explicit)["reason"], "started")
+        self.assertEqual(json.loads(explicit.stdout)["total"], 2)
+
+        save = self.callers("--project", str(alias), "--console", command, "--save-config", "--diagnostics")
+        self.assertEqual(self.diagnostics(save)["cache_outcome"], "hit")
+        settings, = config.iterdir()
+        self.assertEqual(len(settings.stem), 64)
+        self.assertTrue(settings.stem.startswith(legacy_key))
+        self.assertEqual(settings.suffix, ".json")
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(settings.read_bytes()), {"console": command})
+        self.assertEqual(self.count(self.callers()), 2)
+        self.assertEqual(self.count(self.callers(root=other)), 1)
+        self.assertEqual(self.count(self.callers("--no-config")), 1)
+        self.assertEqual(self.count(self.callers("--console=php bin/console")), 1)
+
+        self.write_source(self.root, 3)
+        self.assertEqual(self.count(self.callers("--standalone")), 3)
+        (self.root / "tree-id").unlink()
+        fallback = self.callers("--diagnostics")
+        self.assertEqual(self.diagnostics(fallback)["reason"], "git_tree_unavailable")
+        self.assertEqual(json.loads(fallback.stdout)["total"], 3)
+        rebuild = self.cli("rebuild", "--console=php bin/console", "--save-config")
+        self.assertNotEqual(rebuild.returncode, 0)
+        self.assertEqual(json.loads(settings.read_bytes()), {"console": command})
+        for expected in ("stopped", "absent"):
+            stopped = self.cli("daemon", "stop", "--diagnostics")
+            self.assertEqual(self.diagnostics(stopped)["daemon_status"], expected)
+
+        self.success(self.cli("daemon", "stop", "--no-config", "--save-config", "--console=php bin/console"))
+        self.assertEqual(list(config.iterdir()), [settings])
+        self.assertEqual(json.loads(settings.read_bytes()), {"console": "php bin/console"})
+
+    def test_saved_console_rejects_unsafe_input_and_failed_publication(self):
+        # Establish the project key through a real standalone save.
+        command = "php 'bin/console'"
+        self.assertEqual(self.count(self.callers("--standalone", "--save-config", "--console", command)), 1)
+        config = self.home / ".config/symgraph"
+        settings, = config.iterdir()
+        for data, mode in (
+            (b'{SYNTHETIC_PRIVATE_CONSOLE_VALUE', 0o600),
+            (br'{"console":"\u0000SYNTHETIC_PRIVATE_CONSOLE_VALUE"}', 0o600),
+            (json.dumps({"console": "php bin/console"}).encode(), 0o622),
+        ):
+            with self.subTest(data=data, mode=mode):
+                settings.write_bytes(data)
+                settings.chmod(mode)
+                result = self.callers("--standalone")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"cannot load saved Console command\n")
+                self.assertEqual(self.count(self.callers("--standalone", "--no-config")), 1)
+                self.assertEqual(self.count(self.callers("--standalone", "--console", command)), 1)
+        settings.unlink()
+        target = self.home / "target.json"
+        target.write_text(json.dumps({"console": command}))
+        for kind in ("symlink", "fifo", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    settings.symlink_to(target)
+                elif kind == "fifo":
+                    os.mkfifo(settings)
+                else:
+                    settings.mkdir()
+                self.assertEqual(self.callers("--standalone").stderr, b"cannot load saved Console command\n")
+                if kind != "directory":
+                    settings.unlink()
+        failed_save = self.callers("--standalone", "--save-config", "--console", command)
+        self.assertNotEqual(failed_save.returncode, 0)
+        self.assertEqual(json.loads(failed_save.stdout)["total"], 1)
+        self.assertEqual(failed_save.stderr, b"cannot save Console command\n")
+        self.assertEqual(list(config.iterdir()), [settings])
+        self.assertTrue(settings.is_dir())
+
+        settings.rmdir()
+        settings.write_text(json.dumps({"console": command}))
+        settings.chmod(0o600)
+        previous = settings.read_bytes()
+        # A successful query can fail to deliver its result before saving.
+        with open("/dev/full", "wb") as full:
+            failed_output = subprocess.run(
+                [self.binary, "--json", "--standalone", "--save-config", "--console=php bin/console",
+                 "usages", SAVE],
+                cwd=self.root, env=self.environment, stdout=full, stderr=subprocess.PIPE, timeout=25,
+            )
+        self.assertNotEqual(failed_output.returncode, 0)
+        self.assertEqual(failed_output.stderr, b"cannot write query result\n")
+        self.assertEqual(settings.read_bytes(), previous)
+
+        for home in (None, "relative", str(self.home / "missing"), str(target)):
+            env = dict(self.environment)
+            if home is None:
+                del env["HOME"]
+            else:
+                env["HOME"] = home
+            self.assertEqual(self.count(self.callers("--standalone", env=env)), 1)
 
     def test_concurrent_start_and_stale_socket(self):
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1807,4 +1959,6 @@ if __name__ == "__main__":
             parser.error("the shard has no tests")
     Acceptance.binary = arguments.binary
     DaemonAcceptance.binary = Acceptance.binary
-    unittest.main(argv=[__file__, *arguments.tests])
+    with TemporaryDirectory() as home:
+        os.environ["HOME"] = home
+        unittest.main(argv=[__file__, *arguments.tests])

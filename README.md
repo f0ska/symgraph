@@ -46,7 +46,9 @@ Substitute your project's fully qualified PHP names and exact Symfony keys. Appl
 
 Run from another directory with `--project DIR`. Choose the local Symfony application directory, whether it is the Git repository root or a subdirectory. SymGraph analyzes local PHP and Composer inputs in that directory.
 
-The default Console command is `php bin/console`. Use `--console "'bin/custom console'"` for a script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. The selection options also apply to `analyze`. Use the same selection with queries, `rebuild` and `daemon stop`.
+SymGraph uses an explicit `--console` first, then the saved command for the selected worktree, then `php bin/console`. Use `--console "'bin/custom console'"` for a script path containing spaces or pass a trusted command prefix such as `--console 'docker exec container php /app/bin/console'`. A trusted local or remote Console supplies the dev exports. Verify that it reads the same working tree as the local PHP analysis, especially in a shared container.
+
+Add `--save-config` with an explicit `--console` to save the command after success. Use `--no-config` to skip saved settings for one run. The selection options apply to queries, `analyze`, `rebuild` and `daemon stop`. See [application selection](docs/daemon.md#application-selection) for storage and trust rules.
 
 If a subject is unknown, SymGraph retries once with each doubled backslash (`\\`) replaced by a single backslash (`\`). Exact service, event and message keys take priority.
 
@@ -120,7 +122,7 @@ Run `symgraph analyze` after editing PHP, Twig templates or Symfony configuratio
 - Constants of missing classes, missing or null arguments of application methods and method calls on null, only where PHP certainly throws
 - Twig templates that no visible code uses, also when other unused templates name them
 
-The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version. The first line of the report states it.
+The PHP analysis targets the newest PHP version that Mago knows, whatever version the project uses. Pass `--php-version 8.4` to target another version for this analysis. The first line of the report states it.
 
 | Level | Action |
 | --- | --- |
@@ -128,11 +130,11 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 | `possible` | Search the code before acting on it. `template possibly unused` at the end of any finding means that it lies in a template that the report lists as unused. |
 | `deprecated` | The code works now and must change in a later PHP migration. Replace it in code you write or change. |
 
-Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. The report lists every template whose use is undecided after the findings, with the place that prevents the decision. Add `--diagnostics` to list the other undecided entries on stderr. A line that starts with `hint:` ends with the query that says more about an unused template. It repeats your `--console` value and answers from the data of the report, as every query after `analyze` does. The exit status is zero when a report is produced, even with findings. See the [report contract](docs/prototype.md#analyze).
+Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. The report lists every template whose use is undecided after the findings, with the place that prevents the decision. Add `--diagnostics` to list the other undecided entries on stderr. A line that starts with `hint:` ends with the query that says more about an unused template. It repeats an explicit `--console` value or a `--no-config` flag. When the Console selection is implicit, replay depends on the saved selection staying unchanged. The exit status is zero after a successful analysis, even with findings. If a requested save fails, the exit status is nonzero even if the report was already printed. See the [report contract](docs/prototype.md#analyze).
 
 ## Snapshot lifetime
 
-The first query or `analyze` starts a local daemon over a Unix socket. It keeps one snapshot per user, canonical Symfony directory, effective Console command and dev environment in RAM, and queries answer from it. Every `analyze` replaces it with a snapshot of the current files. Local edits alone leave it unchanged, and an answer then has a line with the number of files that changed after the snapshot. The daemon exits after 15 minutes of inactivity, and the next query extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries and `analyze` run standalone. When the daemon cannot run, `analyze` still reports, and queries need `--standalone`.
+The first query or `analyze` starts a local daemon over a Unix socket. It keeps one snapshot per user, canonical Symfony directory, effective Console command and dev environment in RAM, and queries answer from it. Every daemon-backed `analyze` replaces the snapshot for its selection with one built from the current files. Follow-up queries reuse that snapshot with the same effective selection. Local edits alone leave it unchanged, and an answer then has a line with the number of files that changed after the snapshot. The daemon exits after 15 minutes of inactivity, and the next query extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries and `analyze` run standalone. When the daemon cannot run, `analyze` still reports, and queries need `--standalone`.
 
 | Need | Command |
 | --- | --- |
