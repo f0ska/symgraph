@@ -13,7 +13,7 @@ No known defect is open.
 ### Add new features
 
 1. [x] **Analysis history and comparison** — Save full analysis reports in private, bounded per-worktree history. List and replay saved runs or compare them with source-coordinate matching and coverage changes. See [analysis history](prototype.md#analysis-history).
-2. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
+2. [x] **Use of graph queries** — [Suggested commands](prototype.md#suggested-commands) continue an analysis with graph uses of qualifying methods, event classes and unused templates. [Agent evaluation](#agent-evaluation) remains open.
 3. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.
    - A property of an entity that a PHP method passes to a mail template name, 20 templates

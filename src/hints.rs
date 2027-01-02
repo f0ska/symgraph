@@ -42,6 +42,13 @@ impl Command {
             _ => subject.name.clone(),
         };
         let mut words = vec![self.program.clone(), "usages".into(), subject];
+        if let Some(first) = suggestion
+            .first_use
+            .filter(|&first| first >= crate::DEFAULT_QUERY_LIMIT)
+        {
+            let offset = first / crate::DEFAULT_QUERY_LIMIT * crate::DEFAULT_QUERY_LIMIT;
+            words.extend(["--offset".into(), offset.to_string()]);
+        }
         if self.standalone {
             words.push("--standalone".into());
         }
@@ -94,6 +101,7 @@ mod tests {
                 reason: "reason",
                 count: 1,
                 subject,
+                first_use: None,
             };
             shlex::split(&command.of(&suggestion)).unwrap()
         };

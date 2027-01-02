@@ -1,6 +1,14 @@
 use serde_json::json;
 use symgraph_graph::*;
 
+fn analyze_evidence(
+    evidence: &[Evidence],
+    routes: Result<std::collections::BTreeSet<String>, SourceFailure>,
+    php_version: String,
+) -> Report {
+    analyze(evidence, &Graph::new(evidence), routes, php_version)
+}
+
 fn site(line: u32) -> Locator {
     Locator::Php {
         path: "src/Example.php".into(),
@@ -25,6 +33,23 @@ fn issue(line: u32, code: &'static str, message: &str) -> MagoIssue {
         code,
         message: message.to_owned(),
         source: Identity::new(Kind::Method, "Example::run"),
+    }
+}
+
+fn php_use(relation: Relation, source: Identity, target: Identity, line: u32) -> Occurrence {
+    Occurrence {
+        relation,
+        targets: vec![Target {
+            identity: target,
+            resolution: Resolution::Resolved,
+            role: None,
+            di_supported: false,
+        }],
+        source,
+        locator: site(line),
+        producer: Producer::Php,
+        details: Default::default(),
+        call_arguments: Vec::new(),
     }
 }
 
@@ -135,7 +160,29 @@ fn report_separates_findings_from_undecided_entries() {
         source: Some(Identity::new(Kind::Method, "Example::run")),
     }]
     .into();
-    let report = analyze(&evidence, Ok(["home".to_owned()].into()), "8.6.0".into());
+    let caller = Identity::new(Kind::Method, "Example::caller");
+    for target in ["Example::run", "App\\Order::getRead"] {
+        evidence[0].occurrences.push(php_use(
+            Relation::Calls,
+            caller.clone(),
+            Identity::new(Kind::Method, target),
+            51,
+        ));
+    }
+    let report = analyze_evidence(&evidence, Ok(["home".to_owned()].into()), "8.6.0".into());
+    assert_eq!(
+        report
+            .suggestions
+            .iter()
+            .map(|entry| (entry.check, entry.reason, entry.count))
+            .collect::<Vec<_>>(),
+        [
+            (Some("deprecations"), "deprecated-method", 1),
+            (Some("entity_nullability"), "getter_rejects_null", 1),
+            (Some("certain_errors"), "null-argument", 1),
+            (Some("certain_errors"), "too-few-arguments", 1),
+        ],
+    );
     let finding = |line: u32| {
         json!({
             "check": "routes",
@@ -319,7 +366,7 @@ fn the_router_of_the_container_decides_whether_a_missing_route_is_certain() {
                 .collect(),
             ..Evidence::default()
         };
-        let report = analyze(&[evidence], Ok(["home".to_owned()].into()), "8.6.0".into());
+        let report = analyze_evidence(&[evidence], Ok(["home".to_owned()].into()), "8.6.0".into());
         let [finding] = report.findings.as_slice() else {
             panic!("one finding expected")
         };
@@ -333,7 +380,7 @@ fn failed_route_export_leaves_only_undecided_evidence() {
     evidence[0]
         .route_references
         .extend((10..70).map(|line| reference(line, Err("receiver_unresolved"))));
-    let report = analyze(
+    let report = analyze_evidence(
         &evidence,
         Err(SourceFailure {
             producer: Producer::Router,
@@ -479,7 +526,7 @@ fn workflow_event_keys_are_compared_with_configured_names() {
         ("workflow.order.changed", Err("workflow_event_type_unknown")),
         ("workflow.order", Err("workflow_event_type_unknown")),
     ] {
-        let report = analyze(
+        let report = analyze_evidence(
             &workflow_evidence(&[(
                 Identity::event(event, None),
                 Some(Identity::new(Kind::Function, "App\\handle")),
@@ -521,7 +568,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
         ),
         (Identity::event("workflow.order.changed", None), None),
     ]);
-    let report = analyze(&evidence, Ok(Default::default()), "8.6.0".into());
+    let report = analyze_evidence(&evidence, Ok(Default::default()), "8.6.0".into());
     let finding = |mut value: serde_json::Value, position: usize| {
         value["check"] = json!("workflows");
         value["reason"] = json!("workflow_not_configured");
@@ -571,7 +618,7 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
         producer: Producer::Container,
         reason: "unsupported workflow definition".into(),
     });
-    let report = analyze(&evidence, Ok(Default::default()), "8.6.0".into());
+    let report = analyze_evidence(&evidence, Ok(Default::default()), "8.6.0".into());
     assert!(report.findings.is_empty());
     assert_eq!(report.checks[0].status, Status::Complete);
     let check = &report.checks[1];
@@ -580,6 +627,53 @@ fn workflow_findings_cover_application_listeners_on_every_dispatcher() {
     assert_eq!(
         check.unavailable.as_ref().unwrap().reason,
         "unsupported workflow definition"
+    );
+}
+
+#[test]
+fn report_suggests_the_first_method_with_another_caller_and_counts_distinct_methods() {
+    let method = |name| Identity::new(Kind::Method, name);
+    let subjects = [
+        "Example::missing",
+        "Example::recursive",
+        "Example::z",
+        "Example::a",
+        "example::Z",
+    ];
+    let mut php = Evidence::default();
+    for (line, subject) in (1..).zip(subjects) {
+        let mut finding = issue(line, "too-few-arguments", "Too few arguments.");
+        finding.source = method(subject);
+        php.certain_errors.insert(finding);
+    }
+    for name in ["Example::recursive", "Example::z"] {
+        php.occurrences
+            .push(php_use(Relation::Calls, method(name), method(name), 50));
+    }
+    for name in ["Example::a", "Example::z"] {
+        php.occurrences.push(php_use(
+            Relation::Calls,
+            method("Example::zzCaller"),
+            method(name),
+            51,
+        ));
+    }
+    php.occurrences.push(php_use(
+        Relation::References,
+        method("Example::zzCaller"),
+        method("Example::recursive"),
+        52,
+    ));
+    let report = analyze_evidence(&[php], Ok(Default::default()), "8.6.0".into());
+    assert_eq!(
+        report.suggestions,
+        [Suggestion {
+            check: Some("certain_errors"),
+            reason: "too-few-arguments",
+            count: 2,
+            subject: method("Example::z"),
+            first_use: Some(1),
+        }]
     );
 }
 
@@ -683,7 +777,45 @@ fn event_classes_are_compared_with_constructed_classes() {
         occurrences: listeners(&registrations),
         ..Evidence::default()
     };
-    let report = analyze(&[php, dev], Ok(Default::default()), "8.6.0".into());
+    let stale = class("App\\Stale");
+    php.occurrences.push(php_use(
+        Relation::Extends,
+        class("App\\Subclass"),
+        stale.clone(),
+        30,
+    ));
+    for source in [
+        method("App\\Listener::stale"),
+        Identity::new(Kind::Function, "App\\handle"),
+        Identity::new(Kind::File, "src/Example.php"),
+    ] {
+        php.occurrences
+            .push(php_use(Relation::References, source, stale.clone(), 31));
+    }
+    let sibling = Identity::new(Kind::Function, "App\\reference");
+    let mut evidence = [php, dev];
+    let report = analyze_evidence(&evidence, Ok(Default::default()), "8.6.0".into());
+    assert!(report.suggestions.is_empty());
+    evidence[0]
+        .occurrences
+        .push(php_use(Relation::References, sibling, stale.clone(), 32));
+    let report = analyze_evidence(&evidence, Ok(Default::default()), "8.6.0".into());
+    assert_eq!(
+        report.suggestions,
+        [Suggestion {
+            check: Some("event_classes"),
+            reason: "event_class_not_constructed",
+            count: 1,
+            subject: stale,
+            first_use: Some(3),
+        }]
+    );
+    evidence[0].declarations.push(Declaration {
+        identity: Identity::new(Kind::Function, "App\\Stale"),
+        locator: Some(site(33)),
+    });
+    let ambiguous = analyze_evidence(&evidence, Ok(Default::default()), "8.6.0".into());
+    assert!(ambiguous.suggestions.is_empty());
 
     let finding = |kind: &str, source: &str, event: &str, line, position: usize| {
         json!({

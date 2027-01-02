@@ -7,6 +7,14 @@ use serde_json::{Value, json};
 use symgraph_graph::*;
 
 /// `?` stands for an unknown part.
+fn analyze_evidence(
+    evidence: &[Evidence],
+    routes: Result<std::collections::BTreeSet<String>, SourceFailure>,
+    php_version: String,
+) -> Report {
+    analyze(evidence, &Graph::new(evidence), routes, php_version)
+}
+
 fn text(pattern: &str) -> NameText {
     let mut parts = Vec::new();
     for (index, text) in pattern.split('?').enumerate() {
@@ -55,7 +63,7 @@ fn template(name: &str) -> Template {
 }
 
 fn report(evidence: Evidence) -> Report {
-    analyze(&[evidence], Ok(Default::default()), "8.6.0".into())
+    analyze_evidence(&[evidence], Ok(Default::default()), "8.6.0".into())
 }
 
 fn check(report: &Report) -> (&Check, &CheckDiagnostics) {
@@ -356,7 +364,7 @@ fn report_lists_every_undecided_template_and_diagnostics_sample_the_other_entrie
         possible_targets: None,
         bus: None,
     };
-    let report = analyze(
+    let report = analyze_evidence(
         &[Evidence {
             templates: (0..60).map(|n| template(&format!("a/{n}.twig"))).collect(),
             template_names: [name(php(1), "a/")].into(),

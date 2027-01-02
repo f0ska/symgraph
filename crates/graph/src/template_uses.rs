@@ -14,6 +14,9 @@ use crate::{
     template_links::{Link, LinkBy, Links, twig_path},
 };
 
+/// Prefix for a template operand in the CLI.
+pub const TEMPLATE_PREFIX: &str = "template:";
+
 /// A query that continues where a report or an answer ends.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Suggestion {
@@ -21,11 +24,14 @@ pub struct Suggestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<&'static str>,
     pub reason: &'static str,
-    /// The number of templates, methods and functions that such a query helps with.
+    /// The number of templates, classes, methods or functions that such a query helps with.
     pub count: usize,
     /// The first one of them, whose usages the query finds.
     #[serde(skip)]
     pub subject: Identity,
+    /// The position of the first additional use in the unfiltered answer, when checked.
+    #[serde(skip)]
+    pub first_use: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -484,6 +490,7 @@ impl<'l, 'a> TemplateUses<'l, 'a> {
             reason,
             count,
             subject,
+            first_use: None,
         };
         let vendor = vendor.first().map(|&template| {
             let subject = Identity::new(Kind::Template, &self.links.templates[template].path);

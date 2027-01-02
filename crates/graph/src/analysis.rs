@@ -14,8 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::{
-    ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, Producer, Relation, SourceFailure,
-    Suggestion, query::key, service_classes::ServiceClasses,
+    ENVIRONMENT, Evidence, Gap, Graph, Identity, Kind, Locator, Producer, Relation, SourceFailure,
+    Suggestion,
+    query::{Key, key},
+    service_classes::ServiceClasses,
 };
 
 pub use entities::{MappedProperty, NullRejection};
@@ -217,6 +219,7 @@ pub struct Report {
 /// Runs every check. Configuration that cannot be read makes only its own check unavailable.
 pub fn analyze(
     evidence: &[Evidence],
+    graph: &Graph,
     routes: Result<BTreeSet<String>, SourceFailure>,
     php_version: String,
 ) -> Report {
@@ -225,13 +228,14 @@ pub fn analyze(
     let routes_unavailable = routes.is_err();
     check_routes(evidence, routes, unread.clone(), &mut report);
     workflows::check(evidence, unread.clone(), &mut report);
-    events::check(evidence, unread.clone(), &mut report);
+    let event_listeners = events::check(evidence, unread.clone(), &mut report);
     deprecations::check(evidence, unread.clone(), &mut report);
     entities::check(evidence, unread.clone(), &mut report);
     certain_errors::check(evidence, unread.clone(), &mut report);
     templates::check(evidence, unread, routes_unavailable, &mut report);
     listener_losses(evidence, &mut report.lost_inputs);
     templates::mark_findings(&mut report.findings);
+    report.suggest_php_usages(graph, &event_listeners);
     for finding in &report.findings {
         match finding.level {
             Level::Confirmed => report.total.confirmed += 1,
@@ -401,6 +405,54 @@ impl Report {
                 environment: ENVIRONMENT,
                 checks: Vec::new(),
             },
+        }
+    }
+
+    fn suggest_php_usages(
+        &mut self,
+        graph: &Graph,
+        event_listeners: &BTreeMap<Key, BTreeSet<Key>>,
+    ) {
+        let candidates: Vec<_> = self
+            .findings
+            .iter()
+            .filter_map(|finding| {
+                let subject = match (finding.check, finding.reason) {
+                    ("certain_errors" | "deprecations", _)
+                    | ("entity_nullability", "getter_rejects_null") => finding
+                        .source
+                        .as_ref()
+                        .filter(|source| source.kind == Kind::Method),
+                    ("event_classes", "event_class_not_constructed") => finding.subject.as_ref(),
+                    _ => None,
+                }?;
+                Some((
+                    (finding.check, finding.reason),
+                    graph.php_usage_subject(subject)?,
+                ))
+            })
+            .collect();
+        let subjects = candidates.iter().map(|(_, subject)| *subject).collect();
+        let eligible = graph.php_usage_leads(subjects, event_listeners);
+        let mut seen = BTreeSet::new();
+        let mut groups = BTreeMap::new();
+        for (group, subject) in candidates {
+            if !eligible.contains(subject) || !seen.insert((group, subject)) {
+                continue;
+            }
+            let (check, reason) = group;
+            let index = *groups.entry(group).or_insert_with(|| {
+                let index = self.suggestions.len();
+                self.suggestions.push(Suggestion {
+                    check: Some(check),
+                    reason,
+                    count: 0,
+                    subject: subject.clone(),
+                    first_use: graph.first_php_usage_lead(subject, event_listeners),
+                });
+                index
+            });
+            self.suggestions[index].count += 1;
         }
     }
 

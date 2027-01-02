@@ -995,7 +995,13 @@ fn the_error_renderer_names_a_page_for_each_status_code() {
             component_finder: None,
         })
         .into();
-    let report = symgraph_graph::analyze(&[evidence], Ok(Default::default()), "8.4.0".into());
+    let evidence = [evidence];
+    let report = symgraph_graph::analyze(
+        &evidence,
+        &symgraph_graph::Graph::new(&evidence),
+        Ok(Default::default()),
+        "8.4.0".into(),
+    );
     let check = report.checks.last().unwrap();
     assert_eq!((check.check, check.examined), ("templates", 2));
     let undecided: Vec<_> = report

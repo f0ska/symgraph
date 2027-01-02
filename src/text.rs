@@ -631,14 +631,19 @@ impl Text {
     fn hints(&mut self, record: &Value) {
         for suggestion in list(&record["suggestions"]) {
             let reason = word(&suggestion["reason"]);
-            let (one, many) = match reason {
-                "vendor_template" => ("vendor template", "vendor templates"),
-                "method_without_route" => ("method or function", "methods and functions"),
+            let check = suggestion["check"].as_str();
+            let (one, many) = match (check, reason) {
+                (Some("certain_errors" | "deprecations"), _)
+                | (Some("entity_nullability"), "getter_rejects_null") => ("method", "methods"),
+                (Some("event_classes"), "event_class_not_constructed") => {
+                    ("event class", "event classes")
+                }
+                (_, "vendor_template") => ("vendor template", "vendor templates"),
+                (_, "method_without_route") => ("method or function", "methods and functions"),
                 _ => ("template", "templates"),
             };
             let count = count(&suggestion["count"]);
             let subjects = counted(count, one, many);
-            let check = suggestion["check"].as_str();
             let check = check.map(|check| format!("{check}/")).unwrap_or_default();
             let first = if count == 1 { "" } else { " for the first" };
             self.line(&format!(
@@ -774,6 +779,12 @@ mod tests {
             "suggestions": [{
                 "check": "templates", "reason": "template_used_only_by_unused", "count": 1,
                 "command": "symgraph usages 'template:./a b.twig' --console 'php c'",
+            }, {
+                "check": "certain_errors", "reason": "too-few-arguments", "count": 2,
+                "command": "symgraph usages 'App\\B::run' --offset 50",
+            }, {
+                "check": "event_classes", "reason": "event_class_not_constructed", "count": 1,
+                "command": "symgraph usages 'App\\Event'",
             }],
         });
         assert_eq!(
@@ -784,6 +795,8 @@ routes: unavailable, 0 examined, undecided: 1 php_parse_error, 4 route_name_unkn
 routes unavailable: router Console command failed
 deprecations: complete, 7 examined
 hint: templates/template_used_only_by_unused, more about 1 template, run: symgraph usages 'template:./a b.twig' --console 'php c'
+hint: certain_errors/too-few-arguments, more about 2 methods, run for the first: symgraph usages 'App\\B::run' --offset 50
+hint: event_classes/event_class_not_constructed, more about 1 event class, run: symgraph usages 'App\\Event'
 
 src/B.php:5: confirmed certain_errors/too-few-arguments in App\\B::run: Too few arguments.
 a.html.twig:2: confirmed routes/route_not_loaded: route gone; template possibly unused

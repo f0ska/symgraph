@@ -184,7 +184,12 @@ impl Snapshot {
             } => {
                 let report = phase(timings, "checks", || {
                     let target = self.target.to_string();
-                    symgraph_graph::analyze(&self.evidence, self.routes.clone(), target)
+                    symgraph_graph::analyze(
+                        &self.evidence,
+                        &self.graph,
+                        self.routes.clone(),
+                        target,
+                    )
                 });
                 let hints = command.hints(&report.suggestions);
                 let diagnostics = diagnostics.then_some(&report.diagnostics);

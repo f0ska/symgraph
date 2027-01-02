@@ -207,7 +207,7 @@ With `--json`, stdout is one JSON object with `environment`, `php_version`, `fin
 | `checks[].examined` | References and registrations compared with the configuration. For deprecations, the PHP files analyzed, including those in the `autoload-dev` paths. For entity nullability, the mapped properties that are not undecided. For certain errors, the application PHP files analyzed. For templates, those that are used or reported. |
 | `checks[].undecided` | References, registrations, mapped properties, expressions, templates and inputs that could not be checked, counted by reason and separately from `examined`. |
 | `undecided_templates` | Every project template whose use is [undecided](#templates), with `subject`, `reason` and `locator`. `checks[].undecided` counts them too. |
-| `suggestions` | [Commands](#suggested-commands) that say more about an unused template than its finding. Each has `check`, `reason`, the `count` of templates with this reason that qualify, and the `command` for the first of them. |
+| `suggestions` | [Commands](#suggested-commands) for additional graph uses. Each has `check`, `reason`, the `count` of distinct subjects with this reason that qualify, and the `command` for the first of them. |
 
 A `confirmed` finding means that the code is wrong under the [assumptions](#analyze-assumptions) below. The exact route, workflow, place or transition name is absent from the stock Symfony export, or PHP throws an `Error` whenever it runs the expression. A `possible` finding needs a search before anyone acts on it. A `deprecated` finding means that the code works now and must change in a later PHP migration. An undecided entry is never a finding.
 
@@ -537,7 +537,15 @@ An unused template can be missing from the findings for these reasons.
 
 ### Suggested commands
 
-A suggestion of `analyze` names a [template query](#uses-of-a-template). A template qualifies when it has the finding `template_used_only_by_unused` and another template than the `subject` of the finding names it or can name it. There is one suggestion for all of them. An undecided template has none, because the report lists it with the place that prevents the decision.
+For each check and reason with qualifying subjects, `analyze` suggests one `usages` command. The suggestion counts distinct subjects and names the first qualifying subject in report order.
+
+| Finding | Query subject | Additional graph use |
+|---|---|---|
+| `certain_errors`, `deprecations`, `entity_nullability/getter_rejects_null` | The source method | A PHP call from another source. |
+| `event_classes/event_class_not_constructed` | The event class | A PHP reference from a method or function outside the reported listener declarations for that class, including inherited declarations. |
+| `templates/template_used_only_by_unused` | The [unused template](#uses-of-a-template) | Another template besides the one named as the finding's `subject` names or can name it. |
+
+A PHP subject qualifies when the unfiltered query resolves it unambiguously. If the additional PHP use falls beyond the first 50 results, the command includes the offset of the page containing that use. Calls and references are leads for investigation. They give no proof of execution or event production. An undecided template has no suggestion because the report lists it with the place that prevents the decision.
 
 Run the command in the shell and directory in which `analyze` ran. It answers from the same snapshot while that snapshot is available and the effective selection stays the same. A command that depends on saved settings requires the same effective saved selection on replay. If `analyze` ran without a usable daemon, its suggestion has `--standalone` and reads the current files. Suggestions repeat the program as it was called and explicit `--project` and `--console` values, quoted for a POSIX shell. They carry `--no-config` when given and omit `--save-config` and implicitly loaded Console values. Before sharing a report or answer, remove any suggestion that contains a private explicit `--console` value.
 

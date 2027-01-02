@@ -10,7 +10,12 @@ use crate::{
 
 pub(super) const CHECK: &str = "event_classes";
 
-pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report: &mut Report) {
+pub(super) fn check(
+    evidence: &[Evidence],
+    mut undecided: Vec<Undecided>,
+    report: &mut Report,
+) -> BTreeMap<Key, BTreeSet<Key>> {
+    let mut listeners = BTreeMap::<_, BTreeSet<_>>::new();
     let parameters: BTreeMap<_, _> = evidence
         .iter()
         .flat_map(|source| &source.first_parameter_classes)
@@ -38,6 +43,10 @@ pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report
         }
         examined += 1;
         if !constructed.contains(&class_key) {
+            listeners
+                .entry(class_key)
+                .or_default()
+                .insert(key(declaration));
             findings.push(Finding {
                 check: CHECK,
                 reason: "event_class_not_constructed",
@@ -53,6 +62,7 @@ pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report
         }
     }
     report.finish_check(CHECK, None, examined, findings, undecided);
+    listeners
 }
 
 fn application_classes(evidence: &[Evidence]) -> BTreeSet<Key> {

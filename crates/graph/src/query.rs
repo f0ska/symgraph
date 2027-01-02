@@ -648,14 +648,73 @@ impl Graph {
         }
     }
 
+    /// Resolves the raw operand that a PHP suggestion would give to the CLI.
+    pub(crate) fn php_usage_subject(&self, intended: &Identity) -> Option<&Identity> {
+        let subject = &self.identities.get(&key(intended))?.identity;
+        let operand = &subject.name;
+        if operand.is_empty()
+            || operand.starts_with("--")
+            || operand == "-h"
+            || operand.starts_with(TEMPLATE_PREFIX)
+        {
+            return None;
+        }
+        (self.resolve_subject(operand, false).ok()? == subject).then_some(subject)
+    }
+
+    /// Finds subjects with an additional PHP use in one pass over graph occurrences.
+    pub(crate) fn php_usage_leads<'a>(
+        &'a self,
+        subjects: BTreeSet<&'a Identity>,
+        event_listeners: &BTreeMap<Key, BTreeSet<Key>>,
+    ) -> BTreeSet<&'a Identity> {
+        let mut by_target = BTreeMap::<_, Vec<_>>::new();
+        for subject in subjects {
+            by_target.entry(subject).or_default().push(subject);
+            let declaration = self.php_declaration(subject);
+            if declaration != subject {
+                by_target.entry(declaration).or_default().push(subject);
+            }
+        }
+        let mut eligible = BTreeSet::new();
+        if by_target.is_empty() {
+            return eligible;
+        }
+        for occurrence in &self.occurrences {
+            if occurrence.producer != Producer::Php
+                || !matches!(occurrence.relation, Relation::Calls | Relation::References)
+            {
+                continue;
+            }
+            for target in &occurrence.targets {
+                if let Some(subjects) = by_target.get(&target.identity) {
+                    eligible.extend(
+                        subjects.iter().copied().filter(|subject| {
+                            is_php_usage_lead(subject, occurrence, event_listeners)
+                        }),
+                    );
+                }
+            }
+        }
+        eligible
+    }
+
+    /// Uses the regular answer ordering for pagination of the selected command.
+    pub(crate) fn first_php_usage_lead(
+        &self,
+        subject: &Identity,
+        event_listeners: &BTreeMap<Key, BTreeSet<Key>>,
+    ) -> Option<usize> {
+        let usages = Usages::new(self, subject);
+        usages
+            .selected()
+            .iter()
+            .position(|item| is_php_usage_lead(subject, item.occurrence, event_listeners))
+    }
+
     fn usages<'a>(&'a self, subject: &'a Identity) -> (Vec<Selected<'a>>, Gaps) {
         let usages = Usages::new(self, subject);
-        let selected = self
-            .occurrences
-            .iter()
-            .filter_map(|occurrence| usages.select(occurrence))
-            .collect();
-        (sorted(selected), usages.gaps())
+        (usages.selected(), usages.gaps())
     }
 
     fn filtered_calls<'a>(
@@ -890,6 +949,27 @@ impl<'a> Selected<'a> {
     }
 }
 
+fn is_php_usage_lead(
+    subject: &Identity,
+    occurrence: &Occurrence,
+    event_listeners: &BTreeMap<Key, BTreeSet<Key>>,
+) -> bool {
+    if occurrence.producer != Producer::Php {
+        return false;
+    }
+    let source = &occurrence.source;
+    match (&subject.kind, occurrence.relation) {
+        (Kind::Method, Relation::Calls) => source != subject,
+        (Kind::Class, Relation::References) => {
+            matches!(source.kind, Kind::Method | Kind::Function)
+                && event_listeners
+                    .get(&key(subject))
+                    .is_some_and(|listeners| !listeners.contains(&key(source)))
+        }
+        _ => false,
+    }
+}
+
 fn sorted(mut selected: Vec<Selected<'_>>) -> Vec<Selected<'_>> {
     selected.sort_by_key(|item| {
         let occurrence = item.occurrence;
@@ -940,6 +1020,16 @@ impl<'a> Usages<'a> {
             })
             .collect();
         usages
+    }
+
+    fn selected(&self) -> Vec<Selected<'a>> {
+        sorted(
+            self.graph
+                .occurrences
+                .iter()
+                .filter_map(|item| self.select(item))
+                .collect(),
+        )
     }
 
     fn select(&self, occurrence: &'a Occurrence) -> Option<Selected<'a>> {

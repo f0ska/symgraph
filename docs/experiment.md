@@ -278,3 +278,14 @@ Both `rg` searches checked event dispatch paths. The sample is too small to attr
 The listener question asked which callable had priority -3 for `fixture.named`. At `c1c08e9`, none of four agents identified the closure. Repeating the same question and masking conditions at `c27991e`, all four identified it as a closure and acknowledged the missing target identity. All eight stopped after the supplied result. Both the skill and the JSON changed between runs.
 
 The [matched evaluation](backlog.md#agent-evaluation) with and without graph access on a representative application remains open.
+
+## Suggested queries on sampled application findings
+
+Before implementing the PHP suggestions, we compared queries on subjects from saved findings against short-name text searches in application `src/**/*.php` files. The standalone queries used empty Console exports, without Symfony registration or container inference. The sample probed current code for leads from saved findings. It did not recheck the findings or measure how often a lead is available.
+
+- The trial matched reports from two applications. Four methods from certain errors in one of them had 0, 1, 1 and 0 graph calls. Short-name substring searches matched 439, 2, 1 and 1 files respectively.
+- Queries for three workflow listener methods and two event listener methods found no PHP uses. Previously captured results for the three workflow methods and one event method showed only their listener registration.
+- The class queries for two event findings returned four and two references. Both included the reported listener method and a file reference. One revealed two other methods, including one in another file. The short class names matched two PHP files each.
+- In the largest matched report, a deprecation source method had two calls and the literal `->name(` pattern for its name matched two files. An entity getter had one call and the corresponding pattern matched 35 files. These methods were selected by the number of files matching that pattern. An exploratory method lookup also failed.
+
+The results supported method calls and references outside reported listener declarations as leads. They establish neither runtime coverage nor event production.

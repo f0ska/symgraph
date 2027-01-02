@@ -175,6 +175,7 @@ fn suggestions(evidence: &[Evidence], links: &Links<'_>, findings: &[Finding]) -
                 reason,
                 count: 1,
                 subject: Identity::new(Kind::Template, path),
+                first_use: None,
             }),
         }
     }

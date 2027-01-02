@@ -9,6 +9,7 @@ use application::Snapshot;
 use project::{DEFAULT_CONSOLE, Selection};
 use protocol::{Operation, Output, Query};
 use serde_json::json;
+use symgraph_graph::TEMPLATE_PREFIX as TEMPLATE;
 use symgraph_php::TargetVersion;
 
 mod application;
@@ -27,8 +28,7 @@ mod update;
 
 const SKILL: &str = include_str!("../skills/symgraph/SKILL.md");
 
-/// The start of a subject that is a Twig template.
-const TEMPLATE: &str = "template:";
+const DEFAULT_QUERY_LIMIT: usize = 50;
 
 /// Returns the error for a command that this version replaces with another one.
 fn replacement(command: &str) -> Option<&'static str> {
@@ -303,7 +303,7 @@ fn arguments(
     if is_filtered && has_prefix(&["service:", "event:", "message:", TEMPLATE]) {
         return Err(application::FILTER_NEEDS_CALLABLE);
     }
-    let limit = limit.unwrap_or(NonZeroUsize::new(50).unwrap());
+    let limit = limit.unwrap_or(NonZeroUsize::new(DEFAULT_QUERY_LIMIT).unwrap());
     let offset = presentation.offset;
     let operation = if let Some(template) = subject.strip_prefix(TEMPLATE) {
         Operation::TemplateUses {

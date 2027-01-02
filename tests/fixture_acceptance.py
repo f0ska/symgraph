@@ -22,6 +22,8 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "symfony"
 PROCESS = r"Fixture\Processor::process"
 HANDLER = r"Fixture\Listener::onEvent"
 EVENT = "event:fixture.named"
+DROPPED = r"Fixture\DroppedEvent"
+DROPPED_REFERENCE = ("references", r"Fixture\EventClassListener::getSubscribedEvents")
 SAVE = r"Fixture\Store::save"
 MARKER = "SYNTHETIC_PRIVATE_CONSOLE_VALUE"
 
@@ -69,6 +71,48 @@ class Acceptance(unittest.TestCase):
         self.assertEqual((run.returncode, run.stderr), (0, b""))
         return run.stdout.decode()
 
+    def test_php_suggestions_show_the_first_call_from_another_source(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "fixture"
+            shutil.copytree(FIXTURE, root, symlinks=True, ignore=shutil.ignore_patterns("var"))
+            # The first calls from another source are at results 50 and 51 respectively.
+            (root / "src/HintPages.php").write_text(
+                "<?php namespace Fixture; final class HintPages {\n"
+                "static function a(int $depth): int { if ($depth > 0) {\n"
+                + "self::a($depth - 1);\n" * 49
+                + "} return \\MissingHintClass::VALUE; }\n"
+                "static function b(int $depth): int { if ($depth > 0) {\n"
+                + "self::b($depth - 1);\n" * 50
+                + "} return self::required(); }\n"
+                "static function required(int $value): int { return $value; }\n"
+                "static function z(): void { self::a(1); self::b(1); } }\n"
+            )
+            report = self.analyze(cwd=root)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            edited = json.loads(report.stdout)
+            answers = {}
+            commands = {}
+            for entry in edited["suggestions"]:
+                words = shlex.split(entry["command"])
+                commands[entry["reason"]] = words
+                replay = subprocess.run(words + ["--json"], cwd=root, capture_output=True)
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                answers[entry["reason"]] = json.loads(replay.stdout)
+            self.assertNotIn("--offset", commands["non-existent-class-like"])
+            offset = commands["too-few-arguments"].index("--offset")
+            self.assertEqual(commands["too-few-arguments"][offset + 1], "50")
+            for reason, method, total, page_size in (
+                ("non-existent-class-like", "a", 50, 50),
+                ("too-few-arguments", "b", 51, 1),
+            ):
+                answer = answers[reason]
+                self.assertEqual(answer["subject"]["name"], rf"Fixture\HintPages::{method}")
+                self.assertEqual(answer["total"], total)
+                self.assertEqual(len(answer["occurrences"]), page_size)
+                caller = answer["occurrences"][-1]
+                self.assertEqual((caller["relation"], caller["source"]["name"]),
+                                 ("calls", r"Fixture\HintPages::z"))
+
     def test_text_is_the_default_output(self):
         self.assertEqual(self.text("--standalone", "usages", HANDLER, "--limit", "3"), r"""
 usages Fixture\Listener::onEvent (src/Listener.php:9): 8 total (2 listened_by, 6 dispatches)
@@ -99,8 +143,11 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
             "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
         ])
-        self.assertEqual(report[8:10], ["", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing"])
-        self.assertEqual(report[29:], [
+        hint, command = report[8].split(", run: ", 1)
+        self.assertEqual(hint, "hint: event_classes/event_class_not_constructed, more about 1 event class")
+        self.assertEqual(shlex.split(command), [str(self.binary), "usages", DROPPED])
+        self.assertEqual(report[9:11], ["", r"src/Links.php:23: confirmed routes/route_not_loaded in Fixture\Links::broken: route fixture.missing"])
+        self.assertEqual(report[30:], [
             "",
             "vendor/symfony/twig-bridge/Resources/views/Email/default/notification/body.txt.twig:1: undecided "
             "templates/vendor_template_overridden: templates/email/default/notification/body.txt.twig",
@@ -577,7 +624,18 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
         run_id = report.pop("run_id")
         self.assertGreater(run_id, 0)
         self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks",
-                                       "undecided_templates"})
+                                       "undecided_templates", "suggestions"})
+        hint, = report["suggestions"]
+        command = shlex.split(hint["command"])
+        self.assertEqual(hint, {"check": "event_classes", "reason": "event_class_not_constructed",
+                                "count": 1, "command": hint["command"]})
+        self.assertEqual(command, [str(self.binary), "usages", DROPPED])
+        replay = subprocess.run(command + ["--json"], cwd=FIXTURE, capture_output=True)
+        self.assertEqual((replay.returncode, replay.stderr), (0, b""))
+        answer = json.loads(replay.stdout)
+        self.assertEqual((answer["subject"]["kind"], answer["subject"]["name"]), ("class", DROPPED))
+        self.assertIn(DROPPED_REFERENCE,
+                      [(entry["relation"], entry["source"]["name"]) for entry in answer["occurrences"]])
         self.assertEqual(report["environment"], "dev")
         self.assertEqual(report["total"], {"confirmed": 9, "possible": 11, "deprecated": 0})
         findings = [finding for finding in report["findings"] if finding["check"] == "routes"]
@@ -1836,7 +1894,8 @@ if ($argv[1] === 'debug:router') { echo '{}'; exit; }
         self.assertEqual(home["total"], 1)
 
         report = cli("analyze", "--php-version", "8.5", reason="restarted", **built)
-        self.assertNotIn("suggestions", report)
+        self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in report["suggestions"]],
+                         [("event_classes", "event_class_not_constructed", 1)])
 
         # Edits that are not committed: a template that only a vendor template names, a second
         # unused template that names an unused one, and a method without a route with its caller.
@@ -1848,14 +1907,25 @@ if ($argv[1] === 'debug:router') { echo '{}'; exit; }
         (root / "src/Report.php").write_text(
             "<?php namespace Fixture; final class Report {\n"
             "function name(): string { return 'pages/contact.html.twig'; }\n"
-            "function send(): string { return $this->name(); } }\n"
+            "function send(): string { $this->broken(); return $this->name(); }\n"
+            "function broken(): int { return \\MissingHintClass::VALUE; } }\n"
         )
         self.assertNotEqual(self.cli("usages", r"Fixture\Report::name", *selection, root=self.directory).returncode, 0)
         edited = cli("analyze", "--save-config", reason="restarted", **built)
         self.assertEqual(edited["checks"][-1]["examined"], report["checks"][-1]["examined"] + 2)
         self.assertEqual([(entry["check"], entry["reason"], entry["count"]) for entry in edited["suggestions"]],
-                         [("templates", "template_used_only_by_unused", 1)])
-        row = suggested(edited, **hit)["template_used_only_by_unused"]
+                         [("templates", "template_used_only_by_unused", 1),
+                          ("event_classes", "event_class_not_constructed", 1),
+                          ("certain_errors", "non-existent-class-like", 1)])
+        answers = suggested(edited, **hit)
+        event = answers["event_class_not_constructed"]
+        self.assertEqual((event["subject"]["kind"], event["subject"]["name"]), ("class", DROPPED))
+        self.assertIn(DROPPED_REFERENCE,
+                      [(entry["relation"], entry["source"]["name"]) for entry in event["occurrences"]])
+        row = answers["template_used_only_by_unused"]
+        callers = answers["non-existent-class-like"]["occurrences"]
+        self.assertEqual([(entry["relation"], entry["source"]["name"]) for entry in callers],
+                         [("calls", r"Fixture\Report::send")])
         self.assertEqual(row["subject"]["name"], "templates/archive/row.html.twig")
         self.assertEqual([entry["locator"]["path"] for entry in row["templates"]],
                          ["templates/archive/list.html.twig", "templates/archive/table.html.twig"])
