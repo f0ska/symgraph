@@ -234,8 +234,19 @@ esac
         let (silent, noticed) = (analyze("1"), analyze(""));
         assert!(silent.stderr.is_empty());
         assert_eq!(noticed.stderr, NOTICE.as_bytes());
-        assert_eq!(noticed.stdout, silent.stdout);
-        serde_json::from_slice::<Value>(&noticed.stdout).unwrap();
+        let mut silent: Value = serde_json::from_slice(&silent.stdout).unwrap();
+        let mut noticed: Value = serde_json::from_slice(&noticed.stdout).unwrap();
+        let run_id = |report: &mut Value| {
+            report
+                .as_object_mut()
+                .unwrap()
+                .remove("run_id")
+                .unwrap()
+                .as_u64()
+                .unwrap()
+        };
+        assert!(run_id(&mut noticed) > run_id(&mut silent));
+        assert_eq!(noticed, silent);
     }
 
     #[test]

@@ -12,14 +12,7 @@ No known defect is open.
 
 ### Add new features
 
-1. [ ] **Analysis history and comparison** — Automatically save each report that `symgraph analyze` produces. One application repeats 90 old findings on every run. Filtering by changed files misses a call in an unchanged file when a method signature changes. Compare saved reports without preparing a baseline, checking out a commit, rebuilding the Symfony cache or repeating the analysis.
-   - Keep the full structured report without the graph in a private per-user directory such as `/tmp/symgraph-history-<uid>/<project-hash>/<id>.json`. Hash the canonical project path to separate worktrees. Keep runs with different effective Console commands separate within each worktree.
-   - Keep a bounded history across daemon restarts, initially around 50 runs per project. Clearing temporary storage may erase it.
-   - Record the run ID, time, worktree, branch, commit and local change status when available, PHP target and SymGraph version. Give concurrent runs distinct IDs and return the ID with each saved analysis.
-   - Show the canonical project path in the heading. List runs newest first with the ID, time, branch at the time of analysis and counts by finding level in each row. Keep the commit in the metadata.
-   - Let users read a saved report or compare any two runs in text or JSON. Default the comparison to the latest two runs for the current selection so agents need no IDs in the usual case.
-   - Show new and disappeared findings and count unchanged ones. Match findings across line shifts. Flag changes in check coverage so a check becoming unavailable cannot make its findings look fixed.
-   - Possible commands are `symgraph history` to list runs, `symgraph history 4` to read one, `symgraph history --diff` to compare the latest two and `symgraph history 5 3` to show changes from run 3 to run 5.
+1. [x] **Analysis history and comparison** — Save full analysis reports in private, bounded per-worktree history. List and replay saved runs or compare them with source-coordinate matching and coverage changes. See [analysis history](prototype.md#analysis-history).
 2. [ ] **Use of graph queries** — See [agent evaluation](#agent-evaluation). `analyze` already suggests the [uses of a template](prototype.md#uses-of-a-template) at template findings. Let it suggest the query that continues the investigation of other findings too, such as `usages` for a method that throws or for an event without a producer. Show a command that is ready to run, once for each group of similar findings, and only where it adds something to the finding. In JSON it is a separate field. Check on real findings first which queries give a useful answer.
 3. [ ] **Undecided templates** — The [template check](prototype.md#templates) leaves 63 of 1,940 templates in [five applications](experiment.md#template-names-from-getters-properties-and-calls) undecided. These parts of their names are unknown.
    - A Twig variable or an attribute of one, 36 templates. Its value comes from data.

@@ -2,6 +2,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_CONSOLE: [&str; 2] = ["php", "bin/console"];
 
@@ -81,4 +84,50 @@ pub(crate) fn tree(root: &Path) -> Option<String> {
         && matches!(tree.len(), 40 | 64)
         && tree.bytes().all(|byte| byte.is_ascii_hexdigit()))
     .then(|| tree.to_owned())
+}
+
+/// Git information sampled at the extraction boundary, before any producer runs.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Provenance {
+    pub(crate) time: SystemTime,
+    pub(crate) branch: Option<String>,
+    pub(crate) commit: Option<String>,
+    pub(crate) dirty: Option<bool>,
+}
+
+impl Provenance {
+    pub(crate) fn capture(root: &Path) -> Self {
+        fn read(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
+            let output = git(root)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(arguments)
+                .output()
+                .ok()?;
+            output.status.success().then_some(output.stdout)
+        }
+        let text = |arguments: &[&str]| {
+            let raw = read(root, arguments)?;
+            let value = raw.strip_suffix(b"\n")?;
+            (!value.is_empty()).then(|| String::from_utf8_lossy(value).into_owned())
+        };
+        Self {
+            time: SystemTime::now(),
+            branch: text(&["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            commit: text(&["rev-parse", "--verify", "HEAD^{commit}"]).filter(|id| {
+                matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+            dirty: read(
+                root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--untracked-files=all",
+                    "--",
+                    ".",
+                ],
+            )
+            .map(|status| !status.is_empty()),
+        }
+    }
 }

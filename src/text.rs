@@ -301,8 +301,11 @@ fn report(report: &Value) -> String {
     const LEVELS: [&str; 3] = ["confirmed", "possible", "deprecated"];
     let mut text = Text::default();
     let total = LEVELS.map(|level| format!("{} {level}", count(&report["total"][level])));
+    let run = report["run_id"]
+        .as_u64()
+        .map_or_else(String::new, |id| format!(" [run {id}]"));
     text.line(&format!(
-        "{} ({} environment, PHP {})",
+        "{} ({} environment, PHP {}){run}",
         total.join(", "),
         word(&report["environment"]),
         word(&report["php_version"]),
@@ -341,6 +344,152 @@ fn report(report: &Value) -> String {
         )
     });
     text.0
+}
+
+pub(crate) fn history_list(project: &str, runs: &[Value]) -> String {
+    let mut text = Text::default();
+    text.line(&format!("Analysis history for {project}"));
+    for run in runs {
+        let branch = run["branch"].as_str().unwrap_or("unknown branch");
+        text.line(&format!(
+            "run {}  {}  {}  {} confirmed, {} possible, {} deprecated",
+            count(&run["run_id"]),
+            word(&run["time"]),
+            branch,
+            count(&run["total"]["confirmed"]),
+            count(&run["total"]["possible"]),
+            count(&run["total"]["deprecated"]),
+        ));
+    }
+    text.0
+}
+
+pub(crate) fn history_report(project: &str, saved: &Value, metadata: &Value) -> String {
+    let mut text = Text::default();
+    text.line(&format!("Analysis history for {project}"));
+    let unknown = |key| metadata[key].as_str().unwrap_or("unknown");
+    let changes = match metadata["dirty"].as_bool() {
+        Some(true) => "dirty",
+        Some(false) => "clean",
+        None => "unknown",
+    };
+    text.line(&format!(
+        "{}  branch {}  commit {}  worktree {}  SymGraph {}",
+        unknown("time"),
+        unknown("branch"),
+        unknown("commit"),
+        changes,
+        unknown("symgraph_version"),
+    ));
+    text.0.push_str(&report(saved));
+    text.0
+}
+
+pub(crate) fn history_comparison(comparison: &Value) -> String {
+    let mut text = Text::default();
+    text.line(&format!(
+        "Analysis history for {}",
+        word(&comparison["project"])
+    ));
+    let context = |run: &Value| {
+        format!(
+            "run {} (PHP {}, SymGraph {})",
+            count(&run["run_id"]),
+            word(&run["php_version"]),
+            word(&run["symgraph_version"]),
+        )
+    };
+    text.line(&format!(
+        "From {} to {}",
+        context(&comparison["from"]),
+        context(&comparison["to"]),
+    ));
+    let totals = ["new", "disappeared", "unchanged", "inconclusive"]
+        .map(|kind| format!("{} {kind}", count(&comparison["total"][kind])));
+    text.line(&totals.join(", "));
+    text.section("New findings", list(&comparison["new"]), finding);
+    text.section(
+        "Disappeared findings",
+        list(&comparison["disappeared"]),
+        finding,
+    );
+    text.section(
+        "Inconclusive findings",
+        list(&comparison["inconclusive"]),
+        |entry| {
+            let coverage = &entry["coverage"];
+            let reason = if coverage["unavailable"].is_object() {
+                format!(
+                    "{} {}",
+                    word(&coverage["unavailable"]["producer"]),
+                    word(&coverage["unavailable"]["reason"])
+                )
+            } else if coverage["input"].is_object() {
+                coverage_input(&coverage["input"])
+            } else {
+                word(&coverage["reason"]).to_owned()
+            };
+            format!(
+                "{} ({} inconclusive in run {}: {reason})",
+                finding(&entry["finding"]),
+                word(&entry["direction"]),
+                count(&coverage["run_id"]),
+            )
+        },
+    );
+    let changes = list(&comparison["coverage_changes"]);
+    if !changes.is_empty() {
+        text.0.push('\n');
+        text.line("Coverage changes:");
+    }
+    for change in changes {
+        text.line(&format!(
+            "{}: {} → {}",
+            word(&change["check"]),
+            check_coverage(&change["from"]),
+            check_coverage(&change["to"]),
+        ));
+        for (field, label) in [("lost", "lost"), ("recovered", "recovered")] {
+            for input in list(&change[field]) {
+                text.line(&format!("  {label} {}", coverage_input(input)));
+            }
+        }
+    }
+    text.0
+}
+
+fn check_coverage(check: &Value) -> String {
+    if check.is_null() {
+        return "absent".to_owned();
+    }
+    let mut summary = format!(
+        "{}, {} examined",
+        word(&check["status"]),
+        count(&check["examined"]),
+    );
+    if let Some(failure) = check.get("unavailable") {
+        summary.push_str(&format!(
+            " ({} {})",
+            word(&failure["producer"]),
+            word(&failure["reason"])
+        ));
+    }
+    let undecided = reasons(&check["undecided"]);
+    if !undecided.is_empty() {
+        summary.push_str(&format!(", undecided: {undecided}"));
+    }
+    summary
+}
+
+fn coverage_input(input: &Value) -> String {
+    let mut description = word(&input["reason"]).to_owned();
+    if let Some(locator) = input.get("locator") {
+        description.push_str(&format!(" at {}", place(locator)));
+    }
+    if let Some(event) = input.get("event") {
+        description.push_str(&format!(" ({})", identity(event)));
+    }
+    description
 }
 
 fn finding(finding: &Value) -> String {

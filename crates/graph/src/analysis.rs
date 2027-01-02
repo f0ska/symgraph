@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::{
-    ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, SourceFailure, Suggestion, query::key,
-    service_classes::ServiceClasses,
+    ENVIRONMENT, Evidence, Gap, Identity, Kind, Locator, Producer, Relation, SourceFailure,
+    Suggestion, query::key, service_classes::ServiceClasses,
 };
 
 pub use entities::{MappedProperty, NullRejection};
@@ -184,6 +184,17 @@ pub struct ReportDiagnostics {
     pub checks: Vec<CheckDiagnostics>,
 }
 
+/// An input that was missing, unusable or skipped before a check could examine it.
+#[derive(Debug, Serialize)]
+pub struct LostInput {
+    pub check: &'static str,
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<Identity>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub environment: &'static str,
@@ -199,6 +210,8 @@ pub struct Report {
     pub suggestions: Vec<Suggestion>,
     #[serde(skip)]
     pub diagnostics: ReportDiagnostics,
+    #[serde(skip)]
+    pub lost_inputs: Vec<LostInput>,
 }
 
 /// Runs every check. Configuration that cannot be read makes only its own check unavailable.
@@ -217,6 +230,7 @@ pub fn analyze(
     entities::check(evidence, unread.clone(), &mut report);
     certain_errors::check(evidence, unread.clone(), &mut report);
     templates::check(evidence, unread, routes_unavailable, &mut report);
+    listener_losses(evidence, &mut report.lost_inputs);
     templates::mark_findings(&mut report.findings);
     for finding in &report.findings {
         match finding.level {
@@ -226,6 +240,63 @@ pub fn analyze(
         }
     }
     report
+}
+
+fn listener_losses(evidence: &[Evidence], losses: &mut Vec<LostInput>) {
+    let skipped = evidence
+        .iter()
+        .flat_map(|source| &source.coverage)
+        .filter(|coverage| coverage.producer == Producer::EventDispatcher)
+        .flat_map(|coverage| &coverage.gaps)
+        .filter(|gap| gap.relation == Some(Relation::ListenedBy));
+    for gap in skipped {
+        if gap.reason != "event has no usable listener list"
+            && !(gap.reason == "listener has no identifiable PHP callable"
+                && gap.possible_targets.is_none())
+        {
+            continue;
+        }
+        let Some(event) = &gap.owner else { continue };
+        losses.push(LostInput {
+            check: events::CHECK,
+            reason: gap.reason,
+            locator: gap.locator.clone(),
+            event: Some(event.clone()),
+        });
+        if event.name.starts_with("workflow.") {
+            losses.push(LostInput {
+                check: workflows::CHECK,
+                reason: gap.reason,
+                locator: gap.locator.clone(),
+                event: Some(event.clone()),
+            });
+        }
+    }
+}
+
+fn lost_input(reason: &str) -> bool {
+    matches!(
+        reason,
+        "php_parse_error"
+            | "php_file_unreadable"
+            | "php_analysis_failed"
+            | "php_directory_unreadable"
+            | "missing_src_root"
+            | "composer_application_root_unavailable"
+            | "composer_development_root_unavailable"
+            | "composer_manifest_unavailable"
+            | "twig_root_unavailable"
+            | "twig_root_outside_project"
+            | "twig_file_unreadable"
+            | "twig_syntax_error"
+            | "twig_export_unavailable"
+            | "router_export_unavailable"
+            | "configuration_directory_unreadable"
+            | "configuration_file_unreadable"
+            | "configuration_import_unread"
+            | "configuration_syntax_error"
+            | "class_declaration_unread"
+    )
 }
 
 /// PHP that was not read can hide a reference from every check.
@@ -325,6 +396,7 @@ impl Report {
             checks: Vec::new(),
             undecided_templates: Vec::new(),
             suggestions: Vec::new(),
+            lost_inputs: Vec::new(),
             diagnostics: ReportDiagnostics {
                 environment: ENVIRONMENT,
                 checks: Vec::new(),
@@ -361,6 +433,17 @@ impl Report {
             undecided: undecided_counts(&undecided),
         });
 
+        self.lost_inputs.extend(
+            undecided
+                .iter()
+                .filter(|entry| lost_input(entry.reason))
+                .map(|entry| LostInput {
+                    check,
+                    reason: entry.reason,
+                    locator: entry.locator.clone(),
+                    event: None,
+                }),
+        );
         let undecided_count = undecided.len();
         undecided.sort();
         undecided.truncate(UNDECIDED_SAMPLE_LIMIT);

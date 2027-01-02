@@ -92,6 +92,9 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
             "debug:event-dispatcher /fixture.named/1: event:fixture.named listened_by [unresolved]; "
             "priority=-3, position=1, callable_type=closure", event)
         report = self.text("analyze").splitlines()
+        heading, run_id = report[0].rsplit(" [run ", 1)
+        self.assertRegex(run_id, r"^[1-9][0-9]*\]$")
+        report[0] = heading
         self.assertEqual(report[:2], [
             "9 confirmed, 11 possible, 0 deprecated (dev environment, PHP 8.6.0)",
             "routes: complete, 12 examined, undecided: 2 route_name_unknown",
@@ -571,6 +574,8 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stderr, b"")
         report = json.loads(run.stdout)
+        run_id = report.pop("run_id")
+        self.assertGreater(run_id, 0)
         self.assertEqual(set(report), {"environment", "php_version", "findings", "total", "checks",
                                        "undecided_templates"})
         self.assertEqual(report["environment"], "dev")
@@ -623,7 +628,9 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
 
         diagnosed = self.analyze("--diagnostics")
         self.assertEqual(diagnosed.returncode, 0, diagnosed.stderr)
-        self.assertEqual(diagnosed.stdout, run.stdout)
+        diagnosed_report = json.loads(diagnosed.stdout)
+        self.assertGreater(diagnosed_report.pop("run_id"), run_id)
+        self.assertEqual(diagnosed_report, report)
         lines = diagnosed.stderr.decode().splitlines()
         routes, workflows, events, *_ = json.loads(next(line.removeprefix("diagnostics ") for line in lines
                                             if line.startswith("diagnostics ")))["checks"]
@@ -835,6 +842,10 @@ src/Processor.php:16: Fixture\Processor::process dispatches event:fixture.named 
                   for subject in (EVENT, r"message:Fixture\Job", "template:pages/home.html.twig")),
                 *((("usages", subject, "--arg", "0=value"), callable_only)
                   for subject in ("service:a", EVENT, r"message:Fixture\Job", "template:pages/home.html.twig")),
+                (("analyze", "--diff", "--project", MARKER), "--diff is only accepted by history"),
+                (("history", "2", "1", "--diff", "--project", MARKER), "--diff cannot be combined"),
+                (("history", "--diff", "--diff", "--project", MARKER), "duplicate --diff"),
+                (("history", "2", "0", "--project", MARKER), "positive decimal integer"),
                 (("dependencies", SAVE, "--arg", "0=value"), "--arg is only accepted by usages"),
                 (("usages", SAVE, "--calls"), "unknown option"),
                 (("usages", SAVE, "--php-version", "8.5"), "--php-version is only accepted by"),
@@ -919,6 +930,11 @@ class DaemonAcceptance(unittest.TestCase):
             (self.path / tool).symlink_to(shutil.which(tool))
         git = self.path / "git"
         git.write_text("""#!/bin/sh
+case "$1 ${3:-}" in
+    'symbolic-ref --short') IFS= read -r branch < branch-name && printf '%s\n' "$branch"; exit ;;
+    'rev-parse HEAD^{commit}') [ -f branch-name ] && IFS= read -r commit < tree-id && printf '%s\n' "$commit"; exit ;;
+    'status -z') [ -f branch-name ] && { [ ! -f dirty ] || printf '?? changed\\000'; }; exit ;;
+esac
 [ "$#" -eq 3 ] && [ "$1" = rev-parse ] &&
     [ "$2" = --verify ] && [ "$3" = 'HEAD^{tree}' ] || exit 2
 if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}" ]; then exit 3; fi
@@ -963,7 +979,7 @@ if (file_exists('failure')) {
     fwrite(STDERR, 'SYNTHETIC_PRIVATE_CONSOLE_VALUE');
     exit(7);
 }
-if (file_exists('block')) {
+if (file_exists('block') && !getenv('FIXTURE_SKIP_BLOCK')) {
     touch('entered');
     $deadline = microtime(true) + 20;
     while (!file_exists('release') && microtime(true) < $deadline) {
@@ -1296,11 +1312,14 @@ if ($argv[1] === 'debug:router') {
 
         self.stop(self.root)
         (self.root / "tree-id").unlink()
-        self.assertEqual(report(), current)
+        fallback = report()
+        self.assertGreater(fallback.pop("run_id"), current.pop("run_id"))
+        self.assertEqual(fallback, current)
         self.assertIsNone(self.daemon_endpoint())
 
     def test_analyze_without_a_usable_daemon(self):
-        report = self.success(self.cli("analyze"))
+        report = json.loads(self.success(self.cli("analyze")))
+        run_id = report.pop("run_id")
         endpoint = self.wait_for(self.daemon_endpoint)
         self.stop(self.root)
 
@@ -1318,7 +1337,9 @@ if ($argv[1] === 'debug:router') {
                 remove = obstacle()
                 try:
                     run = self.cli("analyze", "--diagnostics")
-                    self.assertEqual(run.stdout, report, run.stderr)
+                    fallback = json.loads(self.success(run, diagnostic=True))
+                    self.assertGreater(fallback.pop("run_id"), run_id)
+                    self.assertEqual(fallback, report)
                     self.assertLessEqual({"execution_mode": "standalone", "reason": "daemon_unavailable"}.items(),
                                          self.diagnostics(run).items())
                     for command in (("rebuild",), ("usages", SAVE), ("usages", "template:a.html.twig")):
@@ -1344,6 +1365,8 @@ if ($argv[1] === 'debug:router') {
                 (self.root / "release").touch()
 
     def test_commit_while_analyze_waits_for_the_daemon(self):
+        branch = self.root / "branch-name"
+        branch.write_text("before-drain\n")
         self.success(self.cli("rebuild"))
         (self.root / "block").touch()
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1354,12 +1377,381 @@ if ($argv[1] === 'debug:router') {
                 analyze = pool.submit(self.cli, "analyze", "--diagnostics")
                 self.wait_for(lambda: self.refuses_connections(endpoint))
                 self.write_tree(self.root, "b")
+                branch.write_text("after-drain\n")
+                (self.root / "dirty").touch()
                 (self.root / "release").touch()
                 self.success(rebuild.result())
-                self.assertEqual(self.diagnostics(analyze.result())["cache_outcome"], "built")
+                finished = analyze.result()
+                self.assertEqual(self.diagnostics(finished)["cache_outcome"], "built")
+                run = json.loads(finished.stdout)["run_id"]
+                metadata = json.loads(self.success(self.cli("history", str(run))))["metadata"]
+                self.assertEqual((metadata["branch"], metadata["commit"], metadata["dirty"]),
+                                 ("after-drain", "b" * 40, True))
             finally:
                 (self.root / "release").touch()
         self.assertEqual(self.diagnostics(self.callers("--diagnostics"))["cache_outcome"], "hit")
+
+    def test_history_records_git_before_extraction(self):
+        branch = self.root / "branch-name"
+        branch.write_text("at-build\n")
+        (self.root / "block").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                analyze = pool.submit(subprocess.run, [self.binary, "analyze"],
+                                      cwd=self.root, env=self.environment,
+                                      capture_output=True, timeout=25)
+                self.wait_for((self.root / "entered").exists)
+                branch.write_text("during-build\n")
+                self.write_tree(self.root, "b")
+                (self.root / "dirty").touch()
+            finally:
+                (self.root / "release").touch()
+            report = self.success(analyze.result()).decode()
+        listing = json.loads(self.success(self.cli("history")))
+        row, = listing["runs"]
+        run_id = row["run_id"]
+        metadata = json.loads(self.success(self.cli("history", str(run_id))))["metadata"]
+        self.assertEqual((metadata["branch"], metadata["commit"], metadata["dirty"]),
+                         ("at-build", "a" * 40, False))
+        self.assertIn(f" [run {run_id}]", report.splitlines()[0])
+
+        def history_text(*args):
+            return self.success(subprocess.run(
+                [self.binary, "history", *args], cwd=self.root, env=self.environment,
+                capture_output=True, timeout=25,
+            )).decode()
+
+        heading = f"Analysis history for {self.root.resolve()}"
+        totals = ", ".join(f"{row['total'][level]} {level}"
+                           for level in ("confirmed", "possible", "deprecated"))
+        self.assertEqual(history_text().splitlines(),
+                         [heading, f"run {run_id}  {metadata['time']}  at-build  {totals}"])
+        replay_heading, _, replay_body = history_text(str(run_id)).split("\n", 2)
+        self.assertEqual(replay_heading, heading)
+        self.assertEqual(replay_body, report)
+
+    def test_history_selection_after_wrapper_removal_and_private_storage_failure(self):
+        alias = self.directory / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(json.loads(self.success(self.cli("history"))),
+                         {"project": str(self.root), "runs": []})
+        # Force the standalone path and select a non-PHP single-word wrapper.
+        (self.root / "tree-id").unlink()
+        launcher = self.root / "bin/launcher"
+        launcher.write_text('#!/bin/sh\nexec php bin/console "$@"\n')
+        launcher.chmod(0o700)
+        default_id = json.loads(self.success(self.cli("analyze")))["run_id"]
+        other = self.project("other")
+        (other / "tree-id").unlink()
+        self.assertEqual(json.loads(self.success(self.cli("history", root=other))),
+                         {"project": str(other.resolve()), "runs": []})
+        self.assertIn(b"unknown or expired", self.cli("history", str(default_id), root=other).stderr)
+        self.assertEqual(json.loads(self.success(self.cli("analyze", root=other)))["run_id"], default_id)
+        for root in (self.root, other):
+            listing = json.loads(self.success(self.cli("history", root=root)))
+            self.assertEqual((listing["project"], [row["run_id"] for row in listing["runs"]]),
+                             (str(root.resolve()), [default_id]))
+        flags = ("--console", "./bin/launcher", "--save-config")
+        custom = json.loads(self.success(self.cli("analyze", *flags)))
+        run_id = custom["run_id"]
+        listing = self.cli("history", "--project", str(alias))
+        runs = json.loads(self.success(listing))
+        self.assertEqual(runs["project"], str(self.root))
+        self.assertEqual([row["run_id"] for row in runs["runs"]], [run_id])
+        self.assertNotIn(b"./bin/launcher", listing.stdout)
+        default = json.loads(self.success(self.cli("history", "--no-config")))["runs"]
+        self.assertEqual(len(default), 1)
+        self.assertLess(default[0]["run_id"], run_id)
+        self.assertIn(b"different Console selection",
+                      self.cli("history", str(run_id), "--no-config").stderr)
+
+        settings, = (self.home / ".config/symgraph").iterdir()
+        history = Path(f"/tmp/symgraph-history-{os.geteuid()}") / settings.stem
+        record = history / f"{run_id}.json"
+        self.assertEqual(stat.S_IMODE(history.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        history.chmod(0o755)
+        try:
+            unavailable = self.cli("history", str(run_id))
+            self.assertEqual((unavailable.returncode, unavailable.stdout, unavailable.stderr),
+                             (1, b"", b"analysis history unavailable\n"))
+            unsaved = self.cli("analyze", *flags)
+            self.assertEqual((unsaved.returncode, unsaved.stderr),
+                             (0, b"warning: cannot save analysis history\n"))
+            self.assertEqual(json.loads(unsaved.stdout),
+                             {key: value for key, value in custom.items() if key != "run_id"})
+        finally:
+            history.chmod(0o700)
+
+        moved = record.with_suffix(".bak")
+        record.rename(moved)
+        record.symlink_to(moved)
+        try:
+            unavailable = self.cli("history", str(run_id))
+            self.assertEqual((unavailable.returncode, unavailable.stdout, unavailable.stderr),
+                             (1, b"", b"analysis history unavailable\n"))
+        finally:
+            record.unlink()
+            moved.rename(record)
+        self.assertIn(b"two retained runs", self.cli("history", "--diff").stderr)
+        second = json.loads(self.success(self.cli("analyze", *flags)))
+        second_id = second["run_id"]
+        self.success(self.cli("analyze", "--no-config"))
+        latest = json.loads(self.success(self.cli("history", "--diff")))
+        self.assertEqual((latest["from"]["run_id"], latest["to"]["run_id"]), (run_id, second_id))
+        self.assertIn(b"different Console selection",
+                      self.cli("history", str(run_id), str(default_id)).stderr)
+        self.assertIn(b"unknown or expired", self.cli("history", "999999", str(run_id)).stderr)
+        launcher.unlink()
+        settings.write_text("invalid saved settings")
+        saved = json.loads(self.success(self.cli("history", str(run_id))))
+        self.assertEqual(saved.pop("project"), str(self.root))
+        self.assertIn("time", saved.pop("metadata"))
+        self.assertEqual(saved, custom)
+        offline = json.loads(self.success(self.cli("history", str(run_id), str(second_id))))
+        self.assertEqual((offline["from"]["run_id"], offline["to"]["run_id"]), (second_id, run_id))
+        self.assertEqual(offline["total"], dict(new=0, disappeared=0, inconclusive=0,
+                                                unchanged=len(custom["findings"])))
+        self.assertIsNone(self.daemon_endpoint())
+
+    def test_history_comparison_matches_shifted_findings_and_scopes_twig_loss(self):
+        (self.root / "tree-id").unlink()
+        (self.root / "bin/console").write_text(r"""<?php
+switch ($argv[1]) {
+case 'debug:event-dispatcher': echo '{}'; break;
+case 'debug:router': echo '{"home":{"path":"/","defaults":[]}}'; break;
+case 'debug:twig':
+    if (file_exists('twig-unavailable')) { exit(7); }
+    echo '{"functions":{},"loader_paths":{"(None)":["templates"]}}';
+    break;
+default: echo '{"definitions":{"twig.command.debug":{"class":"TwigCommand"}},"aliases":{},"services":{}}';
+}
+""")
+        (self.root / "src/Router.php").write_text(
+            r"<?php namespace Symfony\Component\Routing\Generator;"
+            "interface UrlGeneratorInterface { public function generate(string $name): string; }"
+        )
+        (self.root / "vendor").mkdir()
+        (self.root / "vendor/Column.php").write_text(r"""<?php
+namespace Doctrine\ORM\Mapping;
+#[\Attribute] final class Column {
+    public function __construct(?string $name = null, ?string $type = null, bool $nullable = false) {}
+}
+""")
+        links = self.root / "src/Links.php"
+        php = r"""<?php
+class Document {
+    #[\Doctrine\ORM\Mapping\Column(nullable: true)]
+    private string $label;
+}
+/** @deprecated */
+function previous(): void {}
+function current(): void { previous(); }
+new class {
+    public function routes(\Symfony\Component\Routing\Generator\UrlGeneratorInterface $urls): void {
+        $urls->generate('php.missing');
+        $urls->generate('php.missing');
+        $this->requiresArgument();
+    }
+    private function requiresArgument(string $name): void {}
+};
+"""
+        links.write_text(php)
+        (self.root / "templates").mkdir()
+        twig = self.root / "templates/page.html.twig"
+        twig.write_text("{{ path('twig.missing') }}\n")
+
+        def analyze(*flags):
+            return json.loads(self.success(self.cli("analyze", *flags)))
+
+        def compare(to, from_):
+            return json.loads(self.success(self.cli("history", str(to["run_id"]), str(from_["run_id"]))))
+
+        before = analyze()
+        self.assertEqual({entry["check"] for entry in before["findings"]},
+                         {"certain_errors", "deprecations", "entity_nullability", "routes", "templates"})
+        links.write_text(php.replace("<?php\n", "<?php\n\n\n"))
+        twig.write_text("\n\n" + twig.read_text())
+        moved = analyze()
+        self.assertNotEqual(before["findings"], moved["findings"])
+        self.assertEqual(compare(moved, before)["total"], dict(
+            new=0, disappeared=0, unchanged=len(before["findings"]), inconclusive=0,
+        ))
+        # Exact matching is one-to-one when two shifted sites have the same comparison key.
+        # Changing the required member changes the Mago message without changing the route identity.
+        links.write_text(php.replace("        $urls->generate('php.missing');\n", "", 1)
+                            .replace("requiresArgument", "requiresDifferentArgument"))
+        fewer = analyze("--php-version", "8.5")
+        diff = compare(fewer, moved)
+        self.assertEqual(diff["total"], dict(new=1, disappeared=2,
+                                             unchanged=len(moved["findings"]) - 2, inconclusive=0))
+        self.assertIn("requiresDifferentArgument", diff["new"][0]["message"])
+        self.assertEqual(diff["to"]["php_version"], "8.5.0")
+        self.assertIn("symgraph_version", diff["from"])
+
+        marker = self.root / "twig-unavailable"
+        marker.touch()
+        links.write_text(links.read_text().replace("php.missing", "php.other"))
+        missing = analyze()
+        diff = compare(missing, fewer)
+        self.assertEqual([entry["subject"]["name"] for entry in diff["new"]], ["php.other"])
+        self.assertEqual([entry["subject"]["name"] for entry in diff["disappeared"]], ["php.missing"])
+        self.assertEqual({entry["finding"]["check"] for entry in diff["inconclusive"]},
+                         {"routes", "templates"})
+        routes = next(entry for entry in diff["coverage_changes"] if entry["check"] == "routes")
+        self.assertEqual(routes["to"]["undecided"], [{"count": 1, "reason": "twig_export_unavailable"}])
+        self.assertIn("twig_export_unavailable",
+                      [entry["coverage"]["reason"] for entry in diff["inconclusive"]])
+        marker.unlink()
+        restored = analyze()
+        recovery = compare(restored, missing)
+        self.assertTrue(recovery["inconclusive"])
+        self.assertEqual({entry["direction"] for entry in recovery["inconclusive"]}, {"new"})
+        text = self.success(subprocess.run(
+            [self.binary, "history", "--diff"], cwd=self.root, env=self.environment,
+            capture_output=True, timeout=25,
+        )).decode()
+        self.assertIn(f"From run {missing['run_id']} (PHP ", text)
+        self.assertIn(f" to run {restored['run_id']} (PHP ", text)
+        self.assertIn("SymGraph", text)
+        self.assertIn("Inconclusive findings", text)
+        self.assertIn("recovered twig_export_unavailable", text)
+
+        caller = self.root / "templates/caller.html.twig"
+        caller.write_text("{{ include('page.html.twig') }}")
+        (self.root / "src/Render.php").write_text(
+            r"<?php function renderPage(\Twig\Environment $twig): string"
+            " { return $twig->render('caller.html.twig'); }"
+        )
+        used = analyze()
+        used_routes = [entry for entry in used["findings"] if entry["check"] == "routes"]
+        self.assertEqual(len(used_routes), 2)
+        self.assertFalse(any(entry.get("template_possibly_unused") for entry in used_routes))
+        self.assertTrue(any(entry.get("template_possibly_unused") for entry in restored["findings"]))
+        annotation_diff = compare(used, restored)
+        with self.subTest("route finding with changed template annotation"):
+            self.assertEqual(annotation_diff["total"],
+                             dict(new=0, disappeared=1, unchanged=len(used["findings"]), inconclusive=0))
+
+        caller.write_text("{{ include(")
+        broken = analyze()
+        for to, from_, direction in ((broken, used, "new"), (used, broken, "disappeared")):
+            diff = compare(to, from_)
+            page, = [entry for entry in diff["inconclusive"]
+                     if entry["finding"]["check"] == "templates"
+                     and entry["finding"]["source"]["name"] == "templates/page.html.twig"]
+            self.assertEqual((page["direction"], page["coverage"]["run_id"], page["coverage"]["reason"]),
+                             (direction, broken["run_id"], "twig_syntax_error"))
+
+    def test_history_comparison_scopes_swapped_listener_losses_and_matches_reindexing(self):
+        (self.root / "tree-id").unlink()
+        console = self.root / "bin/console"
+        console.write_text(console.read_text().replace("echo '{}';", "readfile('events.json');", 1))
+        (self.root / "src/Listeners.php").write_text(r"""<?php
+namespace Fixture;
+class Listeners {
+    public function one(Event $event): void {}
+    public function two(Event $event): void {}
+    public function sibling(Event $event): void {}
+}
+""")
+        event_class = self.root / "src/Event.php"
+        event_class.write_text(r"<?php namespace Fixture; class Event {}")
+        first, second, sibling = "workflow.a/one.entered", "workflow.b~two.entered", "workflow.sibling.entered"
+
+        def listener(method):
+            return {"type": "closure", "class": r"Fixture\Listeners", "name": method, "priority": 0}
+
+        def analyze(events):
+            (self.root / "events.json").write_text(json.dumps(events))
+            return json.loads(self.success(self.cli("analyze")))
+
+        indexed = analyze({first: [listener("one"), listener("two")], second: "unusable",
+                           sibling: [listener("sibling")]})
+        shifted = analyze({first: [listener("two")], second: "unusable", sibling: [listener("sibling")]})
+        diff = json.loads(self.success(self.cli("history", "--diff")))
+        self.assertEqual(diff["total"], dict(new=0, disappeared=2, inconclusive=0,
+                                             unchanged=len(shifted["findings"])))
+        self.assertEqual({entry["source"]["name"] for entry in diff["disappeared"]},
+                         {r"Fixture\Listeners::one"})
+        self.assertEqual(diff["from"]["run_id"], indexed["run_id"])
+
+        swapped = analyze({first: "unusable", second: [listener("one")], sibling: [listener("sibling")]})
+        for to, from_, lost, recovered in ((swapped, shifted, first, second),
+                                           (shifted, swapped, second, first)):
+            diff = json.loads(self.success(self.cli("history", str(to["run_id"]), str(from_["run_id"]))))
+            self.assertEqual(diff["total"], dict(new=0, disappeared=0, unchanged=2, inconclusive=4))
+            changes = {entry["check"]: entry for entry in diff["coverage_changes"]}
+            for check in ("workflows", "event_classes"):
+                self.assertEqual(changes[check]["from"], changes[check]["to"])
+                self.assertEqual([entry["event"]["name"] for entry in changes[check]["lost"]], [lost])
+                self.assertEqual([entry["event"]["name"] for entry in changes[check]["recovered"]], [recovered])
+                entries = [entry for entry in diff["inconclusive"] if entry["finding"]["check"] == check]
+                self.assertEqual({entry["direction"]: entry["coverage"]["input"]["event"]["name"]
+                                  for entry in entries}, dict(new=recovered, disappeared=lost))
+
+        event_class.write_text("<?php function {")
+        broken = analyze({first: "unusable", second: [listener("one")], sibling: [listener("sibling")]})
+        for to, from_, direction in ((broken, swapped, "disappeared"), (swapped, broken, "new")):
+            diff = json.loads(self.success(self.cli("history", str(to["run_id"]), str(from_["run_id"]))))
+            self.assertEqual(diff["total"], dict(new=0, disappeared=0, unchanged=2, inconclusive=2))
+            for entry in diff["inconclusive"]:
+                self.assertEqual((entry["direction"], entry["coverage"]["run_id"],
+                                  entry["coverage"]["reason"], entry["finding"]["locator"]["path"]),
+                                 (direction, broken["run_id"], "php_parse_error", "src/Listeners.php"))
+
+    def test_history_comparison_accounts_for_losses_beyond_diagnostic_samples(self):
+        (self.root / "tree-id").unlink()
+        router = self.root / "bin/console"
+        router.write_text(router.read_text().replace("<?php\n", """<?php
+if ($argv[1] === 'debug:router') { echo '{}'; exit; }
+""", 1))
+        (self.root / "src/Router.php").write_text(
+            r"<?php namespace Symfony\Component\Routing\Generator;"
+            "interface UrlGeneratorInterface { public function generate(string $name): string; }"
+        )
+        for number in range(51):
+            (self.root / f"src/A{number:02}.php").write_text("<?php function {")
+        first = self.root / "src/Z1.php"
+        second = self.root / "src/Z2.php"
+        reference = r"<?php function %s(\Symfony\Component\Routing\Generator\UrlGeneratorInterface $router) { $router->generate('%s'); }"
+
+        def analyze(unread, read):
+            unread.write_text("<?php function {")
+            read.write_text(reference % (read.stem, read.stem))
+            return json.loads(self.success(self.cli("analyze")))
+
+        before = analyze(first, second)
+        after = analyze(second, first)
+        diff = json.loads(self.success(self.cli("history", "--diff")))
+        self.assertEqual((diff["from"]["run_id"], diff["to"]["run_id"]), (before["run_id"], after["run_id"]))
+        self.assertEqual(diff["total"], dict(new=0, disappeared=0, unchanged=0, inconclusive=2))
+        routes = next(entry for entry in diff["coverage_changes"] if entry["check"] == "routes")
+        self.assertEqual(routes["from"], routes["to"])
+        self.assertEqual([entry["locator"]["path"] for entry in routes["recovered"]], ["src/Z1.php"])
+        self.assertEqual([entry["locator"]["path"] for entry in routes["lost"]], ["src/Z2.php"])
+
+    def test_history_ids_are_project_wide(self):
+        # Two concurrent standalone selections, with no daemon or settings involved.
+        (self.root / "tree-id").unlink()
+        (self.root / "block").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            slow = pool.submit(self.cli, "analyze")
+            try:
+                self.wait_for((self.root / "entered").exists)
+                fast = self.cli("analyze", "--console", "php -d memory_limit=-1 bin/console",
+                                env=dict(self.environment, FIXTURE_SKIP_BLOCK="1"))
+                fast_id = json.loads(self.success(fast))["run_id"]
+            finally:
+                (self.root / "release").touch()
+            slow_id = json.loads(self.success(slow.result()))["run_id"]
+        self.assertEqual((fast_id, slow_id), (1, 2))
+
+        def time_at(run_id):
+            return json.loads(self.success(self.cli("history", str(run_id))))["metadata"]["time"]
+
+        self.assertLess(time_at(slow_id), time_at(fast_id))
 
     def test_template_query_after_analyze_and_an_edit(self):
         # The real Git finds the changed files.
@@ -1510,7 +1902,10 @@ if ($argv[1] === 'debug:router') {
         (root / "tree-id").unlink()
         fallback = {"execution_mode": "standalone", "reason": "git_tree_unavailable"}
         self.assertEqual(cli("usages", "template:pages/contact.html.twig", **fallback), contact)
-        self.assertEqual(cli("analyze", **fallback), edited)
+        standalone = cli("analyze", **fallback)
+        saved_id = edited["run_id"]
+        self.assertGreater(standalone["run_id"], saved_id)
+        self.assertEqual(standalone, dict(edited, run_id=standalone["run_id"]))
 
         # Without a usable daemon, the suggested commands do not need one either.
         self.write_tree(root, "a")
@@ -1522,6 +1917,18 @@ if ($argv[1] === 'debug:router') {
             self.assertTrue(suggested(report, execution_mode="standalone"))
         finally:
             endpoint.rmdir()
+
+        # Replay the daemon report after draining it and making extraction unavailable.
+        (root / "bin/console").unlink()
+        replay = self.cli("history", str(saved_id), "--project", root.name, root=self.directory)
+        saved_report = json.loads(self.success(replay))
+        self.assertEqual(saved_report.pop("project"), str(root))
+        metadata = saved_report.pop("metadata")
+        self.assertEqual(metadata["php_version"], edited["php_version"])
+        self.assertIsNone(metadata["branch"])
+        self.assertIsNone(metadata["commit"])
+        self.assertIsNone(metadata["dirty"])
+        self.assertEqual(saved_report, edited)
 
     def test_isolation_and_git_fallback(self):
         other = self.project("other")
@@ -1695,6 +2102,13 @@ require 'bin/console';
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(error, result.stderr)
+        for value in ("0", "-1", "+1", "bad", "18446744073709551616"):
+            with self.subTest(value=value):
+                result = self.cli("history", value, "--project=missing")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertIn(b"positive decimal integer", result.stderr)
+        self.assertIn(b"Usage: symgraph history", self.success(
+            self.cli("history", "bad", "--project=missing", "--help")))
         result = self.cli("daemon", "stop", "--standalone", "--project=missing")
         self.assertIn(b"query options", result.stderr)
         for command in (("usages", SAVE), ("rebuild",), ("daemon", "stop")):

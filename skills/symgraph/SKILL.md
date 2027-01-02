@@ -11,6 +11,7 @@ description: >-
   Find PHP that certainly throws, such as a missing class, a missing argument or a method call on null, with symgraph analyze.
   Find deprecated PHP in application code and tests with symgraph analyze.
   Find Twig templates that nothing visible uses with symgraph analyze.
+  Compare the latest saved analyses and check coverage changes with symgraph history --diff.
 ---
 
 # SymGraph
@@ -31,6 +32,7 @@ description: >-
 | Which messages does this handler receive, and where are they dispatched? | `symgraph usages '<handler-callable>'` |
 | Which code and routes render this Twig template? | `symgraph usages 'template:<name>'` |
 | Is the code that I edited still linked correctly? | `symgraph analyze` |
+| What changed since the previous saved analysis? | `symgraph history --diff` |
 
 - PHP symbol → use its fully qualified name, with `::method` for a method and `::__invoke` for an invokable class.
 - Service → use `service:<exact ID>`.
@@ -132,6 +134,19 @@ description: >-
 - `analyze` checks PHP for the newest version that Mago knows by default, not for the project version.
 - Another target PHP version → add `--php-version X.Y` for this analysis and its snapshot.
 - Other PHP type errors, missing templates and other Twig errors → use the project's own tools.
+
+### How do I compare analyses?
+
+- After a new analysis, run `symgraph history --diff` to compare the latest two saved runs for the current Console selection.
+- Run `symgraph history` for run IDs.
+- Run `symgraph history ID` to read a saved report.
+- Run `symgraph history TO FROM` to compare run FROM to run TO.
+- Review changes in coverage and inconclusive findings before claiming a finding disappeared or appeared.
+- Check the PHP target and SymGraph version for each run.
+- History works after the daemon stops.
+- A saved hint runs against the snapshot or files available when replayed.
+- Check the effective Console selection before replaying a saved hint.
+- Keep saved reports private when they contain application paths or explicit Console commands.
 
 ### How do I act on an analyze report?
 

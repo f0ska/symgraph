@@ -20,6 +20,10 @@ Use the same selection for every command.
   symgraph analyze                  Check current files for broken links, entity null mismatches,
                                     certain PHP errors, deprecated PHP and unused Twig templates
 
+  symgraph history [ID]             List saved analyses or read a saved report
+  symgraph history --diff           Compare the latest two saved runs for this selection
+  symgraph history TO FROM          Compare saved runs from FROM to TO
+
   symgraph rebuild                  Replace the snapshot with one of the current files
   symgraph daemon stop              Finish pending work and stop the daemon
 
@@ -164,6 +168,18 @@ the same data.
 Arguments: none
 "#;
 
+const HISTORY: &str = r#"Usage: symgraph history [ID | TO FROM | --diff] [options]
+
+List saved runs for the selected application and Console command, newest first.
+Read a saved report or compare saved runs directly from history.
+Comparisons show new, disappeared, unchanged and inconclusive findings, and coverage changes.
+
+Arguments
+  ID              A saved run ID
+  TO FROM         Compare FROM to TO in that direction, for the same Console selection
+  --diff          Compare the latest two runs for the current Console selection
+"#;
+
 const REBUILD: &str = r#"Usage: symgraph rebuild [options]
 
 Replace the snapshot of the daemon with one of the current files. Prints nothing on success.
@@ -248,6 +264,7 @@ pub(crate) fn requested(args: &[String]) -> Result<Option<String>, &'static str>
             REPORT,
             CHECK_DETAILS,
         ],
+        Some("history") => &control(HISTORY),
         Some("rebuild") => &control(REBUILD),
         Some("daemon") => &control(DAEMON_STOP),
         #[cfg(feature = "self-update")]

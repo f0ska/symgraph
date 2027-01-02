@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ mod client;
 mod daemon;
 mod help;
 mod hints;
+mod history;
 mod project;
 mod project_config;
 mod protocol;
@@ -45,6 +46,7 @@ enum Command {
         standalone: bool,
     },
     Stop,
+    History(history::Query),
 }
 
 struct Invocation {
@@ -82,6 +84,7 @@ fn arguments(
     let mut php_version = None;
     let mut save_config = false;
     let mut no_config = false;
+    let mut diff = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let (option, inline) = arg.split_once('=').unwrap_or((&arg, ""));
@@ -179,6 +182,11 @@ fn arguments(
                 return Err("duplicate --no-config");
             }
             no_config = true;
+        } else if arg == "--diff" {
+            if diff {
+                return Err("duplicate --diff");
+            }
+            diff = true;
         } else if arg == "--standalone" {
             if standalone {
                 return Err("duplicate --standalone");
@@ -220,6 +228,9 @@ fn arguments(
     if target.is_some() && words.first() != Some(&"analyze") {
         return Err("--php-version is only accepted by analyze");
     }
+    if diff && words.first() != Some(&"history") {
+        return Err("--diff is only accepted by history");
+    }
     let command = match words.as_slice() {
         ["analyze"] => Some(Command::Run {
             operation: Operation::Analyze {
@@ -230,6 +241,18 @@ fn arguments(
             standalone: false,
         }),
         ["analyze", ..] => return Err("analyze does not accept a subject"),
+        ["history"] => Some(Command::History(if diff {
+            history::Query::Latest
+        } else {
+            history::Query::List
+        })),
+        ["history", ..] if diff => return Err("--diff cannot be combined with history run IDs"),
+        ["history", id] => Some(Command::History(history::Query::Read(parse_run_id(id)?))),
+        ["history", to, from] => Some(Command::History(history::Query::Compare {
+            to: parse_run_id(to)?,
+            from: parse_run_id(from)?,
+        })),
+        ["history", ..] => return Err("history accepts at most two run IDs"),
         ["rebuild"] => Some(Command::Run {
             operation: Operation::Rebuild,
             standalone: false,
@@ -256,7 +279,7 @@ fn arguments(
     }
     let [query, subject] = operands.as_slice() else {
         return Err(
-            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph usages <subject> [--arg INDEX=VALUE]... | symgraph dependencies <subject>, both with [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
+            "usage: symgraph analyze [--php-version X.Y[.Z]] [--diagnostics] [--json] | symgraph history [ID | TO FROM | --diff] | symgraph usages <subject> [--arg INDEX=VALUE]... | symgraph dependencies <subject>, both with [--limit N] [--offset N] [--diagnostics] [--json] [--standalone]",
         );
     };
     let query = match query.as_str() {
@@ -413,21 +436,37 @@ fn run(start: Instant) -> Result<(), String> {
         if !root.is_dir() {
             return Err("application root unavailable".into());
         }
-        let console = match console {
-            Some(explicit) => explicit,
-            None => {
-                let saved = if no_config {
-                    None
-                } else {
-                    project_config::load(&root)?
-                };
-                saved.unwrap_or_else(|| DEFAULT_CONSOLE.map(str::to_owned).into())
-            }
+        let restrict_selection = console.is_some() || no_config;
+        let selection = || -> Result<Selection, String> {
+            let console = match console {
+                Some(explicit) => explicit,
+                None => {
+                    let saved = if no_config {
+                        None
+                    } else {
+                        project_config::load(&root)?
+                    };
+                    saved.unwrap_or_else(|| DEFAULT_CONSOLE.map(str::to_owned).into())
+                }
+            };
+            let console = project::console_command(&root, console);
+            Ok(Selection {
+                root: root.clone(),
+                console,
+            })
         };
-        let console = project::console_command(&root, console);
-        let selection = Selection { root, console };
-        execute(command, &selection, presentation)?;
-        Ok(selection.root)
+        match command {
+            Command::History(query) => {
+                let digest = if query.requires_selection() || restrict_selection {
+                    Some(history::selection(&selection()?.console))
+                } else {
+                    None
+                };
+                read_history(&root, query, digest.as_deref(), presentation.json)?;
+            }
+            command => execute(command, &selection()?, presentation)?,
+        }
+        Ok(root)
     })();
     if diagnostics {
         timing("total", start.elapsed());
@@ -458,6 +497,7 @@ fn execute(
                     if !matches!(response.output, Output::TreeUnavailable) =>
                 {
                     return present(
+                        selection,
                         response.output,
                         response.timings,
                         presentation,
@@ -492,6 +532,7 @@ fn execute(
             }
             Ok(())
         }
+        Command::History(_) => unreachable!("history is served locally"),
     }
 }
 
@@ -504,11 +545,17 @@ fn run_standalone(
 ) -> Result<(), String> {
     let mut timings = Vec::new();
     let target = operation.fresh_target().unwrap_or_default();
-    let output = match Snapshot::build(selection, target, &mut timings) {
+    let output = match Snapshot::build(
+        selection,
+        target,
+        matches!(operation, Operation::Analyze { .. }),
+        &mut timings,
+    ) {
         Ok(snapshot) => snapshot.run(operation, 0, &mut timings),
         Err(error) => Output::Failed(error),
     };
     present(
+        selection,
         output,
         timings,
         presentation,
@@ -519,6 +566,7 @@ fn run_standalone(
 }
 
 fn present(
+    selection: &Selection,
     output: Output,
     timings: impl IntoIterator<Item = (impl AsRef<str>, Duration)>,
     presentation: Presentation,
@@ -536,17 +584,42 @@ fn present(
             stdout,
             diagnostics: data,
         } => {
-            if let Some(data) = data {
-                let mut data: serde_json::Value =
-                    serde_json::from_str(&data).map_err(|_| "invalid query diagnostics")?;
-                data["execution_mode"] = json!(mode);
-                print_diagnostics(data, presentation, cache, reason);
-            }
+            present_diagnostics(data, presentation, mode, cache, reason)?;
             let stdout = if presentation.json {
                 stdout
             } else {
                 let result = serde_json::from_str(&stdout).map_err(|_| "invalid query result")?;
                 text::result(&result, presentation.offset)
+            };
+            print(&stdout).map_err(|_| "cannot write query result".into())
+        }
+        Output::Analyze(analysis) => {
+            let protocol::Analysis {
+                mut report,
+                diagnostics,
+                provenance,
+                lost_inputs,
+            } = *analysis;
+            match history::save(
+                &selection.root,
+                history::selection(&selection.console),
+                provenance,
+                &report,
+                lost_inputs,
+            ) {
+                Ok((id, pruned)) => {
+                    report["run_id"] = json!(id);
+                    if !pruned {
+                        eprintln!("warning: cannot prune analysis history");
+                    }
+                }
+                Err(_) => eprintln!("warning: cannot save analysis history"),
+            }
+            present_diagnostics(diagnostics, presentation, mode, cache, reason)?;
+            let stdout = if presentation.json {
+                format!("{report}\n")
+            } else {
+                text::result(&report, presentation.offset)
             };
             print(&stdout).map_err(|_| "cannot write query result".into())
         }
@@ -564,6 +637,75 @@ fn present(
         Output::TreeUnavailable => Err("committed Git tree unavailable".into()),
         Output::Failed(error) => Err(error),
     }
+}
+
+fn present_diagnostics(
+    data: Option<String>,
+    presentation: Presentation,
+    mode: &str,
+    cache: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    if let Some(data) = data {
+        let mut data: serde_json::Value =
+            serde_json::from_str(&data).map_err(|_| "invalid query diagnostics")?;
+        data["execution_mode"] = json!(mode);
+        print_diagnostics(data, presentation, cache, reason);
+    }
+    Ok(())
+}
+
+fn parse_run_id(id: &str) -> Result<history::RunId, &'static str> {
+    history::parse_id(id).ok_or("history run ID must be a positive decimal integer")
+}
+
+fn read_history(
+    root: &Path,
+    query: history::Query,
+    selection: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let project = root.to_string_lossy();
+    let stdout = match query {
+        history::Query::Read(id) => {
+            let mut run = history::read(root, id, selection)?;
+            let metadata = run.metadata();
+            run.report["run_id"] = json!(run.id);
+            if json {
+                run.report["project"] = json!(project);
+                run.report["metadata"] = metadata;
+                format!("{}\n", run.report)
+            } else {
+                text::history_report(&project, &run.report, &metadata)
+            }
+        }
+        history::Query::List => {
+            let runs = history::list(root, selection.expect("listing requires a selection"))?;
+            let runs: Vec<_> = runs
+                .iter()
+                .map(|run| {
+                    let mut summary = run.metadata();
+                    summary["run_id"] = json!(run.id);
+                    summary["total"] = run.report["total"].clone();
+                    summary
+                })
+                .collect();
+            if json {
+                format!("{}\n", json!({ "project": project, "runs": runs }))
+            } else {
+                text::history_list(&project, &runs)
+            }
+        }
+        history::Query::Latest | history::Query::Compare { .. } => {
+            let comparison = history::compare(root, query, selection)?;
+            if json {
+                format!("{comparison}\n")
+            } else {
+                text::history_comparison(&comparison)
+            }
+        }
+    };
+    print(&stdout).map_err(|_| "cannot write analysis history".into())
 }
 
 fn print_diagnostics(

@@ -28,19 +28,19 @@ fn shared_readers_hold_the_old_graph_until_the_replacement_can_build() {
 
     let cache = Arc::new(Cache::new());
     let (released, release_observed) = mpsc::channel();
-    let (first, start) = cache.admit("A".into(), None);
+    let (first, start) = cache.admit("A".into(), None, false);
     assert!(start);
-    let (second, start) = cache.admit("A".into(), None);
+    let (second, start) = cache.admit("A".into(), None, false);
     assert!(!start);
     cache.build_pending(
         || Some("A".into()),
-        |_, _| Ok(Graph(1, Some(released.clone()))),
+        |_, _, _| Ok(Graph(1, Some(released.clone()))),
     );
     let (one, status) = reader(first);
     assert_eq!(status, "built");
     let (two, status) = reader(second);
     assert_eq!(status, "shared");
-    let (warm, start) = cache.admit("A".into(), None);
+    let (warm, start) = cache.admit("A".into(), None, false);
     assert!(!start);
     let (three, status) = reader(warm);
     assert_eq!(status, "hit");
@@ -49,9 +49,9 @@ fn shared_readers_hold_the_old_graph_until_the_replacement_can_build() {
         (1, 1, 1)
     );
 
-    let (replacement, start) = cache.admit("A".into(), fresh());
+    let (replacement, start) = cache.admit("A".into(), fresh(), false);
     assert!(start);
-    let (waiting, start) = cache.admit("A".into(), None);
+    let (waiting, start) = cache.admit("A".into(), None, false);
     assert!(!start);
     assert!(matches!(waiting.try_recv(), Err(mpsc::TryRecvError::Empty)));
     let release_observed = Mutex::new(release_observed);
@@ -68,7 +68,7 @@ fn shared_readers_hold_the_old_graph_until_the_replacement_can_build() {
                         .expect("old graph dropped before tree recheck");
                     Some("A".into())
                 },
-                |_, _| Ok(Graph(2, None)),
+                |_, _, _| Ok(Graph(2, None)),
             );
         });
         drop(one);
@@ -86,19 +86,19 @@ fn shared_readers_hold_the_old_graph_until_the_replacement_can_build() {
 #[test]
 fn shared_build_failures_leave_an_empty_cache_and_allow_retry() {
     let cache = Arc::new(Cache::new());
-    let (first, start) = cache.admit("A".into(), None);
+    let (first, start) = cache.admit("A".into(), None, false);
     assert!(start);
-    let (second, start) = cache.admit("A".into(), fresh());
+    let (second, start) = cache.admit("A".into(), fresh(), false);
     assert!(!start);
-    cache.build_pending(|| Some("A".into()), |_, _| Err("source failed".into()));
+    cache.build_pending(|| Some("A".into()), |_, _, _| Err("source failed".into()));
     for response in [first, second] {
         assert!(
             matches!(result(response), Err(BuildError::Source(error)) if error == "source failed")
         );
     }
-    let (retry, start) = cache.admit("A".into(), None);
+    let (retry, start) = cache.admit("A".into(), None, false);
     assert!(start);
-    cache.build_pending(|| Some("A".into()), |_, _| Ok(42));
+    cache.build_pending(|| Some("A".into()), |_, _, _| Ok(42));
     assert_eq!(*reader(retry).0.snapshot(), 42);
 }
 
@@ -108,7 +108,7 @@ fn rebuild_after_extraction_gets_a_fresh_graph() {
     let working_value = Mutex::new(1);
     let (extracted, extraction_observed) = mpsc::channel();
     let (publish, publication_allowed) = mpsc::channel();
-    let (initial, start) = cache.admit("A".into(), None);
+    let (initial, start) = cache.admit("A".into(), None, false);
     assert!(start);
     thread::scope(|scope| {
         let cache = &cache;
@@ -117,7 +117,7 @@ fn rebuild_after_extraction_gets_a_fresh_graph() {
             let mut first = true;
             cache.build_pending(
                 || Some("A".into()),
-                |_, _| {
+                |_, _, _| {
                     let value = *working_value.lock().unwrap();
                     if first {
                         first = false;
@@ -134,9 +134,9 @@ fn rebuild_after_extraction_gets_a_fresh_graph() {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         *working_value.lock().unwrap() = 2;
-        let (rebuild, start) = cache.admit("A".into(), fresh());
+        let (rebuild, start) = cache.admit("A".into(), fresh(), false);
         assert!(!start);
-        let (following, start) = cache.admit("A".into(), None);
+        let (following, start) = cache.admit("A".into(), None, false);
         assert!(!start);
         publish.send(()).unwrap();
         assert_eq!(*reader(initial).0.snapshot(), 1);
@@ -145,7 +145,7 @@ fn rebuild_after_extraction_gets_a_fresh_graph() {
         drop(updated);
         assert_eq!(*reader(following).0.snapshot(), 2);
     });
-    let (warm, start) = cache.admit("A".into(), None);
+    let (warm, start) = cache.admit("A".into(), None, false);
     assert!(!start);
     assert_eq!(*reader(warm).0.snapshot(), 2);
 }
@@ -154,13 +154,13 @@ fn rebuild_after_extraction_gets_a_fresh_graph() {
 fn tree_recheck_after_reader_drain_preserves_a_b_a_order() {
     for unavailable in [false, true] {
         let cache = Arc::new(Cache::new());
-        let (first, _) = cache.admit("A".into(), None);
-        cache.build_pending(|| Some("A".into()), |_, _| Ok(1));
+        let (first, _) = cache.admit("A".into(), None, false);
+        cache.build_pending(|| Some("A".into()), |_, _, _| Ok(1));
         let active = reader(first).0;
         let current = Mutex::new(Some("B".to_owned()));
-        let (middle, start) = cache.admit("B".into(), None);
+        let (middle, start) = cache.admit("B".into(), None, false);
         assert!(start);
-        let (last, start) = cache.admit("A".into(), None);
+        let (last, start) = cache.admit("A".into(), None, false);
         assert!(!start);
 
         thread::scope(|scope| {
@@ -181,7 +181,7 @@ fn tree_recheck_after_reader_drain_preserves_a_b_a_order() {
                         next.recv_timeout(Duration::from_secs(5)).unwrap();
                         current.lock().unwrap().clone()
                     },
-                    |_, _| Ok(2),
+                    |_, _, _| Ok(2),
                 );
             });
             assert!(matches!(
@@ -210,9 +210,9 @@ fn only_a_new_snapshot_depends_on_the_target() {
     let default = TargetVersion::default();
     let cache = Arc::new(Cache::new());
     let requests = [Some(older), Some(older), Some(default), None]
-        .map(|target| cache.admit("A".into(), target).0);
+        .map(|target| cache.admit("A".into(), target, false).0);
     let found = thread::scope(|scope| {
-        scope.spawn(|| cache.build_pending(|| Some("A".into()), |target, _| Ok(target)));
+        scope.spawn(|| cache.build_pending(|| Some("A".into()), |target, _, _| Ok(target)));
         // Each reader ends here, so that the next build can start.
         requests.map(|request| {
             let (snapshot, status) = reader(request);
@@ -228,9 +228,9 @@ fn only_a_new_snapshot_depends_on_the_target() {
             (default, "shared")
         ]
     );
-    let (warm, start) = cache.admit("A".into(), None);
+    let (warm, start) = cache.admit("A".into(), None, false);
     assert!(!start);
     assert_eq!(reader(warm).1, "hit");
-    let (_, start) = cache.admit("A".into(), Some(default));
+    let (_, start) = cache.admit("A".into(), Some(default), false);
     assert!(start);
 }

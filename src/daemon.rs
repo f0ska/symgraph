@@ -39,12 +39,13 @@ impl Indexed {
     fn build(
         selection: &Selection,
         target: TargetVersion,
+        analyze: bool,
         timings: &mut Timings,
     ) -> Result<Self, String> {
         // The previous snapshot was dropped just before.
         release_free_memory();
         let changed_files = ChangedFiles::read(&selection.root);
-        let snapshot = Snapshot::build(selection, target, timings);
+        let snapshot = Snapshot::build(selection, target, analyze, timings);
         release_free_memory();
         Ok(Self {
             snapshot: snapshot?,
@@ -198,7 +199,11 @@ fn run_with_idle_timeout(
                 continue;
             }
             let response_work = Activity::start(&activity);
-            let (access, build) = cache.admit(tree, operation.fresh_target());
+            let (access, build) = cache.admit(
+                tree,
+                operation.fresh_target(),
+                matches!(operation, Operation::Analyze { .. }),
+            );
             let _ = protocol::send(&mut stream, &());
             if build {
                 let cache = Arc::clone(&cache);
@@ -207,7 +212,9 @@ fn run_with_idle_timeout(
                     let _work = build_work;
                     cache.build_pending(
                         || project::tree(&selection.root),
-                        |target, timings| Indexed::build(selection, target, timings),
+                        |target, analyze, timings| {
+                            Indexed::build(selection, target, analyze, timings)
+                        },
                     );
                 }));
             }

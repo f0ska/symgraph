@@ -7,8 +7,8 @@ use symgraph_graph::{Evidence, Gap, Graph, Identity, Kind, LookupError, Producer
 use symgraph_php::TargetVersion;
 
 use crate::hints::Hint;
-use crate::project::Selection;
-use crate::protocol::{Operation, Output};
+use crate::project::{Provenance, Selection};
+use crate::protocol::{Analysis, Operation, Output};
 
 /// The error for `--arg` with a subject that nothing can call.
 pub(crate) const FILTER_NEEDS_CALLABLE: &str = "--arg requires a PHP method or function";
@@ -42,6 +42,7 @@ pub(crate) struct Snapshot {
     /// The joined PHP and container evidence.
     graph: Graph,
     target: TargetVersion,
+    provenance: Option<Provenance>,
 }
 
 impl Snapshot {
@@ -50,8 +51,10 @@ impl Snapshot {
     pub(crate) fn build(
         selection: &Selection,
         target: TargetVersion,
+        analyze: bool,
         timings: &mut Timings,
     ) -> Result<Self, String> {
+        let provenance = analyze.then(|| Provenance::capture(&selection.root));
         let (console, wiring) = phase(timings, "console", || {
             symgraph_console::extract(&selection.root, &selection.console)
         })
@@ -119,6 +122,7 @@ impl Snapshot {
             routes,
             graph,
             target,
+            provenance,
         })
     }
 
@@ -184,7 +188,28 @@ impl Snapshot {
                 });
                 let hints = command.hints(&report.suggestions);
                 let diagnostics = diagnostics.then_some(&report.diagnostics);
-                output(&report, hints, changed_files, diagnostics)
+                let printed = Printed {
+                    result: &report,
+                    hints,
+                    changed_files: NonZeroU64::new(changed_files),
+                };
+                (|| {
+                    Ok(Output::Analyze(Box::new(Analysis {
+                        report: serde_json::to_value(printed)
+                            .map_err(|_| "cannot serialize result")?,
+                        diagnostics: encode_diagnostics(diagnostics)?,
+                        provenance: self
+                            .provenance
+                            .clone()
+                            .expect("analyze requires a fresh extraction"),
+                        lost_inputs: report
+                            .lost_inputs
+                            .iter()
+                            .map(serde_json::to_value)
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| "cannot serialize lost inputs")?,
+                    })))
+                })()
             }
             Operation::Rebuild => Ok(Output::Rebuilt),
         }
@@ -227,14 +252,18 @@ fn output(
     };
     let mut stdout = serde_json::to_string(&printed).map_err(|_| "cannot serialize result")?;
     stdout.push('\n');
-    let diagnostics = diagnostics
-        .map(|diagnostics| serde_json::to_string(&diagnostics))
-        .transpose()
-        .map_err(|_| "cannot serialize diagnostics")?;
+    let diagnostics = encode_diagnostics(diagnostics)?;
     Ok(Output::Query {
         stdout,
         diagnostics,
     })
+}
+
+fn encode_diagnostics(diagnostics: Option<impl Serialize>) -> Result<Option<String>, String> {
+    diagnostics
+        .map(|diagnostics| serde_json::to_string(&diagnostics))
+        .transpose()
+        .map_err(|_| "cannot serialize diagnostics".into())
 }
 
 /// Says how to include files that changed after the build of the snapshot.

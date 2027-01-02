@@ -132,6 +132,12 @@ The PHP analysis targets the newest PHP version that Mago knows, whatever versio
 
 Before relying on an empty result, check that the line of each check says `complete` and read its `undecided` counts. The report lists every template whose use is undecided after the findings, with the place that prevents the decision. Add `--diagnostics` to list the other undecided entries on stderr. A line that starts with `hint:` ends with the query that says more about an unused template. It repeats an explicit `--console` value or a `--no-config` flag. When the Console selection is implicit, replay depends on the saved selection staying unchanged. The exit status is zero after a successful analysis, even with findings. If a requested save fails, the exit status is nonzero even if the report was already printed. See the [report contract](docs/prototype.md#analyze).
 
+## Compare saved analyses
+
+`symgraph analyze` prints the run ID when it saves the report to history. If the history write fails, it still prints the report and warns on stderr. The history failure leaves the exit status unchanged. Use `symgraph history` to list runs, `symgraph history 4` to read one, and `symgraph history --diff` to compare the latest two for the current Console selection. Use `symgraph history 5 3` to compare run 3 to run 5. Add `--json` for structured output.
+
+Review new and disappeared findings alongside coverage changes and inconclusive results. Saved reports live in [private temporary storage](docs/prototype.md#analysis-history) and can be read after the daemon stops. Saved hints run queries against the snapshot or current files available when you replay them.
+
 ## Snapshot lifetime
 
 The first query or `analyze` starts a local daemon over a Unix socket. It keeps one snapshot per user, canonical Symfony directory, effective Console command and dev environment in RAM, and queries answer from it. Every daemon-backed `analyze` replaces the snapshot for its selection with one built from the current files. Follow-up queries reuse that snapshot with the same effective selection. Local edits alone leave it unchanged, and an answer then has a line with the number of files that changed after the snapshot. The daemon exits after 15 minutes of inactivity, and the next query extracts the current working files. A change to `HEAD^{tree}` triggers a blocking rebuild. Without a readable Git tree, queries and `analyze` run standalone. When the daemon cannot run, `analyze` still reports, and queries need `--standalone`.

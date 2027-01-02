@@ -188,7 +188,7 @@ The target also decides how the other checks bind arguments. A route name that b
 
 ### Report
 
-With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total`, `checks`, `undecided_templates` and, when there are any, `suggestions`. `php_version` is the target version in the form `8.6.0`.
+With `--json`, stdout is one JSON object with `environment`, `php_version`, `findings`, `total`, `checks`, `undecided_templates` and, when there are any, `suggestions`. If the report was saved, JSON includes `run_id` and the text heading shows the run ID. `php_version` is the target version in the form `8.6.0`.
 
 | Field | Meaning |
 |---|---|
@@ -215,7 +215,26 @@ Application PHP that extraction could not read counts as undecided in every chec
 
 `--diagnostics` keeps stdout identical. It adds diagnostics on stderr that list at most 50 undecided locators per check, without the undecided templates that the report lists. Separate lines report phase timings.
 
-The exit status is zero after a successful analysis and any requested settings save, with or without findings. A save failure returns a nonzero status even if the report was already delivered. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
+The exit status is zero after a successful analysis and any requested settings save, with or without findings. A requested settings save failure returns a nonzero status even if the report was already delivered. An automatic history write failure leaves the report and exit status intact and prints a sanitized warning on stderr. Failure of PHP extraction, a container export or a listener export produces no report and a nonzero status, as in queries.
+
+### Analysis history
+
+The client saves the full structured report, including suggestions and undecided templates, and the input losses used to compare coverage. A saved report contains no graph, timings or stderr diagnostics. The record identifies the canonical worktree and carries the time and available Git branch, commit and dirty status sampled just before extraction. It also carries the PHP target and SymGraph version.
+
+Owner-only storage under `/tmp/symgraph-history-<uid>/<project-hash>/` keeps the newest 50 runs per canonical worktree across all Console selections. Newest means extraction time, with higher run IDs first on ties. IDs increase in publication order. History survives daemon restarts and can be erased when temporary storage is cleared. Reports can contain application paths and symbols. Suggestions can contain an explicit Console command, so review reports before sharing them.
+
+- `symgraph history` lists the current effective Console selection, newest first, with time, branch and counts by level.
+- `symgraph history ID` reads the saved report and its metadata.
+- `symgraph history --diff` compares the previous run to the newest for the current effective Console selection. It requires two retained runs.
+- `symgraph history TO FROM` compares FROM to TO. Both runs must have the same stored Console selection.
+
+All four forms accept `--json`. Explicit IDs use the stored selection by default. With `--console` or `--no-config`, explicit IDs must match that invocation's effective selection. History reads work without Git metadata, Console execution or a daemon snapshot. A saved suggestion retains its original command and depends on the files, selection and snapshot available when replayed.
+
+Comparisons report new and disappeared findings with their original locations, count unchanged findings and show coverage changes. Findings match one to one across line and byte shifts, listener array reindexing, line and column shifts in Mago's synthetic names and changes to the possibly unused template annotation. Text and JSON identify the two runs and their direction, PHP targets and SymGraph versions. An unmatched finding is inconclusive if either run lacks the check or its check is unavailable, or if an input loss could account for the finding appearing on only one side. The comparison names the affected run.
+
+Most input losses can affect findings anywhere in the same check and in either direction. For example, an unread event class can hide a finding at a listener declaration in another file, and a broken Twig include can make its target look unused. PHP losses leave source-less workflow registrations unaffected. A listener export gap can hide a finding from the same dispatcher and event. An unidentifiable callable can also cause a source-less workflow finding for that dispatcher and event. Twig losses can hide only Twig route findings and, for a single unread file, only findings in that file. An unread class declaration or a PHP analysis failure in the deprecations check can hide findings only at the reported path. Inspect the coverage changes alongside the findings. Undecided entries, suggestions and diagnostics are outside finding totals.
+
+Comparison JSON has `project`, `from` and `to` run metadata, `total` counts, `new` and `disappeared` finding arrays, an `inconclusive` array with direction and coverage reason, and `coverage_changes` with each affected check's two summaries and lost or recovered inputs.
 
 ### Routes
 

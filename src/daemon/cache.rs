@@ -20,6 +20,7 @@ struct Group<S> {
     tree: String,
     target: TargetVersion,
     started: bool,
+    analyze: bool,
     waiters: Vec<mpsc::Sender<Access<S>>>,
 }
 
@@ -72,6 +73,7 @@ impl<S> Cache<S> {
         self: &Arc<Self>,
         tree: String,
         fresh: Option<TargetVersion>,
+        analyze: bool,
     ) -> (mpsc::Receiver<Access<S>>, bool) {
         let (send, receive) = mpsc::channel();
         let mut state = self.state.lock().unwrap();
@@ -95,12 +97,14 @@ impl<S> Cache<S> {
             && group.tree == tree
             && fresh.is_none_or(|target| !group.started && group.target == target)
         {
+            group.analyze |= analyze;
             group.waiters.push(send);
         } else {
             state.groups.push_back(Group {
                 tree,
                 target: fresh.unwrap_or_default(),
                 started: false,
+                analyze,
                 waiters: vec![send],
             });
         }
@@ -110,7 +114,7 @@ impl<S> Cache<S> {
     pub(super) fn build_pending(
         self: &Arc<Self>,
         mut tree_at_extraction: impl FnMut() -> Option<String>,
-        mut extract: impl FnMut(TargetVersion, &mut Timings) -> Result<S, String>,
+        mut extract: impl FnMut(TargetVersion, bool, &mut Timings) -> Result<S, String>,
     ) {
         loop {
             let mut state = self.state.lock().unwrap();
@@ -129,13 +133,14 @@ impl<S> Cache<S> {
             group.started = true;
             let tree = group.tree.clone();
             let target = group.target;
+            let analyze = group.analyze;
             drop(state);
 
             let mut timings = Vec::new();
             let result = match tree_at_extraction() {
                 None => Err(BuildError::TreeUnavailable),
                 Some(current) if current != tree => Err(BuildError::TreeChanged),
-                Some(_) => extract(target, &mut timings)
+                Some(_) => extract(target, analyze, &mut timings)
                     .map(Arc::new)
                     .map_err(BuildError::Source),
             };

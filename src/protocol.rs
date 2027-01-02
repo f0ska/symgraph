@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use symgraph_php::TargetVersion;
 
 use crate::hints::Command;
+use crate::project::Provenance;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Query {
@@ -22,7 +23,7 @@ impl From<Query> for symgraph_graph::Query {
     }
 }
 
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 pub(crate) const BUILD: &str = env!("SYMGRAPH_BUILD_ID");
 
 #[derive(Serialize, Deserialize)]
@@ -126,9 +127,18 @@ pub(crate) enum Output {
         stdout: String,
         diagnostics: Option<String>,
     },
+    Analyze(Box<Analysis>),
     Rebuilt,
     TreeUnavailable,
     Failed(String),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Analysis {
+    pub(crate) report: serde_json::Value,
+    pub(crate) diagnostics: Option<String>,
+    pub(crate) provenance: Provenance,
+    pub(crate) lost_inputs: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]

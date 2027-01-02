@@ -8,8 +8,9 @@ use crate::{
     query::{Key, key},
 };
 
+pub(super) const CHECK: &str = "event_classes";
+
 pub(super) fn check(evidence: &[Evidence], mut undecided: Vec<Undecided>, report: &mut Report) {
-    const CHECK: &str = "event_classes";
     let parameters: BTreeMap<_, _> = evidence
         .iter()
         .flat_map(|source| &source.first_parameter_classes)
